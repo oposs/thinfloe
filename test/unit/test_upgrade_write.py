@@ -287,7 +287,7 @@ class TestCancelNeverLost(FreshInstallFixture):
 
         def twice(url, device, total, progress, fd=None, started=None):
             started()
-            Path(device).write_bytes(b"\xee" * (128 * MIB))
+            fill(device, b"\xee")
             os.kill(os.getpid(), signal.SIGTERM)
 
         def wipe_after_second(*a, **kw):
@@ -505,7 +505,7 @@ class TestExclusiveOpen(test_upgrade_fresh.TestFreshInstall):
         self.assertEqual(Path(self.dev).read_bytes()[:MIB], b"\xff" * MIB)
 
     def test_swapped_stick_after_open_is_refused(self):
-        Path(self.dev).write_bytes(b"\x01" * (128 * MIB))  # other table now
+        fill(self.dev, b"\x01")  # other table now
         rc, out = self.run_fresh()
         self.assertEqual(rc, 2, out)
         self.assertIn("does not match", out)

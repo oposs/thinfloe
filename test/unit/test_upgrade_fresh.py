@@ -124,7 +124,7 @@ class TestFreshInstall(FreshInstallFixture):
 
         def term(url, device, total, progress, fd=None, started=None):
             started()
-            Path(device).write_bytes(b"\xee" * (128 * MIB))
+            fill(device, b"\xee")
             os.kill(os.getpid(), signal.SIGTERM)
         self.patches["stream_image"].side_effect = term
         old = signal.getsignal(signal.SIGTERM)
@@ -320,7 +320,7 @@ class TestClosedStdout(FreshInstallFixture):
     def test_unexpected_error_during_write_wipes_and_propagates(self):
         def boom(*a, **kw):
             kw["started"]()
-            Path(self.dev).write_bytes(b"\xee" * (128 * MIB))
+            fill(self.dev, b"\xee")
             raise RuntimeError("unexpected")
         self.patches["stream_image"].side_effect = boom
         with self.assertRaises(RuntimeError):
@@ -340,7 +340,7 @@ class TestClosedStdout(FreshInstallFixture):
         def stream(url, device, total, progress, *a, **kw):
             kw["started"]()
             progress.progress(1, 2)  # stdout is gone by now
-            Path(device).write_bytes(b"\xee" * (128 * MIB))
+            fill(device, b"\xee")
             return ui.WriteResult(written=MIB, image_sha256=self.SHA,
                                   download_sha256="cd" * 32)
         self.patches["stream_image"].side_effect = stream
