@@ -347,6 +347,7 @@ class TestEspLock(BatchUpgradeFixture):
 
 class TestNonBootRotation(unittest.TestCase):
     def setUp(self):
+        stub_sync(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
@@ -418,7 +419,7 @@ class TestNonBootRotation(unittest.TestCase):
         def fake(cmd, *a, **kw):
             if cmd[0] == "umount":
                 return subprocess.CompletedProcess(cmd, 32, "", "busy")
-            if cmd[0] == "mount":
+            if cmd[0] in ("mount", "sync"):
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             return subprocess.run(cmd, check=kw.get("check", True))
         work = Path(self.tmp.name) / "work"
@@ -482,8 +483,8 @@ class TestChildIsolation(unittest.TestCase):
         self.assertEqual(seen, [True, True])
 
     def test_group_sigterm_during_the_switch_still_completes(self):
-        # The real thing: the tool runs in a group of its own, the copy of
-        # each file is slow, and the whole group gets SIGTERM during it.
+        # The real thing: the tool runs in a group of its own, the first
+        # copy is slow, and the whole group gets SIGTERM during it.
         runner = r"""
 import contextlib, io, os, signal, sys, time, types
 from unittest import mock
@@ -494,8 +495,13 @@ esp, srv = sys.argv[2], sys.argv[3]
 ui.BOOT_EFI_MOUNT = esp
 ui.save_home_before_finish = lambda: 0
 copy = ui._copy_one
+copies = []
 def slow(*a, **kw):
-    time.sleep(2)
+    # Only the first copy is slow: the SIGTERM arrives during it, and the
+    # copies after it still run after the signal.
+    copies.append(a)
+    if len(copies) == 1:
+        time.sleep(2)
     return copy(*a, **kw)
 ui._copy_one = slow
 d = ui.DriveInfo("/dev/sdz", "16G", "T", "", True, "/dev/sdz1", 1024, True, False, False)

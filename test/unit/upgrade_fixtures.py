@@ -30,6 +30,8 @@ __all__ = [
     "BatchUpgradeFixture",
     "CHANGES",
     "fake_cmd",
+    "fill",
+    "stub_sync",
     "FreshInstallFixture",
     "from_esp_lock",
     "IMG",
@@ -103,6 +105,39 @@ CHANGES = (REPO / "CHANGES.md").read_text()
 
 
 IMG = 3148873728
+
+
+def stub_sync(case):
+    """Make the tool's `sync` a no-op for the rest of `case`.
+
+    A real sync flushes every file system of the host: it took a large
+    share of these tests and stalls the other builds on the host. A test
+    that wraps ui.run_cmd itself still sees each sync call.
+    """
+    real_run = ui.run_cmd
+
+    def no_sync(cmd, *a, **kw):
+        if cmd == ["sync"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, *a, **kw)
+    m = mock.patch.object(ui, "run_cmd", side_effect=no_sync)
+    m.start()
+    case.addCleanup(m.stop)
+
+
+def fill(path, byte, size=128 * MIB):
+    """Make `path` a stick of `size` bytes of `byte` where the tests look.
+
+    The first and the last MiB hold `byte`, the rest is a hole that reads
+    as zeros: every check reads the ends (assertWiped, assertNotWiped) or
+    compares the whole file with itself before and after. Writing all 128
+    MiB took most of the time of these tests.
+    """
+    with open(path, "wb") as f:
+        f.truncate(size)
+        f.write(byte * MIB)
+        f.seek(size - MIB)
+        f.write(byte * MIB)
 
 
 class BatchRefusalsFixture(unittest.TestCase):
@@ -192,7 +227,7 @@ class FreshInstallFixture(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dev = os.path.join(self.tmp.name, "dev")
-        Path(self.dev).write_bytes(b"\xff" * (128 * MIB))
+        fill(self.dev, b"\xff")
         self.calls = []
         self.drive = ui.DriveInfo(
             device=self.dev, size="?", model="M", label="", is_thinfloe=False,
@@ -217,7 +252,7 @@ class FreshInstallFixture(unittest.TestCase):
     def _stream(self, url, device, total, progress, fd=None, started=None):
         if started is not None:
             started()
-        Path(device).write_bytes(b"\xee" * (128 * MIB))
+        fill(device, b"\xee")
         return ui.WriteResult(written=MIB, image_sha256=self.SHA,
                               download_sha256="cd" * 32)
 
@@ -230,7 +265,7 @@ class FreshInstallFixture(unittest.TestCase):
         """
         def stream(url, device, total, progress, fd=None, started=None):
             started()
-            Path(device).write_bytes(b"\xee" * (128 * MIB))
+            fill(device, b"\xee")
             raise exc
         return stream
 
@@ -247,14 +282,21 @@ class FreshInstallFixture(unittest.TestCase):
     def lines(self, out, kind):
         return [l for l in out.splitlines() if l.startswith(kind)]
 
+    def ends(self):
+        """The first and the last MiB of the stick."""
+        with open(self.dev, "rb") as f:
+            head = f.read(MIB)
+            f.seek(-MIB, os.SEEK_END)
+            return head, f.read(MIB)
+
     def assertWiped(self):
-        data = Path(self.dev).read_bytes()
-        self.assertEqual(data[:MIB], b"\0" * MIB)
-        self.assertEqual(data[-MIB:], b"\0" * MIB)
+        head, tail = self.ends()
+        self.assertEqual(head, b"\0" * MIB)
+        self.assertEqual(tail, b"\0" * MIB)
 
     def assertNotWiped(self):
-        data = Path(self.dev).read_bytes()
-        self.assertEqual(data[:MIB], b"\xee" * MIB)
+        head, _ = self.ends()
+        self.assertEqual(head, b"\xee" * MIB)
 
 
 
@@ -279,6 +321,7 @@ class BatchUpgradeFixture(unittest.TestCase):
         self.before = [c.read_bytes() for c in self.cfgs()]
         self.url = "file://" + str(self.srv)
         self.save = mock.Mock(return_value=0)
+        stub_sync(self)
         for m in (
             mock.patch.object(ui, "BOOT_EFI_MOUNT", str(self.esp)),
             mock.patch.object(ui.os.path, "ismount", return_value=True),
