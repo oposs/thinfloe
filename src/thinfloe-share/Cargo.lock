@@ -1106,6 +1106,7 @@ dependencies = [
  "owlyd",
  "rustls",
  "serde_json",
+ "socket2",
  "tokio",
  "zbus",
 ]
