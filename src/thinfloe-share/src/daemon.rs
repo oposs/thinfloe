@@ -1071,6 +1071,8 @@ struct Airdrop {
     pending: HashMap<(u64, u64), Pending>,
     /// Entries ended for a lost connection, with when they ended (see [`ENDED_KEEP`]).
     ended: HashMap<(u64, u64), (Pending, tokio::time::Instant)>,
+    /// `/proc/net/tcp6` could not be read once: logged, and not again in this run.
+    tcp6_unreadable: bool,
     /// The receivers in range as the outbox last listed them.
     devices: Vec<Device>,
     _mdns: Registration,
@@ -1176,6 +1178,7 @@ impl Airdrop {
             events,
             pending: HashMap::new(),
             ended: HashMap::new(),
+            tcp6_unreadable: false,
             devices: Vec::new(),
             _mdns: mdns,
             sending,
@@ -1283,7 +1286,10 @@ impl Airdrop {
                 let now = tokio::time::Instant::now();
                 // Each entry by its own connection: Owly closes it when the phone goes, and
                 // an upload on another one says nothing about it (#72). Only where the table
-                // cannot be read, any recent change in staging keeps every entry.
+                // cannot be read, any recent change in staging keeps every entry: Owly
+                // stages each upload in a directory of its own random name, which says
+                // nothing of the offer. On ThinFloe that needs a kernel without IPv6, and
+                // AWDL runs on IPv6 alone.
                 let ended = match std::fs::read_to_string("/proc/net/tcp6") {
                     Ok(text) => {
                         let open = open_connections(&text, RECEIVE_PORT);
@@ -1292,7 +1298,15 @@ impl Airdrop {
                             open.contains(&(*p.peer.ip(), p.peer.port()))
                         })
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        if !self.tcp6_unreadable {
+                            self.tcp6_unreadable = true;
+                            log(format!(
+                                "cannot read /proc/net/tcp6 ({e}); a transfer whose phone went \
+                                 away is shown until no upload changed staging for {} s",
+                                UPLOAD_QUIET.as_secs()
+                            ));
+                        }
                         let uploading = staging_active(
                             &self.paths.incoming,
                             std::time::SystemTime::now(),

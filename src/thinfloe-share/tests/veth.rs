@@ -269,10 +269,14 @@ async fn next_found(browse: &mut Browse, limit: Duration) -> String {
     }
 }
 
-/// The daemon's goodbye on the menu's SIGTERM to the whole group. It guards neither stop
-/// order: the fake helper below has the helper's wait for EOF built in (the real helper's is
-/// pinned by the unit test `a_sigterm_waits_for_the_daemons_eof` in radio.rs), and a daemon
-/// that closed stdin before the goodbye sends it faster than the shell takes the link down.
+/// The daemon's goodbye on the menu's SIGTERM to the whole group, before it closes the
+/// helper's stdin. The fake helper below has the helper's wait for EOF built in (the real
+/// helper's is pinned by the unit test `a_sigterm_waits_for_the_daemons_eof` in radio.rs)
+/// and notes when its stdin closed. The daemon waits GOODBYE_WAIT (200 ms) between the
+/// goodbye and the close; a daemon that closed stdin first would send the goodbye within
+/// milliseconds of it, so the test asks for half that gap. The goodbye's time is when its
+/// packet arrives, not the browse's Lost, which comes a second later (RFC 6762 10.1). Both
+/// times are from `/proc/uptime` (10 ms steps), read with a shell builtin in the helper.
 #[test]
 fn the_service_is_withdrawn_before_the_radio_goes() {
     let Some((a, _b)) = enter("the_service_is_withdrawn_before_the_radio_goes") else {
@@ -282,12 +286,17 @@ fn the_service_is_withdrawn_before_the_radio_goes() {
         let env = Env::new("goodbye");
         // The helper's new order, built in: a SIGTERM to the group does not end it, the
         // radio goes away when its stdin closes.
+        let eof = env.dir.join("eof");
         let child = env.spawn_with(
             "no-ble",
-            "trap '' TERM INT\ncat >/dev/null\nip link set owb down",
+            &format!(
+                "trap '' TERM INT\ncat >/dev/null\nread up _ </proc/uptime\necho \"$up\" >{}\nip link set owb down",
+                eof.display()
+            ),
         );
         let mut browse = Mdns::new(a.index).browse().await.unwrap();
         let instance = next_found(&mut browse, Duration::from_secs(10)).await;
+        let goodbye = goodbye_watch(a.index, instance.clone());
         // The menu's off switch: SIGTERM to the whole group, helper included.
         // SAFETY: kill with a valid process group id and signal number.
         unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
@@ -300,9 +309,68 @@ fn the_service_is_withdrawn_before_the_radio_goes() {
                 Err(_) => panic!("no goodbye for {instance} within 5 s"),
             }
         }
+        let sent = goodbye.join().unwrap();
         let mut child = child;
         assert_eq!(child.wait().unwrap().code(), Some(0));
+        let closed = uptime(&std::fs::read_to_string(&eof).expect("the helper saw its EOF"));
+        assert!(
+            closed - sent >= 0.1,
+            "the helper's stdin closed {:.2} s after the goodbye, not after GOODBYE_WAIT",
+            closed - sent
+        );
     });
+}
+
+/// A thread that listens for mDNS on interface `index` and returns the uptime at which a
+/// goodbye (a PTR to `instance` with TTL 0) arrived; it panics after 5 s without one. The
+/// socket is bound before the thread starts.
+fn goodbye_watch(index: u32, instance: String) -> std::thread::JoinHandle<f64> {
+    use owly_airdrop::proto::mdns::{Message, RData};
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    socket.set_only_v6(true).unwrap();
+    socket.set_reuse_address(true).unwrap();
+    socket.set_reuse_port(true).unwrap();
+    socket
+        .bind(&std::net::SocketAddr::from((Ipv6Addr::UNSPECIFIED, 5353)).into())
+        .unwrap();
+    socket
+        .join_multicast_v6(&"ff02::fb".parse().unwrap(), index)
+        .unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let socket = std::net::UdpSocket::from(socket);
+    std::thread::spawn(move || {
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut buf = [0u8; 9000];
+        while Instant::now() < end {
+            let Ok(n) = socket.recv(&mut buf) else {
+                continue;
+            };
+            let now = uptime(&std::fs::read_to_string("/proc/uptime").unwrap());
+            let Ok(m) = Message::decode(&buf[..n]) else {
+                continue;
+            };
+            if m.response
+                && m.answers.iter().any(|r| {
+                    r.ttl == 0
+                        && matches!(&r.data, RData::Ptr(name) if name.instance_label() == Some(&instance))
+                })
+            {
+                return now;
+            }
+        }
+        panic!("no goodbye packet for {instance} within 5 s");
+    })
+}
+
+/// The seconds of the first field of a `/proc/uptime` line.
+fn uptime(text: &str) -> f64 {
+    text.split_whitespace()
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("not an uptime: {text:?}"))
 }
 
 #[test]
