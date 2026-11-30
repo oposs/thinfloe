@@ -352,7 +352,13 @@ exit 0
     "umount": '''#!/bin/sh
 printf 'umount\t%s\n' "$*" | tr ' ' '\t' >> "$FAKE_STATE/calls.log"
 for a; do mp=$a; done
-case " $* " in *" -l "*) ;; *)
+case " $* " in *" -l "*)
+  # gone: the mount went anyway; empty: mountinfo reads empty after it.
+  case "$FAKE_UMOUNT_LAZY_FAIL" in
+    gone) esc=$(printf '%s' "$mp" | sed 's/ /\\\\040/g'); MP="$esc" awk '$5 != ENVIRON["MP"]' "$TF_MOUNTINFO" > "$TF_MOUNTINFO.new" && mv "$TF_MOUNTINFO.new" "$TF_MOUNTINFO";;
+    empty) : > "$TF_MOUNTINFO";;
+  esac
+  [ -n "$FAKE_UMOUNT_LAZY_FAIL" ] && { echo "umount: $mp: not mounted" >&2; exit 32; };; *)
   [ -n "$FAKE_UMOUNT_BUSY" ] && case "$*" in *"$FAKE_UMOUNT_BUSY"*) echo "umount: target is busy" >&2; exit 32;; esac;;
 esac
 esc=$(printf '%s' "$mp" | sed 's/ /\\\\040/g')
@@ -393,7 +399,7 @@ class Commands(Base):
         os.environ["TF_MOUNTINFO"] = str(self.tmp / "mountinfo")
         (self.tmp / "mountinfo").write_text(ROOT_MOUNT)
         for k in ("FAKE_MOUNT_HANG", "FAKE_MOUNT_SLOW", "FAKE_MOUNT_FAIL", "FAKE_UMOUNT_BUSY",
-                  "FAKE_UMOUNT_KILL"):
+                  "FAKE_UMOUNT_KILL", "FAKE_UMOUNT_LAZY_FAIL"):
             os.environ.pop(k, None)
         self.write("esp-device", "/dev/sda1\n")
         self.addCleanup(setattr, mod, "log", mod.log)
@@ -817,12 +823,14 @@ class FollowUps(Commands):
         self.assertEqual(self.cmd("add", "sdb1"), 0)
         del os.environ["TF_UDEV_PROPS_sdb1"]   # udevadm runs, and hangs
         clock, ran = self.worst_case("sdb", mod.REMOVE_BUDGET - mod.STEP_RESERVE - 0.05)
-        self.assertEqual(self.cmd("remove", "sdb1"), 0)
+        self.assertEqual(self.cmd("remove", "sdb1"), 1)
         self.assertLessEqual(clock.now, mod.REMOVE_BUDGET + 0.01)
         # Every step had its turn, the umount -l last.
         self.assertEqual([r[0] for r in ran], ["udevadm", "sync", "umount", "umount"])
         self.assertEqual(ran[-1][1], ["-l"])
-        self.assertEqual(self.lines(), [])
+        # The umount -l timed out too and the mount is still there: the
+        # line stays with it (#104).
+        self.assertEqual(len(self.lines()), 1)
 
     def test_add_ends_within_its_budget(self):
         self.stick()
@@ -1066,6 +1074,48 @@ class Remove(Commands):
         self.assertEqual(self.event(), ["1", "MYSTICK", "unclean"])
         self.assertFalse((self.tmp / "media" / "MYSTICK").exists())
 
+    def test_failed_lazy_umount_keeps_the_line(self):
+        # A umount -l that fails leaves the mount in place: the line and the
+        # mount point stay, so the menu still lists the stick and add does
+        # not meet a mount that no line names (#104).
+        self.added()
+        self.unplug("sdb")
+        os.environ["FAKE_UMOUNT_LAZY_FAIL"] = "1"
+        self.assertEqual(self.cmd("remove", "sdb1"), 1)
+        self.assertEqual(self.calls("umount")[0][1:2], ["-l"])
+        self.assertEqual([ln.mountpoint for ln in self.lines()], [str(self.tmp / "media" / "MYSTICK")])
+        self.assertTrue((self.tmp / "media" / "MYSTICK").is_dir())
+        self.assertIsNone(self.event())
+
+    def test_failed_lazy_umount_of_a_gone_mount_drops_the_line(self):
+        self.added()
+        self.unplug("sdb")
+        os.environ["FAKE_UMOUNT_LAZY_FAIL"] = "gone"
+        self.assertEqual(self.cmd("remove", "sdb1"), 0)
+        self.assertEqual(self.lines(), [])
+        self.assertEqual(self.event(), ["1", "MYSTICK", "unclean"])
+        self.assertFalse((self.tmp / "media" / "MYSTICK").exists())
+
+    def test_failed_lazy_umount_with_unreadable_mountinfo_keeps_the_line(self):
+        self.added()
+        self.unplug("sdb")
+        os.environ["FAKE_UMOUNT_LAZY_FAIL"] = "empty"
+        self.assertEqual(self.cmd("remove", "sdb1"), 1)
+        self.assertEqual([ln.name for ln in self.lines()], ["MYSTICK"])
+        self.assertIsNone(self.event())
+
+    def test_kept_line_goes_with_its_mount(self):
+        self.added()
+        self.unplug("sdb")
+        os.environ["FAKE_UMOUNT_LAZY_FAIL"] = "1"
+        self.assertEqual(self.cmd("remove", "sdb1"), 1)
+        # The mount went later (the lazy umount finished, or someone else
+        # unmounted it): the next command drops the line and its directory.
+        (self.tmp / "mountinfo").write_text(ROOT_MOUNT)
+        self.assertEqual(self.cmd("remove", "sdb1"), 0)
+        self.assertEqual(self.lines(), [])
+        self.assertFalse((self.tmp / "media" / "MYSTICK").exists())
+
     def test_remove_card_pulled_from_reader(self):
         self.added(kind_card=True)
         (self.tmp / "sys" / "class" / "block" / "sdb1" / "size").write_text("0\n")
@@ -1160,6 +1210,19 @@ class Change(Commands):
         self.assertEqual(self.event(), ["1", "MYSTICK", "unclean"])
         self.assertFalse(Path(old).exists())
         self.assertEqual([(ln.name, ln.uuid) for ln in self.lines()], [("CARD3", "7921-411C")])
+
+    def test_swapped_card_whose_lazy_umount_fails_keeps_its_line(self):
+        # The card before stays mounted on this node: its line stays and the
+        # new card is not mounted beside it (#104).
+        self.added()
+        self.swap()
+        os.environ["FAKE_UMOUNT_LAZY_FAIL"] = "1"
+        self.assertEqual(self.cmd("change", "sdb1"), 1)
+        self.assertEqual([ln.name for ln in self.lines()], ["MYSTICK"])
+        self.assertTrue((self.tmp / "media" / "MYSTICK").is_dir())
+        self.assertFalse((self.tmp / "media" / "CARD3").exists())
+        self.assertEqual(len(self.calls("mount")), 1)
+        self.assertIsNone(self.event())
 
     def test_same_card_changes_nothing(self):
         # The first card in a reader starts the unit and change at once.

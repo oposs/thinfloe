@@ -128,7 +128,13 @@ no `/`, no `.`, at most 32 characters), 3 busy (nothing changed). The menu calls
   system or with another UUID than the line's (a whole-disk card swapped in
   a reader keeps its node and a size); a udev record that cannot be read
   counts as there. A line that is another mount by the time `remove` holds
-  the disk lock (`change` swapped the card meanwhile) is left alone.
+  the disk lock (`change` swapped the card meanwhile) is left alone. A
+  `umount -l` that fails and leaves the mount in mountinfo (or mountinfo
+  cannot be read) keeps the line and its mount point, sends no event and
+  exits 1; the prune of the next command drops them once the mount is gone
+  (#104). Dropping the line would leave a mount no line names: `add` skips
+  the device as already mounted and the menu offers no Eject. In `change`
+  the new card is then not mounted (exit 1).
 - `change`: a medium change with a file system. When the device has a
   line whose UUID is not the new file system's, the card before is gone as
   if pulled: no `sync` onto the new card, `umount -l` and an `unclean`
