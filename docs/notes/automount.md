@@ -200,11 +200,19 @@ shutdown (`TimeoutStopSec=30`) is only the fallback.
   slot 1 is not. The host takes the card out through the QEMU monitor (QMP
   `eject`): its line goes and the event says `unclean`; it puts another
   card in (`blockdev-change-medium`): the new card is mounted on the same
-  disk. Eject of the card leaves the reader powered, eject of the stick
-  powers it off; both give a `clean` event. A second stick, vfat labelled
-  `FLOEDROP`, is mounted at `/media/tfuser/FLOEDROP1`; FloeDrop's
-  `/media/tfuser/FloeDrop` is a tmpfs owned by tfuser, not in the
-  contract file, and still mounted after `eject all`.
+  disk. Eject of the card leaves the reader powered and gives a `clean`
+  event. Then the host swaps the ejected card for a third one, and `eject
+  all` frees two sticks and that card in one batch: one `clean` event with
+  the three names, count 3 and one card; the stick is powered off, the
+  reader is not. The guest waits until the kernel sees the slot empty
+  before the next card goes in: a swap it never sees empty leaves the
+  ejected card's unit running and the next card unmounted (#99). Slot 1
+  does not take a card: in our runs QEMU answered an eject of the reader's
+  second LUN, but the guest still read the old medium there. A second
+  stick, vfat labelled `FLOEDROP`, is mounted at
+  `/media/tfuser/FLOEDROP1`; FloeDrop's `/media/tfuser/FloeDrop` is a
+  tmpfs owned by tfuser, not in the contract file, and still mounted after
+  `eject all`.
 - `make qemu-smoke-write`: both target sticks carry vfat and are
   automounted before the writes; a write from a release without the image
   fails before its first byte, the journal shows its release, and the stick

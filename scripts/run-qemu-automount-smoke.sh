@@ -1,7 +1,7 @@
 #!/bin/bash
 # Boot with a USB stick and a USB card reader attached and check that
 # thinfloe-automount mounts them under /media/tfuser, follows a card swap and
-# ejects both.
+# ejects them, the last time in one batch of two sticks and a card.
 #
 # Usage: scripts/run-qemu-automount-smoke.sh USB_IMAGE KERNEL INITRD LOG TIMEOUT GRACE APPEND
 #
@@ -17,9 +17,14 @@
 # ok/FAIL lines. When it prints SMOKE-AUTOMOUNT-SWAP-OUT this script takes
 # the card out of slot 0 through the QEMU monitor (QMP eject), and when it
 # prints SMOKE-AUTOMOUNT-SWAP-IN it puts CARD2 (two.txt) in
-# (blockdev-change-medium), as a hand swaps the card in a reader.
+# (blockdev-change-medium), as a hand swaps the card in a reader. After
+# SMOKE-AUTOMOUNT-SWAP2-OUT and SMOKE-AUTOMOUNT-SWAP2-IN it swaps slot 0 once
+# more, for CARD3 (three.txt), so that eject all frees two sticks and a card.
+# Slot 1 does not take that card: in our runs QEMU answered an eject of the
+# reader's second LUN, but the guest still read the old medium there, also
+# on a fresh open.
 #
-# Passing requires check-boot-smoke.sh to pass on LOG, both monitor commands
+# Passing requires check-boot-smoke.sh to pass on LOG, all four monitor commands
 # to succeed, the report to finish (SMOKE-AUTOMOUNT-DONE) and no FAIL line.
 # APPEND is the smoke test's serial-console options. Disks live in a temp
 # dir under $TMPDIR, removed on exit.
@@ -70,6 +75,7 @@ BOOT="$tmp/boot.img"
 STICK="$tmp/stick.img"
 CARD1="$tmp/card1.img"
 CARD2="$tmp/card2.img"
+CARD3="$tmp/card3.img"
 EMPTY="$tmp/empty.img"
 SHARE="$tmp/share.img"
 cp --sparse=always "$USB_IMAGE" "$BOOT" || exit 2
@@ -80,6 +86,7 @@ echo "hello from SMOKEU" >"$tmp/hello.txt" || exit 2
 mcopy -i "$STICK@@1M" "$tmp/hello.txt" ::hello.txt || exit 2
 vfat_image "$CARD1" 32M CARD1 one.txt "card one" || exit 2
 vfat_image "$CARD2" 32M CARD2 two.txt "card two" || exit 2
+vfat_image "$CARD3" 32M CARD3 three.txt "card three" || exit 2
 truncate -s 16M "$EMPTY" || exit 2
 vfat_image "$SHARE" 32M FLOEDROP share.txt "not the folder" || exit 2
 
@@ -120,20 +127,22 @@ sys.exit(0 if "return" in reply else 1)
 PY
 qmp() { python3 -I "$tmp/qmp.py" "$QMP" "$@" >>"$QMP_LOG" 2>&1; }
 
-# swap_card: eject slot 0 after SWAP-OUT, insert CARD2 after SWAP-IN.
-# Writes "eject <rc>" and "change <rc>" to $tmp/swap.
+# swap_card: eject slot 0 after SWAP-OUT, insert CARD2 after SWAP-IN, eject
+# it after SWAP2-OUT and insert CARD3 after SWAP2-IN. Writes "eject <rc>",
+# "change <rc>", "eject2 <rc>" and "change2 <rc>" to $tmp/swap.
 swap_card() {
-    local n out=""
-    for ((n = 0; n < TIMEOUT; n++)); do
-        if [[ -z "$out" ]] && grep -aq '^SMOKE-AUTOMOUNT-SWAP-OUT' "$LOG" 2>/dev/null; then
-            qmp eject '{"id": "slot0", "force": true}'
-            echo "eject $?" >>"$tmp/swap"
-            out=1
-        fi
-        if [[ -n "$out" ]] && grep -aq '^SMOKE-AUTOMOUNT-SWAP-IN' "$LOG" 2>/dev/null; then
-            qmp blockdev-change-medium "{\"id\": \"slot0\", \"filename\": \"$CARD2\", \"format\": \"raw\"}"
-            echo "change $?" >>"$tmp/swap"
-            return
+    local n step=0
+    local -a marks=(SWAP-OUT SWAP-IN SWAP2-OUT SWAP2-IN) names=(eject change eject2 change2)
+    for ((n = 0; n < TIMEOUT && step < 4; n++)); do
+        if grep -aq "^SMOKE-AUTOMOUNT-${marks[step]}" "$LOG" 2>/dev/null; then
+            case $step in
+                0 | 2) qmp eject '{"id": "slot0", "force": true}' ;;
+                1) qmp blockdev-change-medium "{\"id\": \"slot0\", \"filename\": \"$CARD2\", \"format\": \"raw\"}" ;;
+                3) qmp blockdev-change-medium "{\"id\": \"slot0\", \"filename\": \"$CARD3\", \"format\": \"raw\"}" ;;
+            esac
+            echo "${names[step]} $?" >>"$tmp/swap"
+            step=$((step + 1))
+            continue
         fi
         sleep 1
     done
@@ -183,11 +192,13 @@ else
     bad "the boot failed check-boot-smoke.sh"
 fi
 
-for step in eject change; do
+for step in eject change eject2 change2; do
+    what=$step
+    [[ $step == *2 ]] && what="second ${step%2}"
     if grep -qx "$step 0" "$tmp/swap" 2>/dev/null; then
-        ok "the monitor's $step of the card in slot 0 succeeded"
+        ok "the monitor's $what of the card in slot 0 succeeded"
     else
-        bad "the monitor's $step of the card in slot 0: $(grep "^$step " "$tmp/swap" 2>/dev/null || echo 'never sent')"
+        bad "the monitor's $what of the card in slot 0: $(grep "^$step " "$tmp/swap" 2>/dev/null || echo 'never sent')"
     fi
 done
 [[ -s "$QMP_LOG" ]] && sed 's/^/         qmp: /' "$QMP_LOG"

@@ -10,8 +10,10 @@
 # one.txt), slot 1 a card without a file system. The host swaps the card in
 # slot 0 through the QEMU monitor: it takes the card out after
 # SMOKE-AUTOMOUNT-SWAP-OUT and puts CARD2 (two.txt) in after
-# SMOKE-AUTOMOUNT-SWAP-IN. A second stick (serial SMOKES, vfat labelled
-# FLOEDROP) must not land on FloeDrop's tmpfs at $MEDIA/FloeDrop.
+# SMOKE-AUTOMOUNT-SWAP-IN, and swaps it for CARD3 (three.txt) after
+# SMOKE-AUTOMOUNT-SWAP2-OUT and SMOKE-AUTOMOUNT-SWAP2-IN. A second stick
+# (serial SMOKES, vfat labelled FLOEDROP) must not land on FloeDrop's tmpfs
+# at $MEDIA/FloeDrop.
 
 CONSOLE=/dev/console
 HELPER=/usr/libexec/thinfloe/thinfloe-automount
@@ -45,14 +47,17 @@ has_line() { [ -n "$(line "$1")" ]; }
 no_line() { [ -z "$(line "$1")" ]; }
 # event_is NAME STATE: the last event names NAME and STATE
 event_is() { [ "$(cut -f 2- "$EVENT" 2>/dev/null)" = "$(printf '%s\t%s' "$1" "$2")" ]; }
-# event_is_batch NAMES1 NAMES2 STATE COUNT CARDS: the last event is a batch
-# line naming NAMES1 or NAMES2 (the order of the disks), STATE, COUNT and
-# how many of them are cards
+# event_is_batch NAMES STATE COUNT CARDS: the last event is a batch line
+# whose names, sorted and joined by spaces, are NAMES (the line has them in
+# the order of the disks, joined by ", "), with STATE, COUNT and how many of
+# them are cards
 event_is_batch() {
-    got=$(cut -f 2- "$EVENT" 2>/dev/null)
-    [ "$got" = "$(printf '%s\t%s\t%s\t%s' "$1" "$3" "$4" "$5")" ] ||
-        [ "$got" = "$(printf '%s\t%s\t%s\t%s' "$2" "$3" "$4" "$5")" ]
+    names=$(cut -f 2 "$EVENT" 2>/dev/null | awk '{ gsub(/, /, "\n"); print }' | LC_ALL=C sort | paste -sd ' ')
+    [ "$names" = "$1" ] &&
+        [ "$(cut -f 3- "$EVENT" 2>/dev/null)" = "$(printf '%s\t%s\t%s' "$2" "$3" "$4")" ]
 }
+# no_medium DISK: the kernel sees no medium in DISK
+no_medium() { [ "$(cat "/sys/class/block/$1/size" 2>/dev/null)" = 0 ]; }
 show_state() {
     say "SMOKE-AUTOMOUNT-STATE-BEGIN"
     cat "$LIST" "$EVENT" >"$CONSOLE" 2>&1
@@ -144,18 +149,44 @@ sleep 3
 check "the card reader stays powered ($C_DISK still there)" \
     '[ -n "$C_DISK" ] && [ -e "/sys/class/block/$C_DISK" ]'
 
-# eject all with two sticks mounted (SMOKEU and FLOEDROP1): one event for
-# the batch, both names, the count and no card, in the order of their disks.
-check "two sticks are mounted before eject all" 'has_line SMOKEU && has_line FLOEDROP1'
+# The ejected card out, the next one in: a card for a mixed batch. The kernel
+# must see the slot empty before the card goes in: a swap it never sees empty
+# leaves the ejected card's thinfloe-automount@ unit running, and the next
+# card is not mounted (#99).
+say "SMOKE-AUTOMOUNT-SWAP2-OUT"
+check "the kernel sees slot 0 empty after the ejected card went ($C_DISK)" \
+    'wait_for 30 no_medium "$C_DISK"'
+say "SMOKE-AUTOMOUNT-SWAP2-IN"
+if wait_for 60 has_line CARD3; then
+    ok "the card after an ejected one is automounted as CARD3"
+else
+    bad "the card after an ejected one is automounted as CARD3"
+    show_state
+fi
+C3=$(line CARD3)
+check "CARD3 is on the reader's disk $C_DISK, kind card" \
+    '[ "$(field "$C3" 2)" = "$C_DISK" ] && [ "$(field "$C3" 8)" = card ]'
+check "$MEDIA/CARD3/three.txt is readable" \
+    '[ "$(cat "$MEDIA/CARD3/three.txt" 2>/dev/null)" = "card three" ]'
+
+# eject all with two sticks (SMOKEU and FLOEDROP1) and a card (CARD3): one
+# event for the batch, every name, the count and one card.
+check "two sticks and a card are mounted before eject all" \
+    'has_line SMOKEU && has_line FLOEDROP1 && has_line CARD3'
 "$HELPER" eject all
 rc=$?
 check "eject all exits 0 and leaves no line (exit $rc)" '[ "$rc" -eq 0 ] && [ ! -s "$LIST" ]'
 check "the ejected stick's mount is gone" \
     '! findmnt -rn "$MEDIA/SMOKEU" >/dev/null && [ ! -e "$MEDIA/SMOKEU" ]'
-check "the event file says both sticks went clean, count 2, no card ($(cut -f 2- "$EVENT" 2>/dev/null | tr '\t' ' '))" \
-    'event_is_batch "SMOKEU, FLOEDROP1" "FLOEDROP1, SMOKEU" clean 2 0'
+check "the ejected card's mount is gone" \
+    '! findmnt -rn "$MEDIA/CARD3" >/dev/null && [ ! -e "$MEDIA/CARD3" ]'
+check "the event file says two sticks and a card went clean, count 3, one card ($(cut -f 2- "$EVENT" 2>/dev/null | tr '\t' ' '))" \
+    'event_is_batch "CARD3 FLOEDROP1 SMOKEU" clean 3 1'
 check "the stick is powered off ($U_DISK gone)" \
     '[ -n "$U_DISK" ] && wait_for 10 [ ! -e "/sys/class/block/$U_DISK" ]'
+sleep 3
+check "the card reader stays powered after eject all ($C_DISK still there)" \
+    '[ -e "/sys/class/block/$C_DISK" ]'
 check "eject all leaves FloeDrop's tmpfs mounted at $SHARE" \
     '[ "$(findmnt -rn -o FSTYPE "$SHARE")" = tmpfs ]'
 
