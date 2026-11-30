@@ -355,7 +355,7 @@ for a; do mp=$a; done
 case " $* " in *" -l "*)
   # gone: the mount went anyway; empty: mountinfo reads empty after it.
   case "$FAKE_UMOUNT_LAZY_FAIL" in
-    gone) esc=$(printf '%s' "$mp" | sed 's/ /\\040/g'); MP="$esc" awk '$5 != ENVIRON["MP"]' "$TF_MOUNTINFO" > "$TF_MOUNTINFO.new" && mv "$TF_MOUNTINFO.new" "$TF_MOUNTINFO";;
+    gone) esc=$(printf '%s' "$mp" | sed 's/ /\\\\040/g'); MP="$esc" awk '$5 != ENVIRON["MP"]' "$TF_MOUNTINFO" > "$TF_MOUNTINFO.new" && mv "$TF_MOUNTINFO.new" "$TF_MOUNTINFO";;
     empty) : > "$TF_MOUNTINFO";;
   esac
   [ -n "$FAKE_UMOUNT_LAZY_FAIL" ] && { echo "umount: $mp: not mounted" >&2; exit 32; };; *)
