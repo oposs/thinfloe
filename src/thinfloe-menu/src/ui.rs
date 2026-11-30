@@ -7877,7 +7877,13 @@ mod tests {
     /// Where `label` is drawn on a `w` x `h` screen (points), and whether
     /// it is fully visible: inside its clip and above the log.
     fn visible_button(menu: &Menu, w: f32, h: f32, label: &str) -> (Rect, bool) {
-        let shapes = upgrade_shapes(menu, w, h);
+        visible_in(&upgrade_shapes(menu, w, h), menu, w, h, label)
+    }
+
+    /// `visible_button` on shapes already drawn: one frame serves many
+    /// labels, and a frame of the Upgrade screen takes a good part of a
+    /// second in a debug build.
+    fn visible_in(shapes: &[egui::epaint::ClippedShape], menu: &Menu, w: f32, h: f32, label: &str) -> (Rect, bool) {
         let (rect, clip) = shapes
             .iter()
             .filter_map(|c| match &c.shape {
@@ -7962,13 +7968,14 @@ mod tests {
                     "Erase Samsung SSD 980, 500 GB, and install the newest ThinFloe",
                 ),
             ] {
+                let shapes = upgrade_shapes(&menu, w, h);
                 for label in common.iter().chain(extra.iter()) {
-                    let (rect, ok) = visible_button(&menu, w, h, label);
+                    let (rect, ok) = visible_in(&shapes, &menu, w, h, label);
                     assert!(ok, "{label:?} at {rect:?} on {w}x{h} is not visible");
                 }
-                let (summary, _) = visible_button(&menu, w, h, summary);
+                let (summary, _) = visible_in(&shapes, &menu, w, h, summary);
                 for label in [note, "Intenso Rainbow, 2.0 GB"] {
-                    let (r, _) = visible_button(&menu, w, h, label);
+                    let (r, _) = visible_in(&shapes, &menu, w, h, label);
                     assert!(
                         r.bottom() < summary.top(),
                         "{label:?} at {r:?} runs into the footer on {w}x{h}"
