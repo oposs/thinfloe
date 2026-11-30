@@ -1014,7 +1014,8 @@ def cmd_remove(kname: str, p: Paths) -> int:
             # this waited for the lock): that card is in, its line stays.
             if now is None or (now.mount, now.mountpoint) != (line.mount, line.mountpoint):
                 return EXIT_OK
-            remove_locked(now, kname, p, deadline)
+            if not remove_locked(now, kname, p, deadline):
+                return EXIT_FAIL
     except Busy:
         log(f"{line.disk} is busy")
         return EXIT_BUSY
@@ -1022,8 +1023,13 @@ def cmd_remove(kname: str, p: Paths) -> int:
 
 
 def remove_locked(line: Line, kname: str, p: Paths, deadline: Deadline,
-                  swapped: bool = False) -> None:
+                  swapped: bool = False) -> bool:
     """Unmount a line's device and drop the line; called under the disk's lock.
+    False when the mount stays (a failed umount -l): then the line and its
+    mount point stay too, no event is sent, and prune drops them once the
+    mount is gone (#104). A line dropped while its mount stays would leave a
+    mount no line names: add skips the device as "already mounted" and the
+    menu offers no Eject, until reboot.
 
     swapped: another medium is in the device now (a card swapped in a
     reader); the old one is gone as if pulled: no sync onto the new one, a
@@ -1051,8 +1057,13 @@ def remove_locked(line: Line, kname: str, p: Paths, deadline: Deadline,
         rc, out, err = run(["umount", "-l", line.mountpoint], deadline.step())
         if rc != 0:
             log(f"umount -l {line.mountpoint} failed: {(err or out).strip()}")
+            mounts = read_mountinfo()
+            if not mounts or line_mounted(line, mounts, p):
+                log(f"{line.device} is still mounted at {line.mountpoint}: line kept")
+                return False
     remove_dir(line.mountpoint)
     commit(p, drop={line.device}, event=event)
+    return True
 
 
 def swapped_line(dev: str, uuid: str, p: Paths) -> Optional[Line]:
@@ -1100,7 +1111,10 @@ def cmd_change(kname: str, p: Paths) -> int:
                 line = swapped_line(dev, uuid, p)
                 if line is not None:
                     log(f"{dev}: another medium, {line.name} is gone")
-                    remove_locked(line, kname, p, deadline, swapped=True)
+                    if not remove_locked(line, kname, p, deadline, swapped=True):
+                        # The card before is still mounted on this node:
+                        # the new one cannot be mounted beside it.
+                        return EXIT_FAIL
         except Busy:
             log(f"{line.disk} is busy")
             return EXIT_BUSY
