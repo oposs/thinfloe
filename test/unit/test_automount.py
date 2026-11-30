@@ -353,6 +353,11 @@ exit 0
 printf 'umount\t%s\n' "$*" | tr ' ' '\t' >> "$FAKE_STATE/calls.log"
 for a; do mp=$a; done
 case " $* " in *" -l "*)
+  # gone: the mount went anyway; empty: mountinfo reads empty after it.
+  case "$FAKE_UMOUNT_LAZY_FAIL" in
+    gone) esc=$(printf '%s' "$mp" | sed 's/ /\\040/g'); MP="$esc" awk '$5 != ENVIRON["MP"]' "$TF_MOUNTINFO" > "$TF_MOUNTINFO.new" && mv "$TF_MOUNTINFO.new" "$TF_MOUNTINFO";;
+    empty) : > "$TF_MOUNTINFO";;
+  esac
   [ -n "$FAKE_UMOUNT_LAZY_FAIL" ] && { echo "umount: $mp: not mounted" >&2; exit 32; };; *)
   [ -n "$FAKE_UMOUNT_BUSY" ] && case "$*" in *"$FAKE_UMOUNT_BUSY"*) echo "umount: target is busy" >&2; exit 32;; esac;;
 esac
@@ -1080,6 +1085,23 @@ class Remove(Commands):
         self.assertEqual(self.calls("umount")[0][1:2], ["-l"])
         self.assertEqual([ln.mountpoint for ln in self.lines()], [str(self.tmp / "media" / "MYSTICK")])
         self.assertTrue((self.tmp / "media" / "MYSTICK").is_dir())
+        self.assertIsNone(self.event())
+
+    def test_failed_lazy_umount_of_a_gone_mount_drops_the_line(self):
+        self.added()
+        self.unplug("sdb")
+        os.environ["FAKE_UMOUNT_LAZY_FAIL"] = "gone"
+        self.assertEqual(self.cmd("remove", "sdb1"), 0)
+        self.assertEqual(self.lines(), [])
+        self.assertEqual(self.event(), ["1", "MYSTICK", "unclean"])
+        self.assertFalse((self.tmp / "media" / "MYSTICK").exists())
+
+    def test_failed_lazy_umount_with_unreadable_mountinfo_keeps_the_line(self):
+        self.added()
+        self.unplug("sdb")
+        os.environ["FAKE_UMOUNT_LAZY_FAIL"] = "empty"
+        self.assertEqual(self.cmd("remove", "sdb1"), 1)
+        self.assertEqual([ln.name for ln in self.lines()], ["MYSTICK"])
         self.assertIsNone(self.event())
 
     def test_kept_line_goes_with_its_mount(self):
