@@ -46,7 +46,10 @@ itself is not written) and gives the machine the demo model name
      50 kB/s to 5 MB/s) so the traffic graph has a shape,
    - writes the monitor's EDID with a size of 398 x 265 mm to
      `/sys/kernel/debug/dri/*/Virtual-1/edid_override` (bytes 21 and 22, the
-     size in the timing descriptors, the checksum). QEMU's EDID says 100
+     size in the timing descriptors, the checksum of block 0; keep the
+     extension block, the whole EDID is 256 bytes), then write `detect` to
+     `/sys/class/drm/card*-Virtual-1/status` so the kernel reads it again
+     (the `edid` file there then shows 40 x 27 cm). QEMU's EDID says 100
      dpi, which gives menu scale 1; this size gives scale 2, a 1440x960
      layout drawn twice as sharp.
 
@@ -58,11 +61,12 @@ itself is not written) and gives the machine the demo model name
    drive `photos`). In Settings, Sound, switch on "Set the volume on this
    machine" and set the slider to about two thirds; the Keyboard tab then
    shows "Volume keys control this machine" on too. If the Sound tab says
-   "The volume is not known yet" (4.13.0, after a session restart with the
-   switch already on), switch it off and on again. Wait five minutes for
+   "The volume is not known yet" (4.13.0 and 4.14.0, after a session
+   restart with the switch already on), switch it off and on again and set
+   the slider again: switching off puts it at 100 %. Wait five minutes for
    the graph, and move the pointer by one pixel every half minute while you
-   wait: after five idle minutes the screen goes dark, and a click then
-   wakes it and lands on a tile. Park the pointer in the corner
+   wait: after five idle minutes the screen goes dark and the graph records
+   nothing until it wakes. Park the pointer in the corner
    (`qmp.py … move 2879 1919 2880 1920`) and take the shots. The menu
    picture is the whole screen; the Settings pictures are the crop
    `1872x858+504+432` (the Keyboard one with the layout list closed, so
