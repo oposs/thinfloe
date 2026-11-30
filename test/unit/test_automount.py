@@ -1207,6 +1207,54 @@ class Change(Commands):
         self.assertEqual(self.cmd("change", "sdb1"), 0)
         self.assertEqual(self.lines(), [])
 
+    def test_remove_waiting_for_the_lock_keeps_the_next_card(self):
+        # remove read card A's line; change swapped in card B before remove
+        # got the disk lock: B's line and mount stay.
+        self.added()
+        real = mod.disk_lock
+
+        def first_change(p, disk, wait=None):
+            mod.disk_lock = real
+            self.swap()
+            self.assertEqual(mod.cmd_change("sdb1", p), 0)
+            return real(p, disk, wait)
+
+        mod.disk_lock = first_change
+        self.addCleanup(setattr, mod, "disk_lock", real)
+        self.assertEqual(mod.cmd_remove("sdb1", self.p), 0)
+        self.assertEqual([(ln.name, ln.uuid) for ln in self.lines()], [("CARD3", "7921-411C")])
+        self.assertNotIn(str(self.tmp / "media" / "CARD3"),
+                         [c[-1] for c in self.calls("umount")])
+
+    def test_remove_after_a_quick_reinsert_is_unclean(self):
+        # The slot was empty for a moment, the unit stops, and by the time
+        # remove looks another card is in: no sync onto it.
+        self.added()
+        self.swap()
+        self.assertEqual(self.cmd("remove", "sdb1"), 0)
+        old = str(self.tmp / "media" / "MYSTICK")
+        self.assertEqual(self.calls("sync"), [])
+        self.assertIn(["umount", "-l", old], self.calls("umount"))
+        self.assertEqual(self.event(), ["1", "MYSTICK", "unclean"])
+        self.assertEqual(self.lines(), [])
+
+    def test_an_ejected_card_still_in_is_not_mounted_again(self):
+        # A reader that reports a medium change with the same card in.
+        self.added()
+        self.assertEqual(self.cmd("eject", "sdb"), 0)
+        self.assertEqual(self.cmd("change", "sdb1"), 0)
+        self.assertEqual(self.lines(), [])
+        self.assertEqual(len(self.calls("mount")), 1)
+
+    def test_the_eject_record_goes_with_the_card(self):
+        # Ejected, taken out (the unit stops), put in again: mounted.
+        self.added()
+        self.assertEqual(self.cmd("eject", "sdb"), 0)
+        self.assertEqual(self.cmd("remove", "sdb1"), 0)
+        self.assertEqual(self.cmd("change", "sdb1"), 0)
+        self.assertEqual([ln.name for ln in self.lines()], ["MYSTICK"])
+        self.assertFalse((self.tmp / "run" / "automount" / "ejected" / "sdb1").exists())
+
     def test_budget_fits_the_unit(self):
         unit = (REPO / "overlay" / "etc" / "systemd" / "system"
                 / "thinfloe-automount-change@.service").read_text()

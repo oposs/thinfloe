@@ -30,9 +30,12 @@ with `DISK_MEDIA_CHANGE=1` and a file system also starts
 `thinfloe-automount-change@<kname>.service` (`change`), through `RUN+=`
 and `systemctl --no-block start`: systemd starts a unit named in
 `SYSTEMD_WANTS` for a device that is already up only the first time the
-name appears. A partitioned card swapped while a partition is mounted is
-not covered: the rule leaves a disk with a partition table alone, and the
-kernel cannot rescan the partitions of a disk in use.
+name appears. Known limits: a card with a partition table swapped while a
+partition is mounted is not covered (the rule leaves a disk with a
+partition table alone, and the kernel cannot rescan the partitions of a
+disk in use; unmounted, the rescan gives the partitions remove and add
+events, and their units follow); two cards with the same UUID (written from
+one image) look like one card.
 
 Name: the file system label, else its UUID, else `disk`; `/`, control
 characters (C1 too) and leading dots replaced, cut to 255 bytes, a name in
@@ -122,14 +125,21 @@ no `/`, no `.`, at most 32 characters), 3 busy (nothing changed). The menu calls
 - `remove`: medium gone, `umount -l` and an `unclean` event; medium still
   there (the unit stopped at shutdown), `sync -f` and a plain `umount`, no
   event. Gone means no device node, size 0, or a udev record without a file
-  system (a whole-disk card swapped in a reader keeps its node and a size);
-  a udev record that cannot be read counts as there.
+  system or with another UUID than the line's (a whole-disk card swapped in
+  a reader keeps its node and a size); a udev record that cannot be read
+  counts as there. A line that is another mount by the time `remove` holds
+  the disk lock (`change` swapped the card meanwhile) is left alone.
 - `change`: a medium change with a file system. When the device has a
   line whose UUID is not the new file system's, the card before is gone as
   if pulled: no `sync` onto the new card, `umount -l` and an `unclean`
   event. Then `add`. A line with the same UUID, or without one on either
   side, is kept: the first card in a reader starts `add` and `change` at
-  once. Budget: one `remove` and one `add` (`TimeoutStartSec=120`).
+  once. A card ejected in the menu and still in is not mounted again (nor
+  the same card taken out and put back within a second, which looks the
+  same; after a longer pause the slot reads empty and it is mounted): eject
+  records its UUID in `/run/thinfloe/automount/ejected/<kname>`, which
+  `remove` (the medium went) and the next mount delete. Budget: one
+  `remove` and one `add` (`TimeoutStartSec=120`).
 - `eject`: `sync -f` and `umount` of every partition of the disk, the
   lines go, a `clean` event; then a stick is powered off (below).
 - `release`: as eject, without event and power-off; for the writer. Before
@@ -258,7 +268,10 @@ Not covered by QEMU; to be done once on real machines:
   afterwards is mounted again;
 - a USB card reader with a card swap: the old card's line goes, the new card
   is mounted, the reader is never powered off after an eject; also a quick
-  swap within a second after an eject, and a quick swap of a mounted card;
+  swap within a second of taking the ejected card out, and a quick swap of a mounted card,
+  each with a card with and one without a partition table; an ejected card
+  left in for a minute is not mounted again (`udevadm monitor --property`
+  shows whether the reader reports `DISK_MEDIA_CHANGE=1` without a swap);
 - a laptop's internal reader on USB, which reports one LUN and no
   `ID_DRIVE_FLASH_*`: check which `kind` it gets and that eject does not
   power it off for good;

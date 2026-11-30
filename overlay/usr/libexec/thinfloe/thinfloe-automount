@@ -25,7 +25,9 @@ one line, pid<TAB>id, with the id that "thinfloe-upgrade drives" reports
 (sn-<serial> or nosn, then size and a partition table fingerprint); it is
 put in place and deleted only under an flock of the hold directory. release
 records the kernel names it unmounts, one per line, in
-automount/released/<disk>; remount mounts those and nothing else.
+automount/released/<disk>; remount mounts those and nothing else. eject
+records the UUID of each card it unmounts in automount/ejected/<kname>, so
+change does not mount a card again that is still in.
 """
 
 import fcntl
@@ -930,6 +932,7 @@ def add_locked(d: Dev, p: Paths, deadline: Optional[Deadline] = None) -> int:
         kind = "card" if is_card(d, luns_on_parent(d, p)) else "stick"
         commit(p, add=Line(d.devnode, d.disk, name, mp, d.fstype, d.size_bytes,
                            d.model, kind, uuid=d.uuid))
+        forget_ejected(p, d.kname)
     finally:
         unreserve(p, name)
     log(f"mounted {d.devnode} at {mp}")
@@ -959,11 +962,13 @@ def cmd_add(kname: str, p: Paths, deadline: Optional[Deadline] = None) -> int:
         return EXIT_BUSY
 
 
-def medium_present(kname: str, p: Paths, timeout: float = 3) -> bool:
+def medium_present(kname: str, p: Paths, timeout: float = 3, uuid: str = "") -> bool:
     """The medium is still in place: the node is there, with a size, and
-    udev still sees a file system on it. A card swapped in a reader keeps
-    the node and the size; udev's record of it then has no file system.
-    Properties that cannot be read (udev stopping) do not count as gone.
+    udev still sees a file system on it, with the UUID uuid when both are
+    known. A card swapped in a reader keeps the node and the size; udev's
+    record of it then has no file system, or another card's (a quick
+    hand). Properties that cannot be read (udev stopping) do not count as
+    gone.
     """
     if not os.path.exists(os.path.join(p.dev, kname)):
         return False
@@ -971,12 +976,30 @@ def medium_present(kname: str, p: Paths, timeout: float = 3) -> bool:
     if not (size.isdigit() and int(size) > 0):
         return False
     props = udev_query(kname, p, timeout)
-    return props is None or bool(props.get("ID_FS_TYPE"))
+    if props is None:
+        return True
+    if not props.get("ID_FS_TYPE"):
+        return False
+    now = props.get("ID_FS_UUID", "")
+    return not (uuid and now and now != uuid)
+
+
+def ejected_path(p: Paths, kname: str) -> str:
+    return os.path.join(state_dir(p), "ejected", kname)
+
+
+def forget_ejected(p: Paths, kname: str) -> None:
+    try:
+        os.unlink(ejected_path(p, kname))
+    except OSError:
+        pass
 
 
 def cmd_remove(kname: str, p: Paths) -> int:
     deadline = Deadline(REMOVE_BUDGET)
     dev = os.path.join(p.dev, kname)
+    # The medium went: a card ejected before it is no longer in.
+    forget_ejected(p, kname)
     prune(p)
     line = next((ln for ln in read_lines(p) if ln.device == dev), None)
     if line is None:
@@ -986,9 +1009,12 @@ def cmd_remove(kname: str, p: Paths) -> int:
         # pulled while it was being mounted still loses its line.
         with disk_lock(p, line.disk, deadline.lock_wait()):
             prune(p)
-            if not any(ln.device == dev for ln in read_lines(p)):
+            now = next((ln for ln in read_lines(p) if ln.device == dev), None)
+            # Another mount since the read (change swapped the card while
+            # this waited for the lock): that card is in, its line stays.
+            if now is None or (now.mount, now.mountpoint) != (line.mount, line.mountpoint):
                 return EXIT_OK
-            remove_locked(line, kname, p, deadline)
+            remove_locked(now, kname, p, deadline)
     except Busy:
         log(f"{line.disk} is busy")
         return EXIT_BUSY
@@ -1008,7 +1034,8 @@ def remove_locked(line: Line, kname: str, p: Paths, deadline: Deadline,
     # Each step keeps (1 + KILL_WAIT) s for every step after it,
     # so the umount -l always gets its turn within the budget.
     per = 1.0 + KILL_WAIT
-    if not swapped and medium_present(kname, p, deadline.step(reserve=3 * per, cap=3)):
+    if not swapped and medium_present(kname, p, deadline.step(reserve=3 * per, cap=3),
+                                      line.uuid):
         # The stick is still there (shutdown, or a udev remove with
         # the medium in place): unmount it properly, no event.
         event = None
@@ -1060,6 +1087,11 @@ def cmd_change(kname: str, p: Paths) -> int:
     line = swapped_line(dev, uuid, p)
     if line is None:
         if any(ln.device == dev for ln in read_lines(p)):
+            return EXIT_OK
+        if uuid and read_text(ejected_path(p, kname)) == uuid:
+            # The card ejected in the menu is still in: a reader that
+            # reports a medium change without a swap must not mount it again.
+            log(f"{kname} not mounted: ejected, still in")
             return EXIT_OK
     else:
         try:
@@ -1145,6 +1177,12 @@ def unmount_disk(disk: str, p: Paths, event: bool,
         log(f"{disk}: partly unmounted, still mounted: {left}")
     for ln in done:
         remove_dir(ln.mountpoint)
+        if event and ln.uuid:
+            # change does not mount this card again while it stays in.
+            try:
+                atomic_write(ejected_path(p, os.path.basename(ln.device)), ln.uuid + "\n")
+            except OSError as e:
+                log(f"eject of {ln.name} not recorded: {e}")
     if not event and done:
         journal(f"released {disk}: {', '.join(ln.name for ln in done)}")
     ejected = event and status == EXIT_OK
