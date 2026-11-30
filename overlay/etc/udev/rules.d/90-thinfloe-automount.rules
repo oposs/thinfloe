@@ -18,6 +18,15 @@
 # down, the unit's BindsTo= stops the service and the helper unmounts and
 # removes the entry. The next change event with a file system makes the device
 # ready again and starts the unit.
+#
+# A card swapped so quickly that the kernel never sees the slot empty gives
+# one change event, with the new card's file system: the device stays ready
+# and the unit of the card before stays active, so SYSTEMD_WANTS starts
+# nothing (#99). A medium change with a file system therefore also starts
+# thinfloe-automount-change@<kernel name>.service, which unmounts the card
+# before if its UUID is not the new one and mounts the new card. systemd only
+# starts a unit in SYSTEMD_WANTS that is new to a device already up, so this
+# start goes through RUN.
 
 ACTION=="remove", GOTO="thinfloe_automount_end"
 SUBSYSTEM!="block", GOTO="thinfloe_automount_end"
@@ -38,5 +47,6 @@ ENV{.TF_AUTOMOUNT}!="1", GOTO="thinfloe_automount_end"
 ACTION=="change", ENV{DEVTYPE}=="disk", ENV{ID_FS_USAGE}!="filesystem", ENV{SYSTEMD_READY}="0", GOTO="thinfloe_automount_end"
 ACTION=="change", ENV{ID_FS_USAGE}=="filesystem", ENV{SYSTEMD_READY}="1"
 ENV{ID_FS_USAGE}=="filesystem", TAG+="systemd", ENV{SYSTEMD_WANTS}+="thinfloe-automount@%k.service"
+ACTION=="change", ENV{DISK_MEDIA_CHANGE}=="1", ENV{ID_FS_USAGE}=="filesystem", RUN+="/usr/bin/systemctl --no-block start thinfloe-automount-change@%k.service"
 
 LABEL="thinfloe_automount_end"

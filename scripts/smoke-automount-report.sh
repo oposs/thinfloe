@@ -11,7 +11,8 @@
 # slot 0 through the QEMU monitor: it takes the card out after
 # SMOKE-AUTOMOUNT-SWAP-OUT and puts CARD2 (two.txt) in after
 # SMOKE-AUTOMOUNT-SWAP-IN, and swaps it for CARD3 (three.txt) after
-# SMOKE-AUTOMOUNT-SWAP2-OUT and SMOKE-AUTOMOUNT-SWAP2-IN. A second stick
+# SMOKE-AUTOMOUNT-SWAP2-OUT and SMOKE-AUTOMOUNT-SWAP2-IN, and the mounted CARD3
+# for CARD4 (four.txt) in one go after SMOKE-AUTOMOUNT-SWAP3. A second stick
 # (serial SMOKES, vfat labelled FLOEDROP) must not land on FloeDrop's tmpfs
 # at $MEDIA/FloeDrop.
 
@@ -149,13 +150,10 @@ sleep 3
 check "the card reader stays powered ($C_DISK still there)" \
     '[ -n "$C_DISK" ] && [ -e "/sys/class/block/$C_DISK" ]'
 
-# The ejected card out, the next one in: a card for a mixed batch. The kernel
-# must see the slot empty before the card goes in: a swap it never sees empty
-# leaves the ejected card's thinfloe-automount@ unit running, and the next
-# card is not mounted (#99).
+# The ejected card out and the next one in at once: the kernel never sees the
+# slot empty, the ejected card's thinfloe-automount@ unit stays active, and
+# only thinfloe-automount-change@ mounts the next card (#99).
 say "SMOKE-AUTOMOUNT-SWAP2-OUT"
-check "the kernel sees slot 0 empty after the ejected card went ($C_DISK)" \
-    'wait_for 30 no_medium "$C_DISK"'
 say "SMOKE-AUTOMOUNT-SWAP2-IN"
 if wait_for 60 has_line CARD3; then
     ok "the card after an ejected one is automounted as CARD3"
@@ -169,19 +167,35 @@ check "CARD3 is on the reader's disk $C_DISK, kind card" \
 check "$MEDIA/CARD3/three.txt is readable" \
     '[ "$(cat "$MEDIA/CARD3/three.txt" 2>/dev/null)" = "card three" ]'
 
-# eject all with two sticks (SMOKEU and FLOEDROP1) and a card (CARD3): one
+# The mounted CARD3 swapped for CARD4 in one go, no empty slot in between:
+# CARD3 went as if pulled, CARD4 is mounted (#99).
+say "SMOKE-AUTOMOUNT-SWAP3"
+if wait_for 60 has_line CARD4; then
+    ok "the card swapped for a mounted one is automounted as CARD4"
+else
+    bad "the card swapped for a mounted one is automounted as CARD4"
+    show_state
+fi
+check "the swapped-out CARD3 lost its line and mount point" \
+    'no_line CARD3 && ! findmnt -rn "$MEDIA/CARD3" >/dev/null && [ ! -e "$MEDIA/CARD3" ]'
+check "the event file says CARD3 went unclean ($(cut -f 2- "$EVENT" 2>/dev/null | tr '\t' ' '))" \
+    'event_is CARD3 unclean'
+check "$MEDIA/CARD4/four.txt is readable" \
+    '[ "$(cat "$MEDIA/CARD4/four.txt" 2>/dev/null)" = "card four" ]'
+
+# eject all with two sticks (SMOKEU and FLOEDROP1) and a card (CARD4): one
 # event for the batch, every name, the count and one card.
 check "two sticks and a card are mounted before eject all" \
-    'has_line SMOKEU && has_line FLOEDROP1 && has_line CARD3'
+    'has_line SMOKEU && has_line FLOEDROP1 && has_line CARD4'
 "$HELPER" eject all
 rc=$?
 check "eject all exits 0 and leaves no line (exit $rc)" '[ "$rc" -eq 0 ] && [ ! -s "$LIST" ]'
 check "the ejected stick's mount is gone" \
     '! findmnt -rn "$MEDIA/SMOKEU" >/dev/null && [ ! -e "$MEDIA/SMOKEU" ]'
 check "the ejected card's mount is gone" \
-    '! findmnt -rn "$MEDIA/CARD3" >/dev/null && [ ! -e "$MEDIA/CARD3" ]'
+    '! findmnt -rn "$MEDIA/CARD4" >/dev/null && [ ! -e "$MEDIA/CARD4" ]'
 check "the event file says two sticks and a card went clean, count 3, one card ($(cut -f 2- "$EVENT" 2>/dev/null | tr '\t' ' '))" \
-    'event_is_batch "CARD3 FLOEDROP1 SMOKEU" clean 3 1'
+    'event_is_batch "CARD4 FLOEDROP1 SMOKEU" clean 3 1'
 check "the stick is powered off ($U_DISK gone)" \
     '[ -n "$U_DISK" ] && wait_for 10 [ ! -e "/sys/class/block/$U_DISK" ]'
 sleep 3

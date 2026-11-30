@@ -315,6 +315,13 @@ class Lines(Base):
         self.assertEqual(mod.parse_lines(eight + "\tx\n")[0].mount, 0)
         self.assertEqual(mod.parse_lines(eight + "\t7\textra\n")[0].mount, 7)
 
+    def test_uuid_field_is_optional(self):
+        nine = "\t".join(["/dev/sdb1", "sdb", "N", "/m/N", "vfat", "5", "M", "stick", "7"])
+        self.assertEqual(mod.parse_lines(nine + "\n")[0].uuid, "")
+        self.assertEqual(mod.parse_lines(nine + "\t1234-ABCD\textra\n")[0].uuid, "1234-ABCD")
+        line = mod.Line("/dev/sdb1", "sdb", "N", "/m/N", "vfat", 5, "M", "stick", 7, "1234-ABCD")
+        self.assertEqual(mod.format_lines([line]), nine + "\t1234-ABCD\n")
+
     def test_format_keeps_one_line_per_entry(self):
         line = mod.Line("/dev/sdb1", "sdb", "a\tb", "/m/a", "vfat", 1, "Mo\ndel", "stick")
         text = mod.format_lines([line])
@@ -462,7 +469,7 @@ class Add(Commands):
             str(self.tmp / "dev" / "sdb1"), str(mp)])
         self.assertEqual(self.lines(), [mod.Line(
             str(self.tmp / "dev" / "sdb1"), "sdb", "MYSTICK", str(mp), "vfat",
-            2048 * 512, "Flash", "stick", mount=1)])
+            2048 * 512, "Flash", "stick", mount=1, uuid="1234-ABCD")])
         self.assertEqual(os.stat(self.tmp / "run" / "removable").st_mode & 0o777, 0o644)
 
     def test_add_ntfs_uses_ntfs3(self):
@@ -1116,6 +1123,95 @@ class Remove(Commands):
         self.stick("sdc", label="X")
         self.assertEqual(self.cmd("add", "sdc1"), 0)
         self.assertEqual(self.lines()[0].name, "X")
+
+
+class Change(Commands):
+    """change: a medium change of a disk with a file system (#99)."""
+
+    def added(self, disk="sdb", **kw):
+        self.stick(disk, kind_card=True, **kw)
+        self.assertEqual(self.cmd("add", disk + "1"), 0)
+
+    def swap(self, label="CARD3", uuid="7921-411C", kname="sdb1"):
+        os.environ[f"TF_UDEV_PROPS_{kname}"] = (
+            f"ID_FS_TYPE=vfat\nID_FS_LABEL={label}\nID_FS_UUID={uuid}\n"
+            "ID_MODEL=Reader\nID_BUS=usb\nID_SERIAL_SHORT=AA\nID_DRIVE_FLASH_SD=1\n")
+
+    def test_card_swapped_after_eject_is_mounted(self):
+        # The ejected card's unit stays active, so only change mounts the next.
+        self.added()
+        self.assertEqual(self.cmd("eject", "sdb"), 0)
+        self.swap()
+        self.assertEqual(self.cmd("change", "sdb1"), 0)
+        [ln] = self.lines()
+        self.assertEqual((ln.name, ln.kind, ln.uuid), ("CARD3", "card", "7921-411C"))
+        self.assertTrue((self.tmp / "media" / "CARD3").is_dir())
+        self.assertEqual(self.event(), ["1", "MYSTICK", "clean"])
+
+    def test_mounted_card_swapped_is_unclean_and_the_next_is_mounted(self):
+        self.added()
+        self.swap()
+        self.assertEqual(self.cmd("change", "sdb1"), 0)
+        old = str(self.tmp / "media" / "MYSTICK")
+        # The old card is gone: no sync onto the new one, a lazy umount.
+        self.assertEqual([c for c in self.calls("sync") if old in c], [])
+        self.assertIn(["umount", "-l", old], self.calls("umount"))
+        self.assertNotIn(["umount", old], self.calls("umount"))
+        self.assertEqual(self.event(), ["1", "MYSTICK", "unclean"])
+        self.assertFalse(Path(old).exists())
+        self.assertEqual([(ln.name, ln.uuid) for ln in self.lines()], [("CARD3", "7921-411C")])
+
+    def test_same_card_changes_nothing(self):
+        # The first card in a reader starts the unit and change at once.
+        self.added()
+        before = [c for c in self.calls() if c[0] != "udevadm"]
+        self.assertEqual(self.cmd("change", "sdb1"), 0)
+        self.assertEqual([c for c in self.calls() if c[0] != "udevadm"], before)
+        self.assertEqual([ln.name for ln in self.lines()], ["MYSTICK"])
+        self.assertIsNone(self.event())
+
+    def test_first_card_is_mounted_by_change_too(self):
+        self.stick(kind_card=True)
+        self.assertEqual(self.cmd("change", "sdb1"), 0)
+        self.assertEqual(self.cmd("add", "sdb1"), 0)
+        self.assertEqual([ln.name for ln in self.lines()], ["MYSTICK"])
+        self.assertEqual(len(self.calls("mount")), 1)
+
+    def test_no_file_system_or_no_record_changes_nothing(self):
+        self.added()
+        before = [c for c in self.calls() if c[0] != "udevadm"]
+        os.environ["TF_UDEV_PROPS_sdb1"] = "ID_BUS=usb\n"
+        self.assertEqual(self.cmd("change", "sdb1"), 0)
+        del os.environ["TF_UDEV_PROPS_sdb1"]   # the fake udevadm prints nothing
+        self.assertEqual(self.cmd("change", "sdb1"), 0)
+        self.assertEqual([c for c in self.calls() if c[0] != "udevadm"], before)
+        self.assertEqual([ln.name for ln in self.lines()], ["MYSTICK"])
+
+    def test_a_line_without_uuid_is_kept(self):
+        # A line of an older helper, or a file system without a UUID: no
+        # way to tell a swap, so nothing is unmounted.
+        self.added()
+        lines = self.lines()
+        lines[0].uuid = ""
+        (self.tmp / "run" / "removable").write_text(mod.format_lines(lines))
+        self.swap()
+        self.assertEqual(self.cmd("change", "sdb1"), 0)
+        self.assertEqual([ln.name for ln in self.lines()], ["MYSTICK"])
+        self.assertIsNone(self.event())
+
+    def test_change_honours_a_hold(self):
+        self.added()
+        self.assertEqual(self.cmd("eject", "sdb"), 0)
+        self.swap()
+        self.write("run/automount/hold/sdb", f"{os.getpid()}\tsn-AA:2048:ff\n")
+        self.assertEqual(self.cmd("change", "sdb1"), 0)
+        self.assertEqual(self.lines(), [])
+
+    def test_budget_fits_the_unit(self):
+        unit = (REPO / "overlay" / "etc" / "systemd" / "system"
+                / "thinfloe-automount-change@.service").read_text()
+        start = int(re.search(r"^TimeoutStartSec=(\d+)$", unit, re.M).group(1))
+        self.assertLess(mod.REMOVE_BUDGET + mod.ADD_BUDGET + 5, start)
 
 
 class Eject(Commands):

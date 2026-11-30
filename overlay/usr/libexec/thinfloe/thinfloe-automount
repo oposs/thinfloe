@@ -14,11 +14,12 @@ trees.
 
 Contract file line (readers ignore unknown trailing fields):
 
-    device<TAB>disk<TAB>name<TAB>mountpoint<TAB>fstype<TAB>size_bytes<TAB>model<TAB>kind<TAB>mount
+    device<TAB>disk<TAB>name<TAB>mountpoint<TAB>fstype<TAB>size_bytes<TAB>model<TAB>kind<TAB>mount<TAB>uuid
 
 kind is stick or card; mount is a number each mount gets, counted per boot
 in automount/mount-seq, so a card swapped for one of the same name is a
-new line to the OSD (0 in a line of an older helper). A line counts only while mountinfo shows its device
+new line to the OSD (0 in a line of an older helper); uuid is the file
+system's UUID, which change compares ("" when unknown). A line counts only while mountinfo shows its device
 at its mount point; every command drops the others first. A write hold is
 one line, pid<TAB>id, with the id that "thinfloe-upgrade drives" reports
 (sn-<serial> or nosn, then size and a partition table fingerprint); it is
@@ -132,6 +133,7 @@ class Line:
     model: str
     kind: str
     mount: int = 0   # the number of the mount, per boot; 0 in a line of an older helper
+    uuid: str = ""   # the file system's UUID (udev's ID_FS_UUID); "" when unknown
 
 
 def read_text(path: str) -> str:
@@ -365,7 +367,8 @@ def parse_lines(text: str) -> List[Line]:
         except ValueError:
             continue
         mount = int(f[8]) if len(f) > 8 and f[8].isascii() and f[8].isdigit() else 0
-        out.append(Line(f[0], f[1], f[2], f[3], f[4], size, f[6], f[7], mount))
+        uuid = f[9] if len(f) > 9 else ""
+        out.append(Line(f[0], f[1], f[2], f[3], f[4], size, f[6], f[7], mount, uuid))
     return out
 
 
@@ -373,7 +376,7 @@ def format_lines(lines: List[Line]) -> str:
     return "".join(
         "\t".join(one_line(str(v)) for v in (
             ln.device, ln.disk, ln.name, ln.mountpoint, ln.fstype, ln.size_bytes,
-            ln.model, ln.kind, ln.mount)) + "\n"
+            ln.model, ln.kind, ln.mount, ln.uuid)) + "\n"
         for ln in lines)
 
 
@@ -926,7 +929,7 @@ def add_locked(d: Dev, p: Paths, deadline: Optional[Deadline] = None) -> int:
             return EXIT_FAIL
         kind = "card" if is_card(d, luns_on_parent(d, p)) else "stick"
         commit(p, add=Line(d.devnode, d.disk, name, mp, d.fstype, d.size_bytes,
-                           d.model, kind))
+                           d.model, kind, uuid=d.uuid))
     finally:
         unreserve(p, name)
     log(f"mounted {d.devnode} at {mp}")
@@ -985,33 +988,91 @@ def cmd_remove(kname: str, p: Paths) -> int:
             prune(p)
             if not any(ln.device == dev for ln in read_lines(p)):
                 return EXIT_OK
-            event = (line.name, "unclean")
-            lazy = True
-            # Each step keeps (1 + KILL_WAIT) s for every step after it,
-            # so the umount -l always gets its turn within the budget.
-            per = 1.0 + KILL_WAIT
-            if medium_present(kname, p, deadline.step(reserve=3 * per, cap=3)):
-                # The stick is still there (shutdown, or a udev remove with
-                # the medium in place): unmount it properly, no event.
-                event = None
-                run(["sync", "-f", line.mountpoint], deadline.step(reserve=2 * per))
-                lazy = run(["umount", line.mountpoint], deadline.step(reserve=per))[0] != 0
-            else:
-                _, state, _ = run(["systemctl", "is-system-running"],
-                                  deadline.step(reserve=per, cap=10))
-                if state.strip() == "stopping":
-                    event = None
-            if lazy:
-                # Pulled, or busy: whatever is open stays open until closed.
-                rc, out, err = run(["umount", "-l", line.mountpoint], deadline.step())
-                if rc != 0:
-                    log(f"umount -l {line.mountpoint} failed: {(err or out).strip()}")
-            remove_dir(line.mountpoint)
-            commit(p, drop={dev}, event=event)
+            remove_locked(line, kname, p, deadline)
     except Busy:
         log(f"{line.disk} is busy")
         return EXIT_BUSY
     return EXIT_OK
+
+
+def remove_locked(line: Line, kname: str, p: Paths, deadline: Deadline,
+                  swapped: bool = False) -> None:
+    """Unmount a line's device and drop the line; called under the disk's lock.
+
+    swapped: another medium is in the device now (a card swapped in a
+    reader); the old one is gone as if pulled: no sync onto the new one, a
+    lazy umount and an unclean event.
+    """
+    event = (line.name, "unclean")
+    lazy = True
+    # Each step keeps (1 + KILL_WAIT) s for every step after it,
+    # so the umount -l always gets its turn within the budget.
+    per = 1.0 + KILL_WAIT
+    if not swapped and medium_present(kname, p, deadline.step(reserve=3 * per, cap=3)):
+        # The stick is still there (shutdown, or a udev remove with
+        # the medium in place): unmount it properly, no event.
+        event = None
+        run(["sync", "-f", line.mountpoint], deadline.step(reserve=2 * per))
+        lazy = run(["umount", line.mountpoint], deadline.step(reserve=per))[0] != 0
+    else:
+        _, state, _ = run(["systemctl", "is-system-running"],
+                          deadline.step(reserve=per, cap=10))
+        if state.strip() == "stopping":
+            event = None
+    if lazy:
+        # Pulled, or busy: whatever is open stays open until closed.
+        rc, out, err = run(["umount", "-l", line.mountpoint], deadline.step())
+        if rc != 0:
+            log(f"umount -l {line.mountpoint} failed: {(err or out).strip()}")
+    remove_dir(line.mountpoint)
+    commit(p, drop={line.device}, event=event)
+
+
+def swapped_line(dev: str, uuid: str, p: Paths) -> Optional[Line]:
+    """The line of dev when it names another file system than uuid.
+
+    A line or a file system without a UUID cannot show a swap: None.
+    """
+    line = next((ln for ln in read_lines(p) if ln.device == dev), None)
+    if line is None or not uuid or not line.uuid or line.uuid == uuid:
+        return None
+    return line
+
+
+def cmd_change(kname: str, p: Paths) -> int:
+    """A medium change on kname with a file system on it.
+
+    The udev rule starts thinfloe-automount-change@<kname>.service for it.
+    A card swapped in a reader without the kernel seeing the slot empty
+    leaves thinfloe-automount@<kname>.service active (from the card before,
+    mounted or ejected), so that unit starts nothing (#99). Here the line of
+    the card before goes, as if pulled, when its UUID is not the new one;
+    then the new card is added. A line with the same UUID is kept: the first
+    card in a reader starts the add unit and this one at once.
+    """
+    deadline = Deadline(REMOVE_BUDGET)
+    props = udev_query(kname, p, deadline.step(cap=10))
+    if not props or not props.get("ID_FS_TYPE"):
+        return EXIT_OK
+    uuid = props.get("ID_FS_UUID", "")
+    dev = os.path.join(p.dev, kname)
+    prune(p)
+    line = swapped_line(dev, uuid, p)
+    if line is None:
+        if any(ln.device == dev for ln in read_lines(p)):
+            return EXIT_OK
+    else:
+        try:
+            with disk_lock(p, line.disk, deadline.lock_wait()):
+                prune(p)
+                line = swapped_line(dev, uuid, p)
+                if line is not None:
+                    log(f"{dev}: another medium, {line.name} is gone")
+                    remove_locked(line, kname, p, deadline, swapped=True)
+        except Busy:
+            log(f"{line.disk} is busy")
+            return EXIT_BUSY
+    return cmd_add(kname, p)
 
 
 def power_off(disk: str, p: Paths) -> None:
@@ -1153,7 +1214,7 @@ def cmd_remount(disk: str, p: Paths) -> int:
     return EXIT_BUSY if EXIT_BUSY in codes else EXIT_OK
 
 
-USAGE = "usage: thinfloe-automount add|remove <kname> | eject <disk>|all | release|remount <disk>"
+USAGE = "usage: thinfloe-automount add|remove|change <kname> | eject <disk>|all | release|remount <disk>"
 
 
 def main(argv: List[str]) -> int:
@@ -1171,6 +1232,8 @@ def main(argv: List[str]) -> int:
             return cmd_add(arg, p)
         if cmd == "remove":
             return cmd_remove(arg, p)
+        if cmd == "change":
+            return cmd_change(arg, p)
         if cmd == "eject":
             return cmd_unmount(arg, p, True)
         if cmd == "release":
