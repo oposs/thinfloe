@@ -275,8 +275,9 @@ async fn next_found(browse: &mut Browse, limit: Duration) -> String {
 /// and notes when its stdin closed. The daemon waits GOODBYE_WAIT (200 ms) between the
 /// goodbye and the close; a daemon that closed stdin first would send the goodbye within
 /// milliseconds of it, so the test asks for half that gap. The goodbye's time is when its
-/// packet arrives, not the browse's Lost, which comes a second later (RFC 6762 10.1). Both
-/// times are from `/proc/uptime` (10 ms steps), read with a shell builtin in the helper.
+/// packet arrives, not the browse's Lost, which comes a second later (RFC 6762 10.1): the
+/// kernel's receive stamp, on the clock of `/proc/uptime`. The EOF time is from
+/// `/proc/uptime` (10 ms steps), read with a shell builtin in the helper.
 #[test]
 fn the_service_is_withdrawn_before_the_radio_goes() {
     let Some((a, _b)) = enter("the_service_is_withdrawn_before_the_radio_goes") else {
@@ -340,15 +341,26 @@ fn goodbye_watch(index: u32, instance: String) -> std::thread::JoinHandle<f64> {
     socket
         .set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap();
+    let on: libc::c_int = 1;
+    // SAFETY: setsockopt on an open socket with a c_int option of its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(&socket),
+            libc::SOL_SOCKET,
+            libc::SO_TIMESTAMPNS,
+            (&on as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "SO_TIMESTAMPNS: {}", std::io::Error::last_os_error());
     let socket = std::net::UdpSocket::from(socket);
     std::thread::spawn(move || {
         let end = Instant::now() + Duration::from_secs(5);
         let mut buf = [0u8; 9000];
         while Instant::now() < end {
-            let Ok(n) = socket.recv(&mut buf) else {
+            let Some((n, now)) = recv_stamped(&socket, &mut buf) else {
                 continue;
             };
-            let now = uptime(&std::fs::read_to_string("/proc/uptime").unwrap());
             let Ok(m) = Message::decode(&buf[..n]) else {
                 continue;
             };
@@ -363,6 +375,63 @@ fn goodbye_watch(index: u32, instance: String) -> std::thread::JoinHandle<f64> {
         }
         panic!("no goodbye packet for {instance} within 5 s");
     })
+}
+
+/// One datagram: its length and the time the kernel took it in, on the clock of
+/// `/proc/uptime`. The kernel stamps it in CLOCK_REALTIME (SO_TIMESTAMPNS); the offset
+/// to `/proc/uptime` itself is read after the receive (10 ms steps). Not CLOCK_BOOTTIME:
+/// `/proc/uptime` was 0.67 s behind it on the development host. So a
+/// stall of this thread between the packet's arrival and its read does not move the time:
+/// read late, the goodbye looked closer to the helper's EOF than it was (#107). None on a
+/// timeout.
+fn recv_stamped(socket: &std::net::UdpSocket, buf: &mut [u8]) -> Option<(usize, f64)> {
+    use std::os::fd::AsRawFd;
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    // u64 for the alignment of a cmsghdr.
+    let mut control = [0u64; 16];
+    // SAFETY: an all-zero msghdr is valid; the pointers set below outlive the call.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = std::mem::size_of_val(&control) as _;
+    // SAFETY: recvmsg on an open socket with a msghdr whose buffers are valid.
+    let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, 0) };
+    if n < 0 {
+        return None;
+    }
+    // SAFETY: the CMSG macros walk the control buffer recvmsg filled, within msg_controllen.
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+    while !cmsg.is_null() {
+        // SAFETY: cmsg points at a header inside the control buffer.
+        let c = unsafe { &*cmsg };
+        if c.cmsg_level == libc::SOL_SOCKET && c.cmsg_type == libc::SCM_TIMESTAMPNS {
+            // SAFETY: an SCM_TIMESTAMPNS message carries one timespec.
+            let ts: libc::timespec =
+                unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast()) };
+            let stamped = ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9;
+            let real = clock(libc::CLOCK_REALTIME);
+            let up = uptime(&std::fs::read_to_string("/proc/uptime").unwrap());
+            return Some((n as usize, stamped - (real - up)));
+        }
+        // SAFETY: as above.
+        cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
+    }
+    panic!("a packet without its SO_TIMESTAMPNS stamp");
+}
+
+/// Seconds on `id`.
+fn clock(id: libc::clockid_t) -> f64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is a valid timespec for clock_gettime to fill.
+    assert_eq!(unsafe { libc::clock_gettime(id, &mut ts) }, 0);
+    ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
 }
 
 /// The seconds of the first field of a `/proc/uptime` line.
