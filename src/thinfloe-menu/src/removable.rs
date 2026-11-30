@@ -1,7 +1,8 @@
 //! The sticks and cards the automount helper keeps mounted, read from its
 //! contract file `/run/thinfloe/removable`: one line per mounted partition,
-//! `device<TAB>disk<TAB>name<TAB>mountpoint<TAB>fstype<TAB>size_bytes<TAB>model<TAB>kind<TAB>mount`,
-//! mount a number per mount, counted per boot (0 when missing or not a number).
+//! `device<TAB>disk<TAB>name<TAB>mountpoint<TAB>fstype<TAB>size_bytes<TAB>model<TAB>kind<TAB>mount<TAB>uuid`,
+//! mount a number per mount, counted per boot (0 when missing or not a number);
+//! uuid is for the helper, not read here.
 //! The helper is trusted, the file is parsed as if it were not: bounded read,
 //! malformed lines dropped, names made printable, the disk name restricted to
 //! what may be handed to the helper again. Unknown trailing fields are

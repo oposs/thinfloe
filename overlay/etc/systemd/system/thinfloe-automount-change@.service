@@ -1,0 +1,16 @@
+[Unit]
+Description=Check removable storage %I after a medium change
+# Started by the udev rule 90-thinfloe-automount.rules on a medium change of
+# %I that shows a file system, never enabled. A card swapped in a reader
+# without an empty slot in between leaves thinfloe-automount@%i.service
+# active, so that unit starts nothing; "change" unmounts the card before when
+# its UUID is not the new one and mounts the new card. No Before= on
+# anything: a unit started after basic.target must never declare Before= on
+# a sysinit.target unit.
+After=dev-%i.device
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/thinfloe/thinfloe-automount change %i
+# A remove (at most 25 s) and an add (at most 80 s).
+TimeoutStartSec=120

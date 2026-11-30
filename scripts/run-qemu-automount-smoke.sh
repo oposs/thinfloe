@@ -19,12 +19,15 @@
 # prints SMOKE-AUTOMOUNT-SWAP-IN it puts CARD2 (two.txt) in
 # (blockdev-change-medium), as a hand swaps the card in a reader. After
 # SMOKE-AUTOMOUNT-SWAP2-OUT and SMOKE-AUTOMOUNT-SWAP2-IN it swaps slot 0 once
-# more, for CARD3 (three.txt), so that eject all frees two sticks and a card.
+# more, for CARD3 (three.txt), right after the eject: the guest does not
+# wait until the kernel sees the slot empty (#99). After SMOKE-AUTOMOUNT-SWAP3
+# it swaps the mounted CARD3 for CARD4 (four.txt) in one monitor command, with
+# no empty slot in between, so that eject all frees two sticks and a card.
 # Slot 1 does not take that card: in our runs QEMU answered an eject of the
 # reader's second LUN, but the guest still read the old medium there, also
 # on a fresh open.
 #
-# Passing requires check-boot-smoke.sh to pass on LOG, all four monitor commands
+# Passing requires check-boot-smoke.sh to pass on LOG, all five monitor commands
 # to succeed, the report to finish (SMOKE-AUTOMOUNT-DONE) and no FAIL line.
 # APPEND is the smoke test's serial-console options. Disks live in a temp
 # dir under $TMPDIR, removed on exit.
@@ -76,6 +79,7 @@ STICK="$tmp/stick.img"
 CARD1="$tmp/card1.img"
 CARD2="$tmp/card2.img"
 CARD3="$tmp/card3.img"
+CARD4="$tmp/card4.img"
 EMPTY="$tmp/empty.img"
 SHARE="$tmp/share.img"
 cp --sparse=always "$USB_IMAGE" "$BOOT" || exit 2
@@ -87,6 +91,7 @@ mcopy -i "$STICK@@1M" "$tmp/hello.txt" ::hello.txt || exit 2
 vfat_image "$CARD1" 32M CARD1 one.txt "card one" || exit 2
 vfat_image "$CARD2" 32M CARD2 two.txt "card two" || exit 2
 vfat_image "$CARD3" 32M CARD3 three.txt "card three" || exit 2
+vfat_image "$CARD4" 32M CARD4 four.txt "card four" || exit 2
 truncate -s 16M "$EMPTY" || exit 2
 vfat_image "$SHARE" 32M FLOEDROP share.txt "not the folder" || exit 2
 
@@ -128,17 +133,20 @@ PY
 qmp() { python3 -I "$tmp/qmp.py" "$QMP" "$@" >>"$QMP_LOG" 2>&1; }
 
 # swap_card: eject slot 0 after SWAP-OUT, insert CARD2 after SWAP-IN, eject
-# it after SWAP2-OUT and insert CARD3 after SWAP2-IN. Writes "eject <rc>",
-# "change <rc>", "eject2 <rc>" and "change2 <rc>" to $tmp/swap.
+# it after SWAP2-OUT, insert CARD3 after SWAP2-IN and swap it for CARD4 after
+# SWAP3. Writes "eject <rc>", "change <rc>", "eject2 <rc>", "change2 <rc>" and
+# "change3 <rc>" to $tmp/swap. A mark already in the log is acted on at once,
+# without the second's sleep: SWAP2-IN follows SWAP2-OUT within milliseconds.
 swap_card() {
     local n step=0
-    local -a marks=(SWAP-OUT SWAP-IN SWAP2-OUT SWAP2-IN) names=(eject change eject2 change2)
-    for ((n = 0; n < TIMEOUT && step < 4; n++)); do
+    local -a marks=(SWAP-OUT SWAP-IN SWAP2-OUT SWAP2-IN SWAP3) names=(eject change eject2 change2 change3)
+    for ((n = 0; n < TIMEOUT && step < 5; n++)); do
         if grep -aq "^SMOKE-AUTOMOUNT-${marks[step]}" "$LOG" 2>/dev/null; then
             case $step in
                 0 | 2) qmp eject '{"id": "slot0", "force": true}' ;;
                 1) qmp blockdev-change-medium "{\"id\": \"slot0\", \"filename\": \"$CARD2\", \"format\": \"raw\"}" ;;
                 3) qmp blockdev-change-medium "{\"id\": \"slot0\", \"filename\": \"$CARD3\", \"format\": \"raw\"}" ;;
+                4) qmp blockdev-change-medium "{\"id\": \"slot0\", \"filename\": \"$CARD4\", \"format\": \"raw\", \"force\": true}" ;;
             esac
             echo "${names[step]} $?" >>"$tmp/swap"
             step=$((step + 1))
@@ -192,9 +200,10 @@ else
     bad "the boot failed check-boot-smoke.sh"
 fi
 
-for step in eject change eject2 change2; do
+for step in eject change eject2 change2 change3; do
     what=$step
     [[ $step == *2 ]] && what="second ${step%2}"
+    [[ $step == *3 ]] && what="third ${step%3}"
     if grep -qx "$step 0" "$tmp/swap" 2>/dev/null; then
         ok "the monitor's $what of the card in slot 0 succeeded"
     else

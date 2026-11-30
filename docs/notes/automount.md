@@ -21,6 +21,22 @@ the reader's disk: a change with no file system marks a whole disk not
 ready (`SYSTEMD_READY=0`, the unit stops and unmounts), a change with one
 makes it ready again and starts the unit.
 
+A card swapped so quickly that the kernel never sees the slot empty (an
+eject in the menu, then a quick hand; or a reader that reports a medium
+change with no empty state) gives one change event, with the new card's
+file system: the disk stays ready, the unit of the card before stays active
+(`RemainAfterExit=`), and systemd starts nothing (#99). So a change event
+with `DISK_MEDIA_CHANGE=1` and a file system also starts
+`thinfloe-automount-change@<kname>.service` (`change`), through `RUN+=`
+and `systemctl --no-block start`: systemd starts a unit named in
+`SYSTEMD_WANTS` for a device that is already up only the first time the
+name appears. Known limits: a card with a partition table swapped while a
+partition is mounted is not covered (the rule leaves a disk with a
+partition table alone, and the kernel cannot rescan the partitions of a
+disk in use; unmounted, the rescan gives the partitions remove and add
+events, and their units follow); two cards with the same UUID (written from
+one image) look like one card.
+
 Name: the file system label, else its UUID, else `disk`; `/`, control
 characters (C1 too) and leading dots replaced, cut to 255 bytes, a name in
 use gets a number (`MYSTICK1`), as udisks2 does. `FloeDrop`, in any
@@ -63,7 +79,7 @@ mounted.
 `/run/thinfloe/removable`, written atomically by the helper only, one line
 per mounted partition:
 
-    device<TAB>disk<TAB>name<TAB>mountpoint<TAB>fstype<TAB>size_bytes<TAB>model<TAB>kind<TAB>mount
+    device<TAB>disk<TAB>name<TAB>mountpoint<TAB>fstype<TAB>size_bytes<TAB>model<TAB>kind<TAB>mount<TAB>uuid
 
 `disk` groups the partitions of one stick for eject; `kind` is `stick` or
 `card` (a reader, found by `ID_DRIVE_FLASH_*` or by more than one disk on
@@ -71,7 +87,9 @@ the same USB device, or a built-in SD slot). Readers ignore unknown trailing
 fields. The menu's Eject tile and panel read it (`removable.rs`). `mount`
 is a number per mount, counted per boot in `/run/thinfloe/automount/mount-seq`,
 so a card swapped for one of the same name is a new stick to the OSD; a
-line of an older helper has none and reads as 0.
+line of an older helper has none and reads as 0. `uuid` is the file
+system's UUID (`ID_FS_UUID`), which `change` compares; the menu does not
+read it, and a line without it reads as unknown.
 
 A line counts only while `/proc/self/mountinfo` shows its device at its
 mount point. Every command first drops the lines whose mount is gone, with
@@ -97,7 +115,7 @@ a count and no `cards` field (an older helper) reads as sticks only.
 
 ## Commands
 
-`thinfloe-automount add|remove <kname> | eject <disk>|all | release|remount <disk>`;
+`thinfloe-automount add|remove|change <kname> | eject <disk>|all | release|remount <disk>`;
 exit 0 done, 1 failure (a partly unmounted disk too: the partitions still
 mounted are printed), 2 usage (also an argument that is not a kernel name:
 no `/`, no `.`, at most 32 characters), 3 busy (nothing changed). The menu calls
@@ -107,8 +125,21 @@ no `/`, no `.`, at most 32 characters), 3 busy (nothing changed). The menu calls
 - `remove`: medium gone, `umount -l` and an `unclean` event; medium still
   there (the unit stopped at shutdown), `sync -f` and a plain `umount`, no
   event. Gone means no device node, size 0, or a udev record without a file
-  system (a whole-disk card swapped in a reader keeps its node and a size);
-  a udev record that cannot be read counts as there.
+  system or with another UUID than the line's (a whole-disk card swapped in
+  a reader keeps its node and a size); a udev record that cannot be read
+  counts as there. A line that is another mount by the time `remove` holds
+  the disk lock (`change` swapped the card meanwhile) is left alone.
+- `change`: a medium change with a file system. When the device has a
+  line whose UUID is not the new file system's, the card before is gone as
+  if pulled: no `sync` onto the new card, `umount -l` and an `unclean`
+  event. Then `add`. A line with the same UUID, or without one on either
+  side, is kept: the first card in a reader starts `add` and `change` at
+  once. A card ejected in the menu and still in is not mounted again (nor
+  the same card taken out and put back within a second, which looks the
+  same; after a longer pause the slot reads empty and it is mounted): eject
+  records its UUID in `/run/thinfloe/automount/ejected/<kname>`, which
+  `remove` (the medium went) and the next mount delete. Budget: one
+  `remove` and one `add` (`TimeoutStartSec=120`).
 - `eject`: `sync -f` and `umount` of every partition of the disk, the
   lines go, a `clean` event; then a stick is powered off (below).
 - `release`: as eject, without event and power-off; for the writer. Before
@@ -189,7 +220,7 @@ shutdown (`TimeoutStopSec=30`) is only the fallback.
   trees (`TF_SYSFS`, `TF_DEV`, `TF_RUN`, `TF_MEDIA`, …).
 - `test/unit/test_upgrade_fresh.py`: hold, release and remount around a
   write; `test/unit/test_upgrade_batch.py`: the automounted refusal.
-- `test/integration/test-automount-image.sh`: rule, unit, tmpfiles entry,
+- `test/integration/test-automount-image.sh`: rule, units, tmpfiles entry,
   helper and the file system modules are in the image, with their modes.
 - The menu's `removable`, eject and flush tests (`cargo test`).
 - `make qemu-smoke-automount` (`scripts/run-qemu-automount-smoke.sh`): a
@@ -201,12 +232,13 @@ shutdown (`TimeoutStopSec=30`) is only the fallback.
   `eject`): its line goes and the event says `unclean`; it puts another
   card in (`blockdev-change-medium`): the new card is mounted on the same
   disk. Eject of the card leaves the reader powered and gives a `clean`
-  event. Then the host swaps the ejected card for a third one, and `eject
-  all` frees two sticks and that card in one batch: one `clean` event with
-  the three names, count 3 and one card; the stick is powered off, the
-  reader is not. The guest waits until the kernel sees the slot empty
-  before the next card goes in: a swap it never sees empty leaves the
-  ejected card's unit running and the next card unmounted (#99). Slot 1
+  event. Then the host swaps the ejected card for a third one within
+  milliseconds, so the kernel never sees the slot empty, and the third card
+  is mounted (#99). It swaps the mounted third card for a fourth in one
+  monitor command: the third card's line goes with an `unclean` event, the
+  fourth is mounted. `eject all` frees two sticks and that card in one
+  batch: one `clean` event with the three names, count 3 and one card; the
+  stick is powered off, the reader is not. Slot 1
   does not take a card: in our runs QEMU answered an eject of the reader's
   second LUN, but the guest still read the old medium there. A second
   stick, vfat labelled `FLOEDROP`, is mounted at
@@ -235,7 +267,11 @@ Not covered by QEMU; to be done once on real machines:
   `card`, eject unmounts it and does not power off the slot, a second card
   afterwards is mounted again;
 - a USB card reader with a card swap: the old card's line goes, the new card
-  is mounted, the reader is never powered off after an eject;
+  is mounted, the reader is never powered off after an eject; also a quick
+  swap within a second of taking the ejected card out, and a quick swap of a mounted card,
+  each with a card with and one without a partition table; an ejected card
+  left in for a minute is not mounted again (`udevadm monitor --property`
+  shows whether the reader reports `DISK_MEDIA_CHANGE=1` without a swap);
 - a laptop's internal reader on USB, which reports one LUN and no
   `ID_DRIVE_FLASH_*`: check which `kind` it gets and that eject does not
   power it off for good;

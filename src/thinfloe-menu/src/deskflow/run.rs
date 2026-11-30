@@ -894,6 +894,12 @@ impl Daemon {
             && c.end_capture(layout_at)
         {
             self.own_unlocks += 1;
+            // The unlock and the warp leave now, not at the next turn: the
+            // log line and the state file below tell a reader the pointer is
+            // ThinFloe's again, and its next move must not reach labwc while
+            // the lock still holds (#70). A failed flush ends the daemon in
+            // the next turn's flush.
+            let _ = c.flush();
         }
         if let Some(h) = self.hover.as_mut() {
             h.push.reset();

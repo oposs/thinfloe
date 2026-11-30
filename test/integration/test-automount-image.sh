@@ -35,11 +35,12 @@ fi
 HELPER=usr/libexec/thinfloe/thinfloe-automount
 RULE=etc/udev/rules.d/90-thinfloe-automount.rules
 UNIT=etc/systemd/system/thinfloe-automount@.service
+CUNIT=etc/systemd/system/thinfloe-automount-change@.service
 TMPF=usr/lib/tmpfiles.d/thinfloe-automount.conf
 MODDIR=usr/lib/modules/$KVER
 
 {
-    printf '%s\n' "$HELPER" "$RULE" "$UNIT" "$TMPF" "$MODDIR/modules.dep" "$MODDIR/modules.builtin"
+    printf '%s\n' "$HELPER" "$RULE" "$UNIT" "$CUNIT" "$TMPF" "$MODDIR/modules.dep" "$MODDIR/modules.builtin"
 } >"$WORK/want.txt"
 unsquashfs -n -d "$WORK/x" -ef "$WORK/want.txt" "$SQSH" >/dev/null 2>&1
 X="$WORK/x"
@@ -56,7 +57,7 @@ else
     bad "helper missing or not 0755 root: $line"
 fi
 
-for f in "$RULE" "$UNIT"; do
+for f in "$RULE" "$UNIT" "$CUNIT"; do
     if grep -qE "^-rw-r--r-- +root/root .* squashfs-root/${f//./\\.}\$" "$LIST"; then
         ok "$f is 0644 root"
     else
@@ -67,16 +68,19 @@ done
 # 2. The rule and the unit exist; the unit is started by the rule only.
 [[ -f "$X/$RULE" ]] && ok "udev rule present" || bad "udev rule $RULE missing"
 [[ -f "$X/$UNIT" ]] && ok "unit present" || bad "unit $UNIT missing"
+[[ -f "$X/$CUNIT" ]] && ok "change unit present" || bad "change unit $CUNIT missing"
 if grep -qE 'etc/systemd/system/[^/]*\.wants/thinfloe-automount' "$LIST"; then
     bad "thinfloe-automount@.service is enabled; the udev rule must start it"
 else
     ok "unit is not enabled"
 fi
-if [[ -f "$X/$UNIT" ]] && grep -qE '^\s*Before=' "$X/$UNIT"; then
-    bad "unit declares Before="
-else
-    ok "unit has no Before="
-fi
+for f in "$UNIT" "$CUNIT"; do
+    if [[ -f "$X/$f" ]] && grep -qE '^\s*Before=' "$X/$f"; then
+        bad "$f declares Before="
+    else
+        ok "$f has no Before="
+    fi
+done
 
 # 2b. The rule's content: what it starts, and the change lines that make a
 # pulled card stop the unit and the next card start it.
@@ -84,7 +88,8 @@ if [[ -f "$X/$RULE" ]]; then
     for want in \
         'ENV{ID_FS_USAGE}=="filesystem", TAG+="systemd", ENV{SYSTEMD_WANTS}+="thinfloe-automount@%k.service"' \
         'ACTION=="change", ENV{DEVTYPE}=="disk", ENV{ID_FS_USAGE}!="filesystem", ENV{SYSTEMD_READY}="0", GOTO="thinfloe_automount_end"' \
-        'ACTION=="change", ENV{ID_FS_USAGE}=="filesystem", ENV{SYSTEMD_READY}="1"'; do
+        'ACTION=="change", ENV{ID_FS_USAGE}=="filesystem", ENV{SYSTEMD_READY}="1"' \
+        'ACTION=="change", ENV{DISK_MEDIA_CHANGE}=="1", ENV{ID_FS_USAGE}=="filesystem", RUN+="/usr/bin/systemctl --no-block start thinfloe-automount-change@%k.service"'; do
         if grep -qxF "$want" "$X/$RULE"; then ok "rule has: $want"; else bad "rule lacks: $want"; fi
     done
 fi
@@ -100,6 +105,21 @@ if [[ -f "$X/$UNIT" ]]; then
         'ExecStop=/usr/libexec/thinfloe/thinfloe-automount remove %i'; do
         if grep -qxF "$want" "$X/$UNIT"; then ok "unit has $want"; else bad "unit lacks $want"; fi
     done
+fi
+
+# 3b. The change unit: a oneshot that runs each time it is started.
+if [[ -f "$X/$CUNIT" ]]; then
+    for want in \
+        'Type=oneshot' \
+        'TimeoutStartSec=120' \
+        'ExecStart=/usr/libexec/thinfloe/thinfloe-automount change %i'; do
+        if grep -qxF "$want" "$X/$CUNIT"; then ok "change unit has $want"; else bad "change unit lacks $want"; fi
+    done
+    if grep -qE '^(RemainAfterExit=yes|BindsTo=)' "$X/$CUNIT"; then
+        bad "change unit has RemainAfterExit=yes or BindsTo=: a second start would do nothing"
+    else
+        ok "change unit runs on every start"
+    fi
 fi
 
 # 4. The tmpfiles entries.
