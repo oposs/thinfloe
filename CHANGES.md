@@ -5,6 +5,85 @@ pull request adds its entry as a file in `CHANGES.d/new/`,
 `CHANGES.d/changed/` or `CHANGES.d/fixed/`. The release pull request moves
 the entries into this file.
 
+## 4.14.0 - 2026-11-30
+
+### New
+
+- While a phone sends files, Settings → Network shows "Receiving IMG_0042.DNG from Jane's iPhone" (or "Receiving 3 files from …"), and the menu log has a line for each offer, accept, decline and finished or failed delivery, with sender, file count and size.
+
+### Changed
+
+- With no time zone set, FloeDrop takes the country from the keyboard layout (for example ch gives Switzerland), which allows the faster 5 GHz channel. If neither gives a country, Settings → Network says "No country set: set the time zone in the Time band below for faster FloeDrop."
+- When the files in a phone's FloeDrop folder need more room than /media/tfuser/FloeDrop has left, they are no longer offered and stay in the folder; a note says "Could not send to …: not enough room in FloeDrop for … MB". A send that runs out of space on the way says the same.
+- When a file in a phone's FloeDrop folder stays open for 30 seconds, a note says "Waiting to send to …: a file in its folder is still open"; the files go once it is closed.
+- Settings → Network says "While FloeDrop is on, … is not used for Wi-Fi." for the card FloeDrop holds, and "owlyd did not answer at start; FloeDrop finds phones over mDNS only." when FloeDrop started without owlyd.
+- The mouse pointer turns into a pointing hand over tiles, buttons and everything else in the menu that reacts to a click.
+
+### Fixed
+
+- FloeDrop started without /media/tfuser/FloeDrop mounted and then wrote into the machine's RAM without a limit. It now stops with "The FloeDrop folder /media/tfuser/FloeDrop is not mounted."
+- When a TP-Link RTL8812BU stick stopped sending, FloeDrop still said "Ready" and iPhones did not see the machine; later starts failed with "Device or resource busy". FloeDrop now stops and says "The Wi-Fi stick … stopped sending. Unplug it and plug it in again." (for an internal card: "Restart the machine.").
+- After FloeDrop was switched off and on, iPhones could list the machine twice and send the same files to both, so the inbox got " (2)" copies. The machine now shows up once.
+- After a damaged settings file was rebuilt, FloeDrop was switched off and its name was gone; both are now kept.
+- Received files with long names lost their extension (".HEIC"), and a second file of the same long name could get a name longer than 64 bytes. Both are fixed.
+- When some files of a delivery could not be saved, the note did not mention the ones that arrived; it now says "… of … files from … received; the others could not be saved".
+- A file FloeDrop could not remove from a phone's folder after sending it was offered to the phone again at every change. It is now sent once, and a note says "Could not remove … from the folder of …; it is not sent again".
+- A phone found again by FloeDrop could get "Could not send to …" although it was in range, and a phone seen over the radio and over mDNS could switch between the two at each rediscovery. Both are fixed.
+- A USB Wi-Fi stick that Owly cannot drive kept FloeDrop from using a working internal card; FloeDrop now tries the next card.
+- On a machine without a free Wi-Fi card, FloeDrop could say "owlyd cannot be reached" instead of "AirDrop needs a Wi-Fi card this machine does not use for its network.". While another program held the radio, FloeDrop changed /etc/owly/radio.toml; it now stops with "The Wi-Fi radio is in use by another program."
+- Switching FloeDrop off while it was starting left Bluetooth switched on. This can still happen when Bluetooth answers slowly at that moment.
+- FloeDrop no longer uses the Intel Wireless 7260, of the same family as the 3160. When the only free card cannot run AirDrop and a USB stick is busy with the network, the message names the stick: "… the USB stick … is used for the network."
+- A Wi-Fi card named only in the Ethernet part of a netplan file was not used by FloeDrop.
+- A time zone set as posix/… or right/… gave FloeDrop no country, so the radio stayed on the slower 2.4 GHz channel.
+- A phone that gave no name was called "iPhone" in the FloeDrop notes, and a note about a phone with a very long name did not appear. Such a note now appears, and a phone without a name is "an unnamed phone".
+- A FloeDrop state the menu could not read showed "Starting…" for ever; Settings → Network now shows the line it could not read.
+- Settings → Network and the menu log said "channel 6" for FloeDrop while the radio ran on channel 44. They now show the channel the radio really uses.
+- "FloeDrop cannot start on …" now names the Wi-Fi card and driver instead of awdl0.
+- Now and then a click in the menu did nothing and had to be repeated; it happened when the page changed its layout at the same moment. Every click now counts.
+- A long description on an app tile no longer runs under the small "update" or "user" mark; it now ends with "…" before the marks.
+- On a greyed-out tile, the highlight of the "update" mark under the mouse is now greyed out like the rest of the tile; its keyboard focus frame stays at full strength, so it can still be seen.
+- A card swapped in a card reader for another card with the same name gave no "… connected" note. It now does.
+- With "Set the volume on this machine" switched on, the Sound tab could say "The volume is not known yet" after a session start, with the slider greyed at 0 % and dead until the setting was switched off and on again. (#67)
+- A click that woke a dark screen also started the tile under the pointer, for example OxuLnk, a Terminal or Back up home. The menu now ignores that click, and any click within 0.3 s after the screen comes back on. (#68)
+- Settings → Network no longer keeps "Receiving … from <phone>" for a phone that left before its upload while another phone's upload runs. The entry now goes about 80 s after the accept, as it does with a single transfer. (#72)
+- A restart or power-off from a USB stick showed "[FAILED] Failed unmounting
+  run-thinfloe-storage-efi.mount". The message is gone. It did no harm: the
+  last step of the shutdown makes the stick's boot partition read-only before
+  the machine goes off (#69).
+- After Eject all, the note at the bottom of the screen named only one of
+  the sticks, and called a card a stick. It now names each kind with its
+  count, for example "2 sticks can be removed" or "1 stick and 1 card can be
+  removed". (#71)
+- The Eject panel, the "Ejecting ..." line and the dialogs of Restart and
+  Power off ("The card is being released", "The stick and the card are
+  released", "A card was not released") now say card for a card. When Eject
+  all finds one of them in use, the panel says "A stick or card is in use"
+  instead of claiming all of them are. (#71)
+- The screen no longer stays lit after the idle time, or dark after a key
+  press or a click, when a blank or wake hangs or the session's runtime
+  directory cannot take a lock file. A blank or wake that hangs is now
+  ended after 5 seconds.
+- Files from an iPhone that FloeDrop finished receiving more than about 5
+  seconds after the phone closed its connection went into a folder named
+  "iPhone", and the note said "received from iPhone". They now go into the
+  folder of the phone's own name, and a transfer that fails that late names
+  the phone in "Files from ... could not be received" too. (#85)
+- When owlyd gave FloeDrop no link, FloeDrop could fail to start with
+  "FloeDrop cannot start on ...: cannot listen on ...: Cannot assign requested
+  address" if the AWDL link's IPv6 address was still new. FloeDrop now waits
+  up to 3 seconds for the address to become usable; if it does not, the error
+  says "... has no usable IPv6 link-local address". (#92)
+- A card swapped quickly in a USB card reader is now mounted. Before, a card
+  put in within a second or two of taking the ejected one out never appeared
+  under /media/tfuser or on the Eject tile, and a mounted card swapped as
+  quickly stayed listed under the old card's name; that still happens with a
+  card that has a partition table (#99).
+- A stick or card pulled while the system could not unmount it vanished
+  from the Eject tile although it was still mounted. It now stays in the
+  Eject tile while it is mounted, so it can still be ejected, and the
+  journal of `thinfloe-automount@<device>.service` shows "umount -l …
+  failed". (#104)
+
 ## 4.13.0 - 2026-11-26
 
 ### Changed
