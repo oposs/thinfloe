@@ -95,7 +95,15 @@ of the menu leaves the other running and the session's exit codes unchanged.
 - Volume file: `$XDG_RUNTIME_DIR/thinfloe-volume` (`TF_VOLUME_FILE`
   overrides), one line `<percent> <muted> <on|off>\n`, muted `0` or `1`,
   then whether the OSD acts on the volume switch; readers ignore further
-  fields, and a line without the third field counts as not on. The OSD
+  fields, and a line without the third field counts as not on. A fourth
+  field `nospeaker` says the last list of sinks held no real speaker, only
+  pipewire-pulse's stand-in `auto_null` (a machine without a sound card, or
+  the moment before PipeWire has probed the cards). The OSD lists the sinks
+  again on a sink's `remove` event, so the field comes back when the last
+  speaker goes. Without a speaker the state is written even though no sink
+  gave it (100 % and unmuted until one does): in 4.13.0 and 4.14.0, a session that
+  started with the switch on on such a machine wrote no file at all, and
+  the Sound tab said "The volume is not known yet." for good (#115). The OSD
   writes it atomically (a file beside it and a rename) whenever the shared
   speaker state or the switch is set or changes (start, keys, slider,
   switch change); with the switch off it says `100 0 off`. It

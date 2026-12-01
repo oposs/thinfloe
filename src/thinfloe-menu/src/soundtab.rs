@@ -31,6 +31,8 @@ pub const REMOTE_NOTE: &str = "The remote session sets the loudness.";
 pub const TURNING_ON_NOTE: &str = "Turning on…";
 /// Why the slider is off: no volume file.
 pub const UNKNOWN_NOTE: &str = "The volume is not known yet.";
+/// Why the slider is off: the OSD found no speaker (`nospeaker`).
+pub const NO_SPEAKER_NOTE: &str = "This machine has no speaker.";
 
 /// The speaker state as the volume file says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +42,9 @@ pub struct Volume {
     /// The OSD acts on the volume switch (third field `on`). A file
     /// without the field, or with anything else there, counts as off.
     pub on: bool,
+    /// The OSD sees a real speaker: false when the fourth field is
+    /// `nospeaker` (only pipewire-pulse's stand-in `auto_null`).
+    pub speaker: bool,
 }
 
 /// What the person did on the Sound tab, besides the switch (which is the
@@ -54,9 +59,10 @@ pub enum SoundEvent {
     Mute(bool),
 }
 
-/// The volume file's line: `<percent> <muted> <on|off>`, percent 0 to
-/// 100 and muted `0` or `1`; more fields after them are ignored. A
-/// missing third field is off. Anything else is `None`.
+/// The volume file's line: `<percent> <muted> <on|off> [nospeaker]`,
+/// percent 0 to 100 and muted `0` or `1`; more fields after them are
+/// ignored. A missing third field is off, a fourth other than
+/// `nospeaker` is a speaker. Anything else is `None`.
 pub fn parse(text: &str) -> Option<Volume> {
     let mut words = text.lines().next()?.split_whitespace();
     let percent = words.next()?;
@@ -70,7 +76,13 @@ pub fn parse(text: &str) -> Option<Volume> {
         _ => return None,
     };
     let on = words.next() == Some("on");
-    Some(Volume { percent, muted, on })
+    let speaker = words.next() != Some("nospeaker");
+    Some(Volume {
+        percent,
+        muted,
+        on,
+        speaker,
+    })
 }
 
 /// Whether the slider and the mute switch take input, and if not, why.
@@ -81,6 +93,7 @@ pub fn controls(switch_on: bool, shown: Option<Volume>) -> (bool, Option<&'stati
         // The switch is on, but the OSD has not heard it yet (the
         // keyboard apply runs), or the apply failed.
         (true, Some(v)) if !v.on => (false, Some(TURNING_ON_NOTE)),
+        (true, Some(v)) if !v.speaker => (false, Some(NO_SPEAKER_NOTE)),
         (true, Some(_)) => (true, None),
     }
 }
@@ -250,6 +263,7 @@ mod tests {
         percent: 40,
         muted: false,
         on: true,
+        speaker: true,
     };
 
     fn ms(t0: Instant, n: u64) -> Instant {
@@ -265,7 +279,31 @@ mod tests {
                 percent: 100,
                 muted: true,
                 on: true,
+                speaker: true,
             })
+        );
+        // Only the stand-in sink: no speaker.
+        assert_eq!(
+            parse("64 0 on nospeaker\n"),
+            Some(Volume {
+                percent: 64,
+                speaker: false,
+                ..V40
+            })
+        );
+        assert_eq!(
+            parse("100 0 off nospeaker more"),
+            Some(Volume {
+                percent: 100,
+                on: false,
+                speaker: false,
+                ..V40
+            })
+        );
+        assert_eq!(
+            parse("40 0 on other"),
+            Some(V40),
+            "an unknown fourth field is a speaker"
         );
         // No mode, or not "on": the OSD does not act on the switch (yet).
         for off in ["40 0", "40 0 off", "40 0 On", "40 0 yes\n"] {
@@ -322,6 +360,13 @@ mod tests {
             (false, Some(TURNING_ON_NOTE))
         );
         assert_eq!(controls(true, Some(V40)), (true, None));
+        let mute = Volume { speaker: false, ..V40 };
+        assert_eq!(controls(true, Some(mute)), (false, Some(NO_SPEAKER_NOTE)));
+        assert_eq!(controls(false, Some(mute)), (false, Some(REMOTE_NOTE)));
+        assert_eq!(
+            controls(true, Some(Volume { on: false, ..mute })),
+            (false, Some(TURNING_ON_NOTE))
+        );
     }
 
     #[test]

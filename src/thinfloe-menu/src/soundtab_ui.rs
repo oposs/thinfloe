@@ -60,6 +60,7 @@ pub fn sound_tab(
                         percent: 0,
                         muted: false,
                         on: false,
+                        speaker: true,
                     });
                     ui.add_enabled_ui(enabled, |ui| {
                         let mut level = f32::from(v.percent);

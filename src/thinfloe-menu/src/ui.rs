@@ -3582,6 +3582,7 @@ mod tests {
             percent: 40,
             muted: false,
             on: true,
+            speaker: true,
         };
         menu.sound.set_file(Some(v), Instant::now());
         let ctx = egui::Context::default();
@@ -4472,6 +4473,7 @@ mod tests {
                                 percent: 40,
                                 muted: false,
                                 on: true,
+                                speaker: true,
                             }),
                             Instant::now(),
                         );
@@ -5403,6 +5405,7 @@ mod tests {
             percent: 100,
             muted: false,
             on: false,
+            speaker: true,
         };
         menu.sound.set_file(Some(off), Instant::now());
         let texts = settings_texts(&menu);
@@ -5424,6 +5427,17 @@ mod tests {
             !texts.iter().any(|t| t == crate::soundtab::TURNING_ON_NOTE),
             "{texts:?}"
         );
+        // Only the stand-in sink: the tab says why the slider is off.
+        menu.sound.set_file(
+            Some(crate::soundtab::Volume {
+                on: true,
+                speaker: false,
+                ..off
+            }),
+            Instant::now(),
+        );
+        let texts = settings_texts(&menu);
+        assert!(texts.iter().any(|t| t == crate::soundtab::NO_SPEAKER_NOTE), "{texts:?}");
     }
 
     #[test]

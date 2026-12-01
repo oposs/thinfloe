@@ -60,10 +60,7 @@ itself is not written) and gives the machine the demo model name
    `raw`, node name `photos`) and `device_add` (driver `usb-storage`,
    drive `photos`). In Settings, Sound, switch on "Set the volume on this
    machine" and set the slider to about two thirds; the Keyboard tab then
-   shows "Volume keys control this machine" on too. If the Sound tab says
-   "The volume is not known yet" (4.13.0 and 4.14.0, after a session
-   restart with the switch already on), switch it off and on again and set
-   the slider again: switching off puts it at 100 %. Wait five minutes for
+   shows "Volume keys control this machine" on too. Wait five minutes for
    the graph, and move the pointer by one pixel every half minute while you
    wait: after five idle minutes the screen goes dark and the graph records
    nothing until it wakes. Park the pointer in the corner
