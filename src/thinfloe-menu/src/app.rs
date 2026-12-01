@@ -217,9 +217,13 @@ type SpawnPublic = Box<dyn FnMut(Arc<Mutex<crate::publicip::Want>>) -> Arc<Mutex
 /// `on` flag says whether it reads. A resting sampler reads nothing.
 struct Samplers {
     network: Option<Arc<Mutex<crate::netstat::Series>>>,
-    /// The network sampler reads while a ticked element needs it and no
-    /// window covers the menu.
+    /// The network sampler reads while a ticked element needs it, also
+    /// while a window covers the menu or the screen is dark: the traffic
+    /// graph then shows the last minutes when the menu is seen again.
     network_on: Arc<AtomicBool>,
+    /// Whether a window covered the menu at the last `sync`; the public IP
+    /// lookup rests while it is.
+    covered: bool,
     hardware: Option<Arc<Mutex<Option<crate::hardware::Snapshot>>>>,
     /// The hardware sampler reads as `hardware_wanted` says.
     hardware_on: Arc<AtomicBool>,
@@ -241,6 +245,7 @@ impl Samplers {
         Samplers {
             network: None,
             network_on: Arc::new(AtomicBool::new(false)),
+            covered: false,
             hardware: None,
             hardware_on: Arc::new(AtomicBool::new(false)),
             spawn_network,
@@ -253,7 +258,8 @@ impl Samplers {
 
     /// Tell the public IP lookup what is wanted now: the switch, whether the
     /// connection element has cells on a screen `height` points high, whether
-    /// the network sampler reads (after `sync`), and the route of `snap`.
+    /// the network sampler reads and no window covers the menu (after
+    /// `sync`), and the route of `snap`.
     /// The lookup thread starts the first time the switch is on.
     fn sync_public(
         &mut self,
@@ -265,7 +271,7 @@ impl Samplers {
         let want = crate::publicip::Want {
             prefs: prefs.clone(),
             placed: area.places_element("connection", ui::short_screen(height)),
-            sampling: self.network_on.load(Ordering::Relaxed),
+            sampling: self.network_on.load(Ordering::Relaxed) && !self.covered,
             route: snap.map(|s| crate::publicip::route_key(&s.info)).unwrap_or_default(),
         };
         // Before the start, so the new thread's first look finds it set.
@@ -301,7 +307,8 @@ impl Samplers {
         use crate::status::Source;
         let network = area.needs(Source::Network);
         // The flags first, so a new thread's first look finds them set.
-        self.network_on.store(network && !covered, Ordering::Relaxed);
+        self.network_on.store(network, Ordering::Relaxed);
+        self.covered = covered;
         self.hardware_on
             .store(hardware_wanted(area, covered, height), Ordering::Relaxed);
         if network && self.network.is_none() {
@@ -2424,9 +2431,10 @@ esac"#;
         s.sync(&shipped, false, tall);
         assert_eq!((nets.get(), hws.get()), (1, 1));
         assert_eq!(on(&s), (true, true));
-        // Covered: both rest.
+        // Covered: the network reads on, so the traffic graph holds the
+        // minutes under the window; the hardware rests.
         s.sync(&shipped, true, tall);
-        assert_eq!(on(&s), (false, false));
+        assert_eq!(on(&s), (true, false));
         // A short screen places no hardware element: the network reads, the
         // hardware rests.
         s.sync(&shipped, false, tall - 1.0);
@@ -2475,7 +2483,7 @@ esac"#;
         assert!(!want(&s).prefs.on);
         s.sync_public(&shipped, &on, tall, None);
         assert_eq!(spawned.get(), 1);
-        // Covered: the network sampler rests, and so does the lookup. On a
+        // Covered: the network sampler reads on, but the lookup rests. On a
         // short screen the connection element has no cells.
         s.sync(&shipped, true, tall);
         s.sync_public(&shipped, &on, tall, None);

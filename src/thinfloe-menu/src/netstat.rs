@@ -466,9 +466,10 @@ impl Series {
                     return;
                 }
                 if dt > GAP {
-                    // The sampler rested (a window covered the menu): one
-                    // rate over the rest would show its average as now, and
-                    // the samples before it are no longer the last minutes.
+                    // The sampler rested (the element was unticked, or the
+                    // machine slept): one rate over the rest would show its
+                    // average as now, and the samples before it are no
+                    // longer the last minutes.
                     // The graph starts again.
                     self.rx.clear();
                     self.tx.clear();
@@ -542,8 +543,9 @@ pub fn flipped(was: &mut bool, now: bool) -> bool {
 }
 
 /// A sampler thread for the menu. It reads only while `on` is set (the app
-/// clears it while no ticked element needs it or a window covers the menu),
-/// outside the lock, so a frame never waits for the files. After a rest the
+/// clears it while no ticked element needs it; a window over the menu or a
+/// dark screen does not stop it, so the graph holds those minutes), outside
+/// the lock, so a frame never waits for the files. After a rest the
 /// graph starts again (`Series::push`). It calls `wake` only when
 /// `Snapshot::visible` changes: a hidden element asks for no frames, so it
 /// would appear only with the next minute's. While it shows, the element's
