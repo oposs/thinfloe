@@ -29,7 +29,8 @@ None of that is in the code any more.
 - A fullscreen window (the ThinLinc or OxuLnk client) covers the menu and so
   the area. Covered means winit names no monitor for the window any more
   (`is_covered` in `app.rs`), because winit's Wayland backend never sends
-  `WindowEvent::Occluded`. Uncovering sends no event either, so a covered
+  `WindowEvent::Occluded`. A dark screen (`wlopm --off`) counts as covered
+  too: the surface leaves the powered-off output. Uncovering sends no event either, so a covered
   menu looks again once a second (`COVERED_LOOK`) and draws nothing unless a
   frame is due. `test/runtime/test-labwc-runtime.sh` covers the menu with a
   fullscreen foot and requires the `thinfloe-menu: covered` and `uncovered`
@@ -182,8 +183,11 @@ four cells holds the battery 1x1 and the graph and still has room.
   The snapshot carries the last byte counters and uptime. 300 samples per
   direction; a rate is the byte delta over the real elapsed time. A counter
   that goes back or a new interface starts the graph again with no spike.
-  A reading more than 3 s after the last (the sampler rested while covered)
-  clears the graph and pushes no rate. Without a default route the first
+  The sampler reads on while a window covers the menu or the screen is
+  dark (owner, 2026-12-01: after a long remote session the graph shows its
+  traffic); only the drawing rests. The public IP lookup still rests while
+  covered. A reading more than 3 s after the last (the element was
+  unticked, the machine slept) clears the graph and pushes no rate. Without a default route the first
   interface with an address is measured; with no address but loopback and
   link-local the network elements have no content.
   It stays separate from the Network tab's `sudo -n thinfloe-network status`,
