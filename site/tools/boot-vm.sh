@@ -9,7 +9,9 @@
 # a standard VGA device: with it the firmware, the boot screen and the
 # session all run at XRES x YRES (virtio-vga starts at 1280x800). Two QMP
 # sockets appear in WORKDIR: qmp-rec.sock (for the recorder) and
-# qmp-ctl.sock (for clicks and keys). At most 2 cores and 4 GB.
+# qmp-ctl.sock (for clicks and keys). At most 2 cores and 4 GB. The sound
+# card plays into nothing; without one PipeWire lists only its stand-in
+# sink and the Sound tab says "This machine has no speaker." (#115).
 set -euo pipefail
 image=$(realpath "${1:?usage: boot-vm.sh IMAGE WORKDIR [XRES YRES]}")
 work=$(realpath "${2:?missing WORKDIR}")
@@ -30,6 +32,7 @@ exec qemu-system-x86_64 \
     -device VGA,xres="$xres",yres="$yres",vgamem_mb=64 \
     -smbios "type=1,product=$model" \
     -device qemu-xhci -device usb-tablet -device usb-kbd \
+    -audiodev none,id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0 \
     -object rng-random,filename=/dev/urandom,id=rng0 \
     -device virtio-rng-pci,rng=rng0 \
     -net nic,model=virtio -net user \

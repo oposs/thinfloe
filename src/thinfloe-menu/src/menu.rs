@@ -3711,6 +3711,7 @@ mod tests {
                 percent: 40,
                 muted: false,
                 on: true,
+                speaker: true,
             }),
             Instant::now(),
         );

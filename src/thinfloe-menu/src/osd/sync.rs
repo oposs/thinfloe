@@ -60,6 +60,12 @@ const FULL: u8 = 100;
 /// its level is no one's choice.
 const NO_DEVICE: &str = "auto_null";
 
+/// Whether `sinks` holds a real speaker, not only pipewire-pulse's
+/// stand-in: a machine without a sound card lists `auto_null` alone.
+pub fn has_speaker(sinks: &[Device]) -> bool {
+    sinks.iter().any(|d| d.name != NO_DEVICE)
+}
+
 #[derive(Clone, Debug)]
 pub struct Shared {
     mode: Mode,
@@ -293,6 +299,16 @@ mod tests {
 
     fn mute(kind: Kind, name: &str, m: bool) -> Set {
         Set::Mute(kind, name.into(), m)
+    }
+
+    #[test]
+    fn only_the_stand_in_is_no_speaker() {
+        assert!(!has_speaker(&[]));
+        assert!(!has_speaker(&[sink(1, "auto_null", 100, false)]));
+        assert!(has_speaker(&[
+            sink(1, "auto_null", 100, false),
+            sink(2, "a", 40, false)
+        ]));
     }
 
     #[test]

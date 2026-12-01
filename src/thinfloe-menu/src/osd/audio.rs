@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::sync::{Mode, Set, Shared};
+use super::sync::{Mode, Set, Shared, has_speaker};
 
 /// How long one `pactl` call may take.
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -312,6 +312,7 @@ impl AudioWorker {
                 p,
                 mode,
                 sync: None,
+                speaker: None,
                 volume_file: file,
                 written: None,
                 queue: s.clone(),
@@ -397,10 +398,13 @@ struct Worker {
     p: Pactl,
     mode: Mode,
     sync: Option<Shared>,
+    /// Whether the last list of sinks held a real speaker (`has_speaker`);
+    /// `None` before the first list.
+    speaker: Option<bool>,
     /// Where the speaker state is kept for the menu; `None` keeps none.
     volume_file: Option<PathBuf>,
     /// What the file holds now, so an unchanged state is not written again.
-    written: Option<(Level, Mode)>,
+    written: Option<(Level, Mode, bool)>,
     /// The queue, whose lock and `closed` flag order a write against the
     /// drop's removal of the file.
     queue: Arc<(Mutex<Queue>, Condvar)>,
@@ -411,6 +415,7 @@ impl Worker {
     /// device in line. Whether the default source is muted, for the mark.
     fn start(&mut self) -> Result<bool, String> {
         let sinks = self.p.list(Kind::Sink)?;
+        self.speaker = Some(has_speaker(&sinks));
         let sources = self.p.list(Kind::Source)?;
         // A default that cannot be read fails the start: taken for "no
         // default", it would set every device to 100 %.
@@ -438,16 +443,21 @@ impl Worker {
         }
     }
 
-    /// Write the speaker state to the volume file when it is known and
-    /// differs from what the file holds. A failed write is logged and
-    /// tried again after the next request.
+    /// Write the speaker state to the volume file when it is known, or
+    /// when there is no speaker to give it, and differs from what the file
+    /// holds. A failed write is logged and tried again after the next
+    /// request.
     fn keep_volume_file(&mut self) {
         let Some(path) = &self.volume_file else { return };
         let Some(sync) = &self.sync else { return };
-        let Some(level) = sync.known_level() else {
-            return;
+        let speaker = self.speaker.unwrap_or(true);
+        let level = match sync.known_level() {
+            Some(l) => l,
+            // No speaker yet: the state the first one will replace.
+            None if !speaker => sync.level(),
+            None => return,
         };
-        let state = (level, sync.mode());
+        let state = (level, sync.mode(), speaker);
         if self.written == Some(state) {
             return;
         }
@@ -455,7 +465,7 @@ impl Worker {
         if q.closed {
             return;
         }
-        let written = write_volume_file(path, level, state.1);
+        let written = write_volume_file(path, level, state.1, speaker);
         drop(q);
         match written {
             Ok(()) => self.written = Some(state),
@@ -495,6 +505,11 @@ impl Worker {
             }
             AudioRequest::Device(PaEvent::New(kind, index)) => {
                 return (self.on_new(kind, index).err().map(AudioEvent::Failed), Vec::new());
+            }
+            AudioRequest::Device(PaEvent::Remove(Kind::Sink, _)) => {
+                // The last real speaker may have gone.
+                let listed = self.p.list(Kind::Sink).map(|s| self.speaker = Some(has_speaker(&s)));
+                return (listed.err().map(AudioEvent::Failed), Vec::new());
             }
             AudioRequest::Device(e) if refreshes_mark(&e) => return (Some(self.mark()), Vec::new()),
             AudioRequest::Device(_) => return (None, Vec::new()),
@@ -539,6 +554,9 @@ impl Worker {
             self.start()?;
         }
         let devices = self.p.list(kind)?;
+        if kind == Kind::Sink {
+            self.speaker = Some(has_speaker(&devices));
+        }
         let sync = self.sync.as_mut().expect("started");
         let sets = f(sync, &devices);
         Ok((sync.clone(), sets))
@@ -550,6 +568,9 @@ impl Worker {
             return self.start().map(drop);
         }
         let devices = self.p.list(kind)?;
+        if kind == Kind::Sink {
+            self.speaker = Some(has_speaker(&devices));
+        }
         let sync = self.sync.as_mut().expect("started");
         if let Some(d) = devices.iter().find(|d| d.index == index) {
             let sets = sync.on_new(d);
@@ -571,7 +592,10 @@ impl Worker {
             .list(Kind::Sink)
             .and_then(|s| Ok((s, self.p.list(Kind::Source)?)));
         let (sinks, sources) = match lists {
-            Ok(l) => l,
+            Ok(l) => {
+                self.speaker = Some(has_speaker(&l.0));
+                l
+            }
             Err(e) => {
                 f(sync, &[], &[]);
                 return Some(AudioEvent::Failed(e));
@@ -926,19 +950,21 @@ fn for_each_line<R: Read + AsRawFd>(
 
 /// The volume file's text: `<percent> <muted> <on|off>\n`, muted `0` or
 /// `1`, then the volume switch as the OSD acts on it: the menu's Sound tab
-/// takes input only once the OSD says `on`.
-pub fn volume_line(l: Level, mode: Mode) -> String {
+/// takes input only once the OSD says `on`. Without a real `speaker` a
+/// fourth field `nospeaker` follows.
+pub fn volume_line(l: Level, mode: Mode, speaker: bool) -> String {
     let m = match mode {
         Mode::Keys => "on",
         Mode::Off => "off",
     };
-    format!("{} {} {m}\n", l.percent, u8::from(l.muted))
+    let tail = if speaker { "" } else { " nospeaker" };
+    format!("{} {} {m}{tail}\n", l.percent, u8::from(l.muted))
 }
 
 /// Write `l` to `path` atomically (a file beside it and a rename), so
 /// the menu never reads half a line.
-pub fn write_volume_file(path: &Path, l: Level, mode: Mode) -> std::io::Result<()> {
-    crate::atomic::write(path, volume_line(l, mode).as_bytes(), 0o600)
+pub fn write_volume_file(path: &Path, l: Level, mode: Mode, speaker: bool) -> std::io::Result<()> {
+    crate::atomic::write(path, volume_line(l, mode, speaker).as_bytes(), 0o600)
 }
 
 /// The next request, waiting for one; `None` once the worker is dropped.
@@ -1488,9 +1514,9 @@ pub(super) mod tests {
         let p = fake(&d, &json(&[(1, "auto_null", 100, false)]), "[]", "auto_null", "", "");
         let file = d.join("volume");
         let worker = AudioWorker::spawn_with_file(p, Mode::Keys, Some(file.clone()), |_| {});
-        wait_for("the start's lists", || calls(&d, "get-default-source").len() == 1);
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!file.exists(), "no sink gave the state yet");
+        wait_for("the file says no speaker", || {
+            std::fs::read_to_string(&file).is_ok_and(|t| t == "100 0 on nospeaker\n")
+        });
         std::fs::write(d.join("sinks.json"), json(&[(2, "a", 66, false)])).unwrap();
         std::fs::write(d.join("default-sink"), "a\n").unwrap();
         worker.request(AudioRequest::Start);
@@ -1502,6 +1528,36 @@ pub(super) mod tests {
             Vec::<String>::new(),
             "the sink gives the state, it is not set"
         );
+    }
+
+    #[test]
+    fn without_a_real_sink_the_file_says_nospeaker() {
+        // A machine without a sound card: pipewire-pulse lists only its
+        // stand-in, also after a session restart with the switch on.
+        let d = TestDir::new("osd-audio", "nospeaker");
+        let p = fake(&d, &json(&[(1, "auto_null", 64, false)]), "[]", "auto_null", "", "");
+        let file = d.join("volume");
+        let worker = AudioWorker::spawn_with_file(p, Mode::Keys, Some(file.clone()), |_| {});
+        let says = |want: &'static str| {
+            let file = file.clone();
+            move || std::fs::read_to_string(&file).is_ok_and(|t| t == want)
+        };
+        wait_for("no speaker at the start", says("100 0 on nospeaker\n"));
+        // A USB headset comes: it gives the state.
+        std::fs::write(
+            d.join("sinks.json"),
+            json(&[(1, "auto_null", 64, false), (2, "headset", 30, false)]),
+        )
+        .unwrap();
+        worker.request(AudioRequest::Device(PaEvent::New(Kind::Sink, 2)));
+        wait_for("the headset's level", says("30 0 on\n"));
+        // It goes again: the level stays, the file says no speaker.
+        std::fs::write(d.join("sinks.json"), json(&[(1, "auto_null", 30, false)])).unwrap();
+        worker.request(AudioRequest::Device(PaEvent::Remove(Kind::Sink, 2)));
+        wait_for("no speaker again", says("30 0 on nospeaker\n"));
+        // With the switch off the field is there too.
+        worker.request(AudioRequest::Mode(Mode::Off));
+        wait_for("off without a speaker", says("100 0 off nospeaker\n"));
     }
 
     #[test]
@@ -1587,6 +1643,7 @@ pub(super) mod tests {
                 muted: true,
             },
             Mode::Keys,
+            true,
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "35 1 on\n");
@@ -1599,9 +1656,21 @@ pub(super) mod tests {
                     percent: 100,
                     muted: false
                 },
-                Mode::Off
+                Mode::Off,
+                true
             ),
             "100 0 off\n"
+        );
+        assert_eq!(
+            volume_line(
+                Level {
+                    percent: 64,
+                    muted: false
+                },
+                Mode::Keys,
+                false
+            ),
+            "64 0 on nospeaker\n"
         );
     }
 
