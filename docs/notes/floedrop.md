@@ -53,7 +53,7 @@ FloeDrop sends and receives files with iPhones nearby over AirDrop. The phone se
 
 ## Tests
 
-- `cargo test` in `src/thinfloe-share` (part of `make test-unit`); the veth tests need user namespaces: where they are blocked, each test prints "SKIP: user namespaces blocked" and passes, also when `CI` is set; they fail instead only when `TF_REQUIRE_USERNS=1` is set.
+- `cargo test` in `src/thinfloe-share` (part of `make test-unit`); the veth tests need user namespaces: where they are blocked, each test prints "SKIP: user namespaces blocked" and passes, also when `CI` is set; they fail instead only when `TF_REQUIRE_USERNS=1` is set, as the CI `unit` job does (#74).
 - veth tests (`tests/veth.rs`): receive and send against Owly's own sender and receiver, the receiving line gone after a delivery, the goodbye on the menu's SIGTERM to the group (`the_service_is_withdrawn_before_the_radio_goes`, see the limits) and one service name across a restart (`a_restart_keeps_the_service_name`).
 - `test/unit/floedrop-names.tsv` holds the default names; the menu's `sharecfg.rs` and the daemon's `daemon.rs` tests both read it.
 - `test/runtime/test-labwc-runtime.sh` case `note`: a two-row note's width at scale 1 and 2.
