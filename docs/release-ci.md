@@ -206,8 +206,8 @@ instead.
 
 `scripts/ci-runner-setup.sh` prepares the runner after the checkout:
 `ci-local.yml` and `release-build-local.yml` run it with `all` before the
-first make target, and the `unit` job runs it with `artifacts` (item 1
-only). Each item exists because the build assumes the development host; the
+first make target, and the `unit` job runs it with `unit` (items 1 and
+5). Each item exists because the build assumes the development host; the
 commands are in the script.
 
 1. Make the `artifacts` directory. Up to 4.6.0 the repository committed
@@ -227,7 +227,10 @@ commands are in the script.
    (`ubuntu:26.04`, `ubuntu:24.04`) through `docker.io`.
 5. Allow unprivileged user namespaces. The runner starts with
    `kernel.apparmor_restrict_unprivileged_userns = 1`; the netboot, write and
-   time zone smoke tests run in user and network namespaces.
+   time zone smoke tests run in user and network namespaces, and so do the
+   FloeDrop veth tests of `make test-unit`. The `unit` job sets
+   `TF_REQUIRE_USERNS=1`, so a veth test fails there instead of skipping
+   (#74).
 6. Give `runner` a user manager (`loginctl enable-linger`). The runner
    service runs in `system.slice/hosted-compute-agent.service` without a
    user session; with linger, podman reports cgroup manager `systemd` with
