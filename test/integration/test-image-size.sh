@@ -17,11 +17,13 @@ set -uo pipefail
 # 389.1 MB and 491.1 MB). ddcutil (the brightness keys) brought i2c-tools and
 # with it perl (400.6 MB, budget raised to 401 MB for one commit);
 # slim-rootfs.sh drops perl's module tree again, so the budget is back at
-# 399 MB.
+# 399 MB. The Ubuntu update of Mesa to 26.2.4 (2026-12-02) replaced
+# libllvm21 with libllvm22 and brought its new dependency libz3-4:
+# ramroot.sqsh 407.9 MB, the sum 509.9 MB, hence 417 MB and 521 MB.
 # Raising one needs a reason in the commit message.
-MAX_SQSH=399000000
+MAX_SQSH=417000000
 MAX_INITRD=87000000
-MAX_SUM=503000000
+MAX_SUM=521000000
 
 DIR="${1:-artifacts/rootfs}"
 BASE="${2:-}"
