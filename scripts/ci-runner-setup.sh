@@ -1,17 +1,17 @@
 #!/bin/bash
 # Prepare a GitHub-hosted runner for ThinFloe's make targets.
 #
-# Usage: scripts/ci-runner-setup.sh artifacts|all
+# Usage: scripts/ci-runner-setup.sh artifacts|unit|all
 #
 # Run after the checkout, by ci-local.yml and release-build-local.yml.
-# `artifacts` does item 1 only, for a job that runs no build (make test-unit);
-# `all` does items 1 to 7. Each item exists because the build assumes the
+# `artifacts` does item 1 only; `unit` does items 1 and 5, for the job that
+# runs make test-unit and no build; `all` does items 1 to 7. Each item exists because the build assumes the
 # development host; docs/release-ci.md has the measurements behind them.
 # Variables for the later steps go to $GITHUB_ENV.
 set -euo pipefail
 
-if [[ $# != 1 || ($1 != artifacts && $1 != all) ]]; then
-    echo "Usage: $0 artifacts|all" >&2
+if [[ $# != 1 || ($1 != artifacts && $1 != unit && $1 != all) ]]; then
+    echo "Usage: $0 artifacts|unit|all" >&2
     exit 1
 fi
 MODE=$1
@@ -37,6 +37,19 @@ if [[ $MODE == artifacts ]]; then
     exit 0
 fi
 
+# 5. The netboot, write and time zone smoke tests run in user and network
+# namespaces, which AppArmor blocks on the runner. So do the FloeDrop veth
+# tests of make test-unit: blocked, they skipped and CI never ran them (#74).
+allow_userns() {
+    echo "ci-runner-setup: unprivileged user namespaces"
+    sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+}
+
+if [[ $MODE == unit ]]; then
+    allow_userns
+    exit 0
+fi
+
 # 2. The tests' work dirs go under TMPDIR; without one the Makefile picks
 # .tmp/ in the checkout. The runner's own temp dir is the better place.
 echo "ci-runner-setup: TMPDIR"
@@ -58,10 +71,8 @@ mkdir -p ~/.config/containers
 printf '%s\n' 'unqualified-search-registries = ["docker.io"]' \
     'short-name-mode = "permissive"' >~/.config/containers/registries.conf
 
-# 5. The netboot, write and time zone smoke tests run in user and network
-# namespaces, which AppArmor blocks on the runner.
-echo "ci-runner-setup: unprivileged user namespaces"
-sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+# 5. See allow_userns above.
+allow_userns
 
 # 6. Without a user manager podman has no systemd cgroup manager for the
 # --cpu-quota of the container builds, and fails only later, in the build.

@@ -27,13 +27,16 @@ jobs:
     timeout-minutes: 30
     env:
       BUILD_JOBS: "4"
+      # The FloeDrop veth tests fail instead of skipping when user
+      # namespaces are blocked (#74).
+      TF_REQUIRE_USERNS: "1"
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
 
-      - name: Replace the artifacts symlink with a directory
-        run: scripts/ci-runner-setup.sh artifacts
+      - name: Prepare the runner
+        run: scripts/ci-runner-setup.sh unit
 
       # MEMCAP= because the runner has no user manager for systemd-run.
       - name: make test-unit
