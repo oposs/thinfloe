@@ -1,1 +1,0 @@
-- The traffic graph in the status area showed nothing for the time a remote session covered the menu or the screen was dark, so the traffic of a long ThinLinc or OxuLnk session could not be looked at afterwards. The graph now keeps counting while the menu is hidden and shows the last five minutes when the menu comes back. (#117)

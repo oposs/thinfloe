@@ -5,6 +5,23 @@ pull request adds its entry as a file in `CHANGES.d/new/`,
 `CHANGES.d/changed/` or `CHANGES.d/fixed/`. The release pull request moves
 the entries into this file.
 
+## 4.14.1 - 2026-12-03
+
+### Changed
+
+- On a greyed-out tile in the menu, the keyboard focus ring of the "update"
+  mark is drawn faded like the rest of the tile, no longer at full strength
+  (#80).
+
+### Fixed
+
+- The traffic graph in the status area showed nothing for the time a remote session covered the menu or the screen was dark, so the traffic of a long ThinLinc or OxuLnk session could not be looked at afterwards. The graph now keeps counting while the menu is hidden and shows the last five minutes when the menu comes back. (#117)
+- On a machine without a sound card, Settings → Sound said "The volume is
+  not known yet." and kept the slider greyed after every restart of the
+  session with "Set the volume on this machine" on. It now says "This
+  machine has no speaker.", and the slider comes back as soon as a speaker,
+  for example a USB headset, is plugged in. (#115)
+
 ## 4.14.0 - 2026-11-30
 
 ### New
