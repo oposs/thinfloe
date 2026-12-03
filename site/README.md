@@ -61,9 +61,10 @@ itself is not written) and gives the machine the demo model name
    drive `photos`). In Settings, Sound, switch on "Set the volume on this
    machine" and set the slider to about two thirds; the Keyboard tab then
    shows "Volume keys control this machine" on too. Wait five minutes for
-   the graph, and move the pointer by one pixel every half minute while you
-   wait: after five idle minutes the screen goes dark and the graph records
-   nothing until it wakes. Park the pointer in the corner
+   the graph. Since 4.14.1 it keeps counting while the screen is dark (up to
+   4.14.0 it recorded nothing then); the screen goes dark after five idle
+   minutes, so move the pointer by one pixel before the shots. Park the
+   pointer in the corner
    (`qmp.py … move 2879 1919 2880 1920`) and take the shots. The menu
    picture is the whole screen; the Settings pictures are the crop
    `1872x858+504+432` (the Keyboard one with the layout list closed, so
