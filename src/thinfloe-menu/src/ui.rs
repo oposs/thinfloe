@@ -1779,8 +1779,8 @@ fn paint_tile(ui: &Ui, rect: Rect, tile: &Tile, icon: Option<&Icon>, release: Op
     let p = ui.painter();
     let usable = tile.usable();
     // A tile that cannot be used fades, its focus ring and the update
-    // mark's highlight too; its reason, the word "update" and the mark's
-    // focus ring stay at full strength.
+    // mark's highlight and focus ring too; its reason and the word "update"
+    // stay at full strength.
     let fade = |c: Color32| faded(c, usable);
     let fill = if state.hovered {
         t.palette().accent
@@ -1913,10 +1913,15 @@ fn paint_tile(ui: &Ui, rect: Rect, tile: &Tile, icon: Option<&Icon>, release: Op
         if m.hovered {
             p.rect_filled(target, 0.0, fade(t.palette().accent));
         }
-        // Full strength: the mark is the one control of a greyed tile that
-        // still works, and its focus must stay visible.
+        // Faded on a greyed tile like the tile's own ring (spec C2; the
+        // owner chose it over a full-strength ring on 2026-12-02, #80).
         if m.focused {
-            p.rect_stroke(target, 0.0, Stroke::new(2.0, t.palette().ring), StrokeKind::Inside);
+            p.rect_stroke(
+                target,
+                0.0,
+                Stroke::new(2.0, fade(t.palette().ring)),
+                StrokeKind::Inside,
+            );
         }
         mark(UPDATE_MARK, t.palette().primary);
     }
@@ -3763,10 +3768,10 @@ mod tests {
     }
 
     // A greyed tile drew the update mark's highlight at full strength on
-    // its faded fill (PR #62 follow-up, 2026-11-26). The mark's focus ring
-    // stays at full strength: it is the tile's one working control.
+    // its faded fill (PR #62 follow-up, 2026-11-26), and its focus ring
+    // until the owner chose the faded ring of spec C2 (#80, 2026-12-02).
     #[test]
-    fn a_greyed_tile_fades_the_mark_highlight_not_its_focus_ring() {
+    fn a_greyed_tile_fades_the_mark_highlight_and_its_focus_ring() {
         let mut t0 = plain_tile("T0");
         t0.addon = true;
         t0.problem = Some("W".repeat(80));
@@ -3803,7 +3808,7 @@ mod tests {
         };
         assert_eq!(fills(faded(TILE_HOVER, false)), 1, "the faded highlight");
         assert_eq!(fills(TILE_HOVER), 0, "no full-strength highlight");
-        // Focus: Tab until a ring appears; it is at full strength.
+        // Focus: Tab until a ring appears; it is faded and around the mark.
         let ring = Theme::current(&ctx).palette().ring;
         let strokes = |shapes: &[egui::epaint::ClippedShape], c: Color32| {
             shapes
@@ -3823,8 +3828,13 @@ mod tests {
             grid_frame(&ctx, &menu, vec![tab.clone()]);
             let (shapes, _) = grid_frame(&ctx, &menu, vec![]);
             if strokes(&shapes, faded(ring, false)) > 0 || strokes(&shapes, ring) > 0 {
-                assert_eq!(strokes(&shapes, faded(ring, false)), 0, "no faded ring");
-                assert_eq!(strokes(&shapes, ring), 1, "the mark's ring");
+                assert_eq!(strokes(&shapes, ring), 0, "no full-strength ring");
+                assert_eq!(strokes(&shapes, faded(ring, false)), 1, "the mark's faded ring");
+                let around_mark = shapes.iter().any(|s| {
+                    matches!(&s.shape, egui::Shape::Rect(r)
+                        if r.stroke.color == faded(ring, false) && r.rect.contains(mark.center()))
+                });
+                assert!(around_mark, "the faded ring is the mark's");
                 found = true;
                 break;
             }
