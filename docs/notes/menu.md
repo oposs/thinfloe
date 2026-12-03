@@ -110,10 +110,11 @@ This note covers how the tile menu works: the window rules, tiles and icons, the
   release, comment or note) ends `MARK_GAP` before the leftmost mark
   area, the update mark's click target or the "user" mark; `tile_columns`
   in `ui.rs` gives the drawing and the tests the same columns. A greyed
-  tile fades its fill and the mark's hover highlight, not its reason, the
-  word "update" or the mark's focus ring: the mark is the one control of
-  a greyed tile that still works, and a faded ring was too faint for a
-  focus indicator. The pointer is a hand over every enabled widget that
+  tile fades its fill, the mark's hover highlight and the mark's focus
+  ring, not its reason or the word "update". Up to 4.14 the mark's ring
+  stayed at full strength, because the mark is the one control of a
+  greyed tile that still works; the owner chose the faded ring of spec C2
+  on 2026-12-02 (#80). The pointer is a hand over every enabled widget that
   takes a click and no drag (`pointing_hand` at the start of
   `ui::show`), but not over an Area's own move widget: a fixed Area, as
   every dialog is, senses a click over all of itself to come to the
@@ -553,9 +554,6 @@ not fixed; they are recorded so they aren't rediscovered from scratch.
   its host-name line), the title bars, the strip and chip clicks with a real
   mouse, the DHCP time zone from a real DHCP server (on netboot as well; only
   QEMU with dnsmasq has run it).
-- Not verified on hardware (hand cursor): the unit tests prove egui asks
-  for the pointing hand, and the image test that whiteglass's `pointer`
-  file ships; that labwc shows it under a real mouse is an owner check.
 - Not verified on hardware (menu density): the scale chosen from real EDIDs
   (including monitors that report no or a wrong size), and the scaled title
   bars after labwc's reload.
