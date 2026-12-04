@@ -33,7 +33,7 @@ VM takes 2 cores and 4 GB.
 itself is not written) and gives the machine the demo model name
 `ThinkCentre M70q`. The first boot enlarges the stick and takes longer.
 
-1. **Add-ons.** In Settings, Packages, click Install now for ThinLinc and
+1. **Add-ons.** In FloeStore, Apps, click Install now for ThinLinc and
    OxuLnk (the VM needs the network), then click Restart so the home is
    saved to the stick. Stop the VM with `qmp.py … quit`.
 2. **Still pictures** (`img/menu.webp`, `img/menu.png`, `img/settings-packages.webp`,

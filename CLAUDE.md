@@ -62,7 +62,7 @@ release.
 - Boot menu and kernel parameters: `configs/syslinux.cfg`.
 - Session: `overlay/usr/bin/thinfloe-session`, `overlay/etc/profile.d/10-thinfloe-session.sh`, `overlay/usr/bin/thinfloe-compose-labwc-config`, `overlay/etc/systemd/system/getty@tty1.service`.
 - Compositor config: `overlay/etc/thinfloe/labwc/` (`rc.xml`, `environment`), outside `$HOME`.
-- Tile menu: `src/thinfloe-menu/` (look in `brand.rs`, layout in `ui.rs`, state in `menu.rs`, event loop in `app.rs`, status area in `status/`, the dropped wake click in `power.rs`, its state file from `overlay/usr/libexec/thinfloe/screen-power`).
+- Tile menu: `src/thinfloe-menu/` (look in `brand.rs`, layout in `ui.rs`, state in `menu.rs`, event loop in `app.rs`, FloeStore in `floestore.rs`/`floestore_ui.rs` with the stick writer in `upgrade.rs`/`upgrade_ui.rs`, status area in `status/`, the dropped wake click in `power.rs`, its state file from `overlay/usr/libexec/thinfloe/screen-power`).
 - Shipped tiles: `overlay/etc/thinfloe/menu/*.desktop`; user tiles `~/.config/thinfloe/menu/`.
 - Home save: `overlay/usr/bin/thinfloe-save-home`; restore: `restore_home()` in `thinfloe-lib.sh`.
 - Stick writer and upgrades: `overlay/usr/bin/thinfloe-upgrade`.
@@ -391,7 +391,7 @@ and hardware results:
 
 - [boot-flow.md](docs/notes/boot-flow.md): build containers, boot flow, SquashFS/ZRAM layering, machine-id, old enhancement ideas.
 - [boot-screen.md](docs/notes/boot-screen.md): palette, fonts, shadcn-egui, the Plymouth theme and its step line.
-- [menu.md](docs/notes/menu.md): window rules, tiles and icons, the Upgrade screen, density, monitor arrangement, the Network tab's DNS servers and public IP switch, the Graphics band, the This machine tab, the menu's log and failure handling, known limits.
+- [menu.md](docs/notes/menu.md): window rules, tiles and icons, FloeStore (ThinFloe and Apps tabs), density, monitor arrangement, the Network tab's DNS servers and public IP switch, the Graphics band, the This machine tab, the menu's log and failure handling, known limits.
 - [status-area.md](docs/notes/status-area.md): the status area, its elements, layout file, Status tab, samplers and the public IP lookup.
 - [peripheral-battery.md](docs/notes/peripheral-battery.md): the battery reader, its units, the HID++ details and hardware results.
 - [session.md](docs/notes/session.md): session startup, the user files, the labwc config merge, audio volume, screen blanking, GPU wait, terminals, screenshots.

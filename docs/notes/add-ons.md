@@ -1,7 +1,7 @@
 This note covers how add-ons (ThinLinc, OxuLnk) are described, stored, installed, checked and shown in the menu.
 
 ThinLinc and OxuLnk are not in the image. They are add-ons: the user ticks
-them in the menu's Settings screen, and the root tool
+them on the Apps tab of the menu's FloeStore screen, and the root tool
 `/usr/bin/thinfloe-addon` (`overlay/usr/bin/thinfloe-addon`, its top
 docstring lists the commands) fetches, stores and installs them. The image
 carries only the libraries they need (see
@@ -104,8 +104,8 @@ defaults, and upgraded sticks keep the settings in their saved home.
   `https:`, or the source is APT with a key (`auto_allowed`). Any other
   source is never checked or fetched by `check` with no ids, nor by the
   timers; only Install now / Update now (`install ID` / `update ID`) change
-  it, and its Settings row says "updates only by hand". Check now in
-  Settings runs `check` with no ids, so it follows the same rule. `check
+  it, and its Apps row says "updates only by hand". Check now on
+  the Apps tab runs `check` with no ids, so it follows the same rule. `check
   ID` on such a source only reports.
 - **First-boot seeding.** `boot` creates the tick file when none exists and
   either `/run/thinfloe/state/home-renamed` exists (a 3.x home was migrated)
@@ -135,18 +135,19 @@ defaults, and upgraded sticks keep the settings in their saved home.
 - **Removing a tar add-on** deletes the files its listing named, even if
   they overwrote image files; those come back at the next reboot. A tar
   overlay should therefore not overwrite image files.
-- **The menu.** The Settings tile is `60-settings.desktop` with
-  `X-TF-Action=settings`, honoured only in shipped files. Each row has a tick
+- **The menu.** The rows are on the Apps tab of FloeStore, the tile
+  `50-upgrade-image.desktop` with `X-TF-Action=upgrade`, honoured only in
+  shipped files (until 2026-12 they were Settings → Packages). Each row has a tick
   box (on runs `install`, off runs `remove`) and shows the state; Install now,
   Update now and Check now run the verbs above.
   Add-on tiles are drawn only when an installed version exists; a pending
   one shows the update marker, a click target of its own (the word and
-  `MARK_HIT_PAD` around it, `ui.rs`) that opens Settings at Packages; the
+  `MARK_HIT_PAD` around it, `ui.rs`) that opens FloeStore at Apps; the
   rest of the tile still starts the program. A failed install asks Retry once per boot per
   add-on, remembered in `/tmp/thinfloe-addon-retry.<uid>` (`TF_RETRY_MARKER`
   overrides). The menu reads the add-on files at start and again whenever
   they change. A tile whose file name `thinfloe-addon` refuses (see ids
-  below) is never drawn; its Settings row says "file name not usable", with
+  below) is never drawn; its Apps row says "file name not usable", with
   the tick box disabled and no button. Log out, Restart and Power off list a
   running add-on job (Install now, Update now, a tick, Check now) by the
   add-on's name and wait for it after stopping the programs, with Stay
@@ -159,7 +160,7 @@ defaults, and upgraded sticks keep the settings in their saved home.
   because the stop signals a process group (`kill(-pgid)`), which would
   otherwise be the menu's own. sudo keeps tfuser's real uid, so it receives
   the SIGTERM and relays it to the tool; tfuser cannot signal the root tool
-  itself. A stick write started from the Upgrade screen is listed and
+  itself. A stick write started from FloeStore's ThinFloe tab is listed and
   waited for the same way ("Writing SanDisk Cruzer"). Restart anyway and
   Power off anyway send it SIGTERM, never SIGKILL: a SIGKILL reaches only
   sudo, and the tool keeps holding `/run/thinfloe/upgrade.lock`. A
