@@ -15,13 +15,15 @@
 //! and Power off take the same steps and exit 10 and 11. A running add-on
 //! job is listed in the dialog too; it is waited for, never stopped.
 //!
-//! The Upgrade tile swaps the grid for the Upgrade screen (`upgrade.rs`).
+//! The FloeStore tile swaps the grid for the FloeStore screen: its ThinFloe
+//! tab is the stick writer (`upgrade.rs`), its Apps tab the add-ons.
 //! A stick write it started runs on when the person goes back to the grid,
 //! and holds the session's end like an add-on job: Log out waits for it,
 //! Restart anyway and Power off anyway send it SIGTERM, never SIGKILL. A
 //! SIGKILL would reach only sudo, and the tool would go on holding its lock.
 
 use crate::addons::{AddonState, AddonStatus, valid_id};
+use crate::floestore::{AppsEvent, StoreEvent, StoreTab};
 use crate::header::Header;
 use crate::infopanel::{Line, Panel};
 use crate::jobs::{JobId, JobResult, SaveOutcome, Signal};
@@ -234,7 +236,8 @@ pub enum Job {
 pub enum Screen {
     Grid,
     Settings,
-    Upgrade,
+    /// The FloeStore tile's screen: the ThinFloe and Apps tabs.
+    FloeStore,
 }
 
 /// The question over the grid: a ticked add-on that has no copy, because
@@ -387,10 +390,13 @@ pub struct Menu {
     pub folded: Vec<crate::windows::Folded>,
     /// The Upgrade screen, and the write it runs.
     pub upgrade: Upgrade,
-    /// The machine booted from a stick; the Upgrade tile is hidden on netboot.
+    /// The machine booted from a stick; on netboot the ThinFloe tab of
+    /// FloeStore only says where the system comes from.
     usb_boot: bool,
     /// The tab the Settings screen shows; Packages each time it opens.
     pub settings_tab: SettingsTab,
+    /// The tab FloeStore shows; chosen each time it opens.
+    pub store_tab: StoreTab,
     /// The screen timeout, as the Screen tab shows it.
     pub screen_tab: ScreenTab,
     /// The Deskflow band of the Screen tab.
@@ -469,7 +475,8 @@ impl Menu {
             folded: Vec::new(),
             upgrade: Upgrade::new(),
             usb_boot: false,
-            settings_tab: SettingsTab::Packages,
+            settings_tab: SettingsTab::Network,
+            store_tab: StoreTab::ThinFloe,
             screen_tab: ScreenTab::default(),
             deskflow: crate::deskflowtab::DeskflowTab::default(),
             // Until `set_usb_boot` says otherwise: netboot offers less.
@@ -630,6 +637,11 @@ impl Menu {
         self.restore_failed
     }
 
+    /// Whether this machine booted from a stick.
+    pub fn usb_boot(&self) -> bool {
+        self.usb_boot
+    }
+
     /// The release this machine runs, from `/etc/thinfloe/version`.
     pub fn set_installed(&mut self, v: Option<String>) {
         self.upgrade.installed = v;
@@ -691,9 +703,47 @@ impl Menu {
         crate::release::update_available(&self.upgrade.release, self.upgrade.installed.as_deref())
     }
 
-    /// A click on the Upgrade screen.
+    /// A click on the FloeStore screen.
+    pub fn store_event(&mut self, e: StoreEvent, now: Instant) -> Option<Effect> {
+        if self.dialog() || self.screen != Screen::FloeStore {
+            return None;
+        }
+        match e {
+            StoreEvent::Back => self.upgrade_request(Request::Leave, now),
+            StoreEvent::Tab(tab) => {
+                self.store_tab = tab;
+                None
+            }
+            StoreEvent::Upgrade(e) => self.upgrade_event(e, now),
+            StoreEvent::Apps(e) => self.apps_event(e),
+        }
+    }
+
+    /// A click on the Apps tab of FloeStore.
+    fn apps_event(&mut self, event: AppsEvent) -> Option<Effect> {
+        if self.logout.is_some() || self.store_tab != StoreTab::Apps {
+            return None;
+        }
+        let (verb, id) = match event {
+            // No ids: the tool then checks only the sources it may check by
+            // itself. With ids it would also store what a manual-only source
+            // offers, and the next boot would install that unattended.
+            AppsEvent::CheckNow if self.checking() => return None,
+            AppsEvent::CheckNow => return self.start_addon(vec!["check".into()]),
+            AppsEvent::Tick { id, on: true } | AppsEvent::InstallNow(id) => ("install", id),
+            AppsEvent::Tick { id, on: false } => ("remove", id),
+            AppsEvent::UpdateNow(id) => ("update", id),
+        };
+        if !self.is_addon(&id) || self.addon_busy(&id) {
+            return None;
+        }
+        self.start_addon(vec![verb.into(), id])
+    }
+
+    /// A click on the ThinFloe tab of FloeStore. On netboot the tab only
+    /// says where the system comes from.
     pub fn upgrade_event(&mut self, e: UpgradeEvent, now: Instant) -> Option<Effect> {
-        if self.dialog() || self.screen != Screen::Upgrade {
+        if self.dialog() || self.screen != Screen::FloeStore || self.store_tab != StoreTab::ThinFloe || !self.usb_boot {
             return None;
         }
         let r = self.upgrade.event(e, self.restore_failed, now)?;
@@ -964,7 +1014,7 @@ impl Menu {
         {
             return None;
         }
-        let (verb, id) = match event {
+        match event {
             SettingsEvent::Back => {
                 // Plan call 5: what was not applied goes with the screen.
                 if self.network.drop_draft() {
@@ -972,28 +1022,26 @@ impl Menu {
                 }
                 self.screen = Screen::Grid;
                 self.offer_retry();
-                return None;
+                None
             }
-            SettingsEvent::Tab(tab) => return self.switch_tab(tab),
+            SettingsEvent::Tab(tab) => self.switch_tab(tab),
             SettingsEvent::TabAfterUrl(tab, e) => {
                 // At most one of the two starts a write; a second queues.
                 let first = self.network.event(e, false).and_then(|r| self.net_request(r));
                 let second = self.switch_tab(tab);
-                return first.or(second);
+                first.or(second)
             }
-            SettingsEvent::IdleTimeout(idle) => {
-                return (idle != self.screen_tab.idle).then_some(Effect::WriteScreen { idle });
-            }
+            SettingsEvent::IdleTimeout(idle) => (idle != self.screen_tab.idle).then_some(Effect::WriteScreen { idle }),
             SettingsEvent::Network(e) => {
                 let r = self.network.event(e, self.remote_running())?;
-                return self.net_request(r);
+                self.net_request(r)
             }
             SettingsEvent::Monitors(e) => {
                 // One Screen dialog at a time.
                 if matches!(e, crate::monitors::MonEvent::Select(_)) {
                     crate::deskflowtab::apply(&mut self.deskflow, crate::deskflowtab::DeskflowEvent::CloseDialog);
                 }
-                return self.monitors_event(e, Instant::now());
+                self.monitors_event(e, Instant::now())
             }
             SettingsEvent::Deskflow(e) => {
                 use crate::deskflowtab::DeskflowEvent;
@@ -1003,51 +1051,38 @@ impl Menu {
                 ) {
                     self.monitors_event(crate::monitors::MonEvent::CloseDialog, Instant::now());
                 }
-                return crate::deskflowtab::apply(&mut self.deskflow, e).map(Effect::Deskflow);
+                crate::deskflowtab::apply(&mut self.deskflow, e).map(Effect::Deskflow)
             }
-            SettingsEvent::Status(e) => return self.status_event(e),
+            SettingsEvent::Status(e) => self.status_event(e),
             SettingsEvent::Keyboard(e) => {
                 let kb = self.keyboard.event(e)?;
-                return Some(Effect::Start(Job::KeyboardApply(kb)));
+                Some(Effect::Start(Job::KeyboardApply(kb)))
             }
-            SettingsEvent::Sound(e) => return self.sound.event(e, Instant::now()).map(Effect::Osd),
+            SettingsEvent::Sound(e) => self.sound.event(e, Instant::now()).map(Effect::Osd),
             SettingsEvent::MachineCopy => {
                 // Nothing to copy before the machine's facts are read.
                 if self.machine.facts().is_none() || !self.machine.start_copy() {
                     return None;
                 }
                 let panels = self.machine_panels(Instant::now());
-                return Some(Effect::Start(Job::Copy(crate::infopanel::text(&panels))));
+                Some(Effect::Start(Job::Copy(crate::infopanel::text(&panels))))
             }
-            SettingsEvent::DismissReport => {
-                return self
-                    .config_notes
-                    .report
-                    .is_some()
-                    .then_some(Effect::Start(Job::DismissReport));
-            }
-            // No ids: the tool then checks only the sources it may check by
-            // itself. With ids it would also store what a manual-only source
-            // offers, and the next boot would install that unattended.
-            SettingsEvent::CheckNow if self.checking() => return None,
-            SettingsEvent::CheckNow => return self.start_addon(vec!["check".into()]),
-            SettingsEvent::Tick { id, on: true } | SettingsEvent::InstallNow(id) => ("install", id),
-            SettingsEvent::Tick { id, on: false } => ("remove", id),
-            SettingsEvent::UpdateNow(id) => ("update", id),
-        };
-        if !self.is_addon(&id) || self.addon_busy(&id) {
-            return None;
+            SettingsEvent::DismissReport => self
+                .config_notes
+                .report
+                .is_some()
+                .then_some(Effect::Start(Job::DismissReport)),
         }
-        self.start_addon(vec![verb.into(), id])
     }
 
     /// Put up the retry question for the first ticked add-on without a copy
     /// whose install or check failed and that was not offered in this boot.
-    /// On the Settings screen the row shows the same, so it is only noted.
-    /// On the Upgrade screen nothing is recorded: the question waits for
-    /// the grid.
+    /// On the Apps tab of FloeStore the row shows the same, so it is only
+    /// noted. On Settings and the ThinFloe tab nothing is recorded: the
+    /// question waits for the grid.
     fn offer_retry(&mut self) {
-        if self.retry_held || self.retry.is_some() || self.logout.is_some() || self.screen == Screen::Upgrade {
+        let apps = self.screen == Screen::FloeStore && self.store_tab == StoreTab::Apps;
+        if self.retry_held || self.retry.is_some() || self.logout.is_some() || (self.screen != Screen::Grid && !apps) {
             return;
         }
         let failed: Vec<Retry> = self
@@ -1066,7 +1101,7 @@ impl Menu {
                     })
             })
             .collect();
-        if self.screen == Screen::Settings {
+        if apps {
             for r in &failed {
                 self.retry_marker.record(&r.id);
             }
@@ -1105,7 +1140,6 @@ impl Menu {
     pub fn visible(&self, index: usize) -> bool {
         match self.tiles.get(index) {
             Some(t) if t.addon => self.addon_of(index).is_some_and(AddonStatus::present),
-            Some(t) if t.action == Action::Upgrade => self.usb_boot,
             Some(t) if t.action == Action::Eject => !self.removable.is_empty(),
             Some(_) => true,
             None => false,
@@ -1204,19 +1238,41 @@ impl Menu {
         self.addon_of(index).is_some_and(|a| a.state == AddonState::Pending)
     }
 
-    /// A click on a tile's update mark: Settings at Packages, where the
+    /// A click on a tile's update mark: FloeStore at Apps, where the
     /// update is applied. Only from the grid, and not under a dialog.
-    pub fn open_packages(&mut self) -> Option<Effect> {
+    pub fn open_packages(&mut self, now: Instant) -> Option<Effect> {
         if self.dialog() || self.screen != Screen::Grid {
             return None;
         }
-        self.show_packages();
-        None
+        self.open_store(Some(StoreTab::Apps), now)
     }
 
-    fn show_packages(&mut self) {
+    /// Show FloeStore at `tab`, or at the tab `first_store_tab` picks. On a
+    /// stick the ThinFloe tab's release check and drive poll start.
+    fn open_store(&mut self, tab: Option<StoreTab>, now: Instant) -> Option<Effect> {
+        self.screen = Screen::FloeStore;
+        self.store_tab = tab.unwrap_or_else(|| self.first_store_tab());
+        if !self.usb_boot {
+            return None;
+        }
+        let r = self.upgrade.open(now)?;
+        self.upgrade_request(r, now)
+    }
+
+    /// ThinFloe, unless no newer release is known and an add-on update
+    /// waits: then Apps, where it is applied.
+    fn first_store_tab(&self) -> StoreTab {
+        let app_update = (0..self.tiles.len()).any(|i| self.pending_update(i));
+        if self.update_available().is_none() && app_update {
+            StoreTab::Apps
+        } else {
+            StoreTab::ThinFloe
+        }
+    }
+
+    fn show_settings(&mut self) {
         self.screen = Screen::Settings;
-        self.settings_tab = SettingsTab::Packages;
+        self.settings_tab = SettingsTab::Network;
     }
 
     pub fn activate(&mut self, index: usize, now: Instant) -> Option<Effect> {
@@ -1244,14 +1300,10 @@ impl Menu {
             }
             Action::SaveHome => self.request_save(),
             Action::Settings => {
-                self.show_packages();
+                self.show_settings();
                 None
             }
-            Action::Upgrade => {
-                self.screen = Screen::Upgrade;
-                let r = self.upgrade.open(now)?;
-                self.upgrade_request(r, now)
-            }
+            Action::Upgrade => self.open_store(None, now),
             Action::Eject => match self.removable.as_slice() {
                 [only] => {
                     let disk = only.disk.clone();
@@ -2062,7 +2114,11 @@ impl Menu {
         if let Some(r) = self.network.poll(now, view) {
             return self.net_request(r);
         }
-        if self.logout.is_none() && self.screen == Screen::Upgrade {
+        if self.logout.is_none()
+            && self.screen == Screen::FloeStore
+            && self.store_tab == StoreTab::ThinFloe
+            && self.usb_boot
+        {
             let r = self.upgrade.poll(now)?;
             return self.upgrade_request(r, now);
         }
@@ -2128,6 +2184,7 @@ fn save_message(outcome: &SaveOutcome) -> (Kind, String) {
 mod tests {
     use super::*;
     use crate::desktop;
+    use crate::floestore::{AppsEvent, StoreEvent, StoreTab};
     use crate::jobs::{JobId, Signal};
     use crate::log::Kind;
     use crate::screentab::ScreenTab;
@@ -2936,24 +2993,24 @@ mod tests {
     }
 
     // A click on the update mark started the add-on (2026-11-26); it opens
-    // Settings at Packages, where "Update now" is.
+    // FloeStore at Apps, where "Update now" is.
     #[test]
-    fn the_update_mark_opens_settings_at_packages() {
+    fn the_update_mark_opens_floestore_at_apps() {
         let bin = crate::testdir::TestDir::new("menu", "mark");
         let mut m = addon_menu(&bin);
         m.set_addons(vec![st(AddonState::Pending, Some("4.21.0"))]);
-        m.settings_tab = SettingsTab::Sound;
-        assert_eq!(m.open_packages(), None);
-        assert_eq!(m.screen, Screen::Settings);
-        assert_eq!(m.settings_tab, SettingsTab::Packages);
+        m.store_tab = StoreTab::ThinFloe;
+        assert_eq!(m.open_packages(Instant::now()), None);
+        assert_eq!(m.screen, Screen::FloeStore);
+        assert_eq!(m.store_tab, StoreTab::Apps);
         assert!(m.jobs.is_empty(), "nothing started");
         // Only from the grid, and not under a dialog.
-        m.settings_tab = SettingsTab::Sound;
-        m.open_packages();
-        assert_eq!(m.settings_tab, SettingsTab::Sound);
+        m.store_tab = StoreTab::ThinFloe;
+        m.open_packages(Instant::now());
+        assert_eq!(m.store_tab, StoreTab::ThinFloe);
         m.screen = Screen::Grid;
         m.eject.panel_open = true;
-        m.open_packages();
+        m.open_packages(Instant::now());
         assert_eq!(m.screen, Screen::Grid);
     }
 
@@ -3002,6 +3059,13 @@ mod tests {
         )
     }
 
+    /// An event on the Apps tab of FloeStore.
+    fn apps(m: &mut Menu, e: AppsEvent) -> Option<Effect> {
+        m.screen = Screen::FloeStore;
+        m.store_tab = StoreTab::Apps;
+        m.store_event(StoreEvent::Apps(e), Instant::now())
+    }
+
     /// The add-on menu with the settings tile, on the Settings screen.
     fn settings_menu(tag: &str) -> (crate::testdir::TestDir, Menu) {
         let bin = crate::testdir::TestDir::new("menu", tag);
@@ -3029,24 +3093,30 @@ mod tests {
         s.ticked = false;
         m.set_addons(vec![s]);
         assert_eq!(
-            m.settings(SettingsEvent::Tick {
-                id: "10-thinlinc".into(),
-                on: true
-            }),
+            apps(
+                &mut m,
+                AppsEvent::Tick {
+                    id: "10-thinlinc".into(),
+                    on: true
+                }
+            ),
             addon(&["install", "10-thinlinc"])
         );
         // Install now does the same for an add-on that is not installed.
         assert_eq!(addon_done(&mut m, &["install", "10-thinlinc"], 0), None);
         assert_eq!(
-            m.settings(SettingsEvent::InstallNow("10-thinlinc".into())),
+            apps(&mut m, AppsEvent::InstallNow("10-thinlinc".into())),
             addon(&["install", "10-thinlinc"])
         );
         // An id that is no add-on tile starts nothing.
         assert_eq!(
-            m.settings(SettingsEvent::Tick {
-                id: "30-terminal".into(),
-                on: true
-            }),
+            apps(
+                &mut m,
+                AppsEvent::Tick {
+                    id: "30-terminal".into(),
+                    on: true
+                }
+            ),
             None
         );
     }
@@ -3056,10 +3126,13 @@ mod tests {
         let (_d, mut m) = settings_menu("untick");
         m.set_addons(vec![st(AddonState::Installed, Some("4.21.0"))]);
         assert_eq!(
-            m.settings(SettingsEvent::Tick {
-                id: "10-thinlinc".into(),
-                on: false
-            }),
+            apps(
+                &mut m,
+                AppsEvent::Tick {
+                    id: "10-thinlinc".into(),
+                    on: false
+                }
+            ),
             addon(&["remove", "10-thinlinc"])
         );
     }
@@ -3072,7 +3145,7 @@ mod tests {
         assert_eq!(rows.len(), 1, "one row per add-on tile");
         assert_eq!(rows[0].button, Some(RowButton::UpdateNow));
         assert_eq!(
-            m.settings(SettingsEvent::UpdateNow("10-thinlinc".into())),
+            apps(&mut m, AppsEvent::UpdateNow("10-thinlinc".into())),
             addon(&["update", "10-thinlinc"])
         );
     }
@@ -3083,12 +3156,12 @@ mod tests {
         // source may be checked automatically, and only reports the others.
         let (_d, mut m) = settings_menu("check");
         m.set_addons(vec![st(AddonState::Installed, Some("4.21.0"))]);
-        assert_eq!(m.settings(SettingsEvent::CheckNow), addon(&["check"]));
+        assert_eq!(apps(&mut m, AppsEvent::CheckNow), addon(&["check"]));
         assert!(m.checking());
-        assert_eq!(m.settings(SettingsEvent::CheckNow), None, "one check at a time");
+        assert_eq!(apps(&mut m, AppsEvent::CheckNow), None, "one check at a time");
         assert_eq!(addon_done(&mut m, &["check"], 1), None);
         assert!(!m.checking());
-        assert_eq!(m.settings(SettingsEvent::Back), None);
+        assert_eq!(m.store_event(StoreEvent::Back, Instant::now()), None);
         assert_eq!(m.screen, Screen::Grid);
     }
 
@@ -3097,30 +3170,30 @@ mod tests {
         let (_d, mut m) = settings_menu("busy");
         m.set_addons(vec![st(AddonState::Pending, Some("4.21.0"))]);
         assert!(!crate::settings::rows(&m)[0].busy);
-        assert!(m.settings(SettingsEvent::UpdateNow("10-thinlinc".into())).is_some());
+        assert!(apps(&mut m, AppsEvent::UpdateNow("10-thinlinc".into())).is_some());
         assert!(crate::settings::rows(&m)[0].busy);
         for ev in [
-            SettingsEvent::UpdateNow("10-thinlinc".into()),
-            SettingsEvent::InstallNow("10-thinlinc".into()),
-            SettingsEvent::Tick {
+            AppsEvent::UpdateNow("10-thinlinc".into()),
+            AppsEvent::InstallNow("10-thinlinc".into()),
+            AppsEvent::Tick {
                 id: "10-thinlinc".into(),
                 on: false,
             },
         ] {
-            assert_eq!(m.settings(ev), None);
+            assert_eq!(apps(&mut m, ev), None);
         }
         assert_eq!(addon_done(&mut m, &["update", "10-thinlinc"], 0), None);
         assert!(!crate::settings::rows(&m)[0].busy);
         // A check of every add-on holds every row.
-        m.settings(SettingsEvent::CheckNow);
+        apps(&mut m, AppsEvent::CheckNow);
         assert!(crate::settings::rows(&m)[0].busy);
-        assert_eq!(m.settings(SettingsEvent::UpdateNow("10-thinlinc".into())), None);
+        assert_eq!(apps(&mut m, AppsEvent::UpdateNow("10-thinlinc".into())), None);
     }
 
     #[test]
     fn an_addon_job_that_cannot_start_is_logged() {
         let (_d, mut m) = settings_menu("nostart");
-        m.settings(SettingsEvent::CheckNow);
+        apps(&mut m, AppsEvent::CheckNow);
         m.finished(
             JobResult::Addon {
                 args: vec!["check".into()],
@@ -3214,12 +3287,15 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_seen_on_the_settings_screen_asks_no_more() {
-        // The row shows the same state.
-        let (_d, mut m) = settings_menu("seen");
+    fn a_failure_seen_on_the_apps_tab_asks_no_more() {
+        // The row shows the same state (on Settings → Packages until 2026-12-04).
+        let (_d, mut m, i) = store_menu("seen");
+        m.activate(i, Instant::now());
+        m.store_tab = StoreTab::Apps;
         m.set_addons(vec![failed_install("x")]);
         assert_eq!(m.retry, None);
-        m.settings(SettingsEvent::Back);
+        m.store_event(StoreEvent::Back, Instant::now());
+        assert_eq!(m.screen, Screen::Grid);
         assert_eq!(m.retry, None);
     }
 
@@ -3275,18 +3351,21 @@ mod tests {
         for r in rows.iter().filter(|r| r.unusable) {
             assert_eq!(r.button, None, "{}", r.id);
             assert_eq!(r.state, crate::settings::UNUSABLE_TEXT);
-            assert_eq!(m.settings(SettingsEvent::InstallNow(r.id.clone())), None, "{}", r.id);
+            assert_eq!(apps(&mut m, AppsEvent::InstallNow(r.id.clone())), None, "{}", r.id);
             assert_eq!(
-                m.settings(SettingsEvent::Tick {
-                    id: r.id.clone(),
-                    on: true
-                }),
+                apps(
+                    &mut m,
+                    AppsEvent::Tick {
+                        id: r.id.clone(),
+                        on: true
+                    }
+                ),
                 None
             );
         }
         // `+` reaches the tool, and its tile is drawn once installed.
         assert_eq!(
-            m.settings(SettingsEvent::InstallNow("my+app".into())),
+            apps(&mut m, AppsEvent::InstallNow("my+app".into())),
             addon(&["install", "my+app"])
         );
         let mut s = st(AddonState::Installed, Some("1"));
@@ -3301,15 +3380,15 @@ mod tests {
     }
 
     #[test]
-    fn settings_opens_on_packages() {
+    fn settings_opens_on_network() {
         let (_d, mut m) = settings_menu("tabs");
-        assert_eq!(m.settings_tab, SettingsTab::Packages);
+        assert_eq!(m.settings_tab, SettingsTab::Network);
         assert_eq!(m.settings(SettingsEvent::Tab(SettingsTab::Screen)), None);
         assert_eq!(m.settings_tab, SettingsTab::Screen);
         assert_eq!(m.settings(SettingsEvent::Back), None);
         assert_eq!(m.activate(2, Instant::now()), None);
         assert_eq!(m.screen, Screen::Settings);
-        assert_eq!(m.settings_tab, SettingsTab::Packages);
+        assert_eq!(m.settings_tab, SettingsTab::Network);
     }
 
     #[test]
@@ -3404,10 +3483,10 @@ mod tests {
             .remove(0),
         );
         assert_eq!(
-            m.settings(SettingsEvent::InstallNow("10-thinlinc".into())),
+            apps(&mut m, AppsEvent::InstallNow("10-thinlinc".into())),
             addon(&["install", "10-thinlinc"])
         );
-        m.settings(SettingsEvent::Back);
+        m.store_event(StoreEvent::Back, Instant::now());
         assert_eq!(m.screen, Screen::Grid);
         (d, m)
     }
@@ -3685,7 +3764,6 @@ mod tests {
         assert_eq!(
             SettingsTab::ALL,
             [
-                SettingsTab::Packages,
                 SettingsTab::Network,
                 SettingsTab::Screen,
                 SettingsTab::Keyboard,
@@ -3875,7 +3953,8 @@ mod tests {
         let mut m = Menu::new(grid(), false);
         let now = Instant::now();
         m.screen = Screen::Settings;
-        assert_eq!(m.tick(now), None, "Packages tab");
+        m.settings_tab = SettingsTab::Sound;
+        assert_eq!(m.tick(now), None, "Sound tab");
         assert_eq!(m.settings(SettingsEvent::Tab(SettingsTab::Machine)), None);
         assert_eq!(m.tick(now), Some(Effect::Start(Job::MachineFacts)));
         // It shows the graphics and the network too.
@@ -4051,7 +4130,8 @@ mod tests {
         let mut m = Menu::new(grid(), false);
         let now = Instant::now();
         m.screen = Screen::Settings;
-        assert_eq!(m.tick(now), None, "Packages tab");
+        m.settings_tab = SettingsTab::Sound;
+        assert_eq!(m.tick(now), None, "Sound tab");
         assert_eq!(m.settings(SettingsEvent::Tab(SettingsTab::Screen)), None);
         assert_eq!(m.tick(now), Some(Effect::Start(Job::Graphics)));
         assert_eq!(m.tick(now), None, "asked already");
@@ -4103,7 +4183,8 @@ mod tests {
         let mut m = Menu::new(grid(), false);
         let now = Instant::now();
         m.screen = Screen::Settings;
-        assert_eq!(m.tick(now), None, "Packages tab");
+        m.settings_tab = SettingsTab::Sound;
+        assert_eq!(m.tick(now), None, "Sound tab");
         m.settings_tab = SettingsTab::Network;
         assert_eq!(m.tick(now), Some(Effect::Start(Job::NetLoad)));
         assert_eq!(m.tick(now), Some(Effect::Start(Job::NetStatus)));
@@ -4397,7 +4478,7 @@ mod tests {
             m.activate(UPGRADE, now),
             Some(Effect::Start(Job::UpgradeCheck { source: None }))
         );
-        assert_eq!(m.screen, Screen::Upgrade);
+        assert_eq!(m.screen, Screen::FloeStore);
         let rel = JobResult::Release {
             custom: false,
             result: Ok(release()),
@@ -4447,20 +4528,6 @@ mod tests {
         !matches!(e, Some(Effect::Signal(_, Signal::Kill)))
     }
 
-    #[test]
-    fn the_upgrade_tile_is_hidden_on_netboot() {
-        let mut m = upgrade_menu();
-        let now = Instant::now();
-        assert!(m.visible(UPGRADE));
-        assert!(m.can_activate(UPGRADE));
-        m.set_usb_boot(false);
-        assert!(!m.visible(UPGRADE));
-        assert!(!m.visible_tiles().contains(&UPGRADE));
-        assert!(!m.can_activate(UPGRADE));
-        assert_eq!(m.activate(UPGRADE, now), None);
-        assert_eq!(m.screen, Screen::Grid);
-    }
-
     // The title "Upgrade to 4.1.0" did not fit the tile (2026-11-26): the
     // name stays, the release goes on the second line.
     #[test]
@@ -4472,7 +4539,7 @@ mod tests {
         m.upgrade.release_file(release());
         assert_eq!(m.upgrade.installed.as_deref(), Some("4.0.0"));
         assert_eq!(m.release_note(UPGRADE).as_deref(), Some("4.1.0 available"));
-        assert_eq!(m.tiles[UPGRADE].name, "Upgrade");
+        assert_eq!(m.tiles[UPGRADE].name, "FloeStore");
         // The note replaces the update mark on this tile.
         assert!(!m.pending_update(UPGRADE));
         assert_eq!(m.release_note(0), None);
@@ -4511,7 +4578,7 @@ mod tests {
             m.activate(UPGRADE, now),
             Some(Effect::Start(Job::UpgradeCheck { source: None }))
         );
-        assert_eq!(m.screen, Screen::Upgrade);
+        assert_eq!(m.screen, Screen::FloeStore);
         assert!(!m.can_activate(0), "the grid is not on screen");
         assert_eq!(m.tick(now), Some(Effect::Start(Job::Drives { all: false })));
         assert_eq!(m.tick(now), None, "one list at a time");
@@ -4778,7 +4845,7 @@ mod tests {
         assert!(m.active(UPGRADE));
         assert!(m.can_activate(UPGRADE));
         m.activate(UPGRADE, now);
-        assert_eq!(m.screen, Screen::Upgrade);
+        assert_eq!(m.screen, Screen::FloeStore);
         assert_eq!(m.upgrade.stage, Stage::Running);
         assert_eq!(m.tick(now + POLL), None, "no drive list while writing");
     }
@@ -4821,7 +4888,7 @@ mod tests {
         m.set_usb_boot(true);
         let now = Instant::now();
         assert!(m.activate(up, now).is_some());
-        assert_eq!(m.screen, Screen::Upgrade);
+        assert_eq!(m.screen, Screen::FloeStore);
         m.set_addons(vec![failed_install("HTTP 404")]);
         assert_eq!(m.retry, None);
         assert_eq!(m.upgrade_event(UpgradeEvent::Back, now), None);
@@ -5251,16 +5318,164 @@ mod tests {
         assert_eq!(m.settings(SettingsEvent::Monitors(MonEvent::Apply)), None);
         assert_eq!(m.settings(SettingsEvent::Network(NetEvent::WiredMode(true))), None);
         assert_eq!(m.settings(SettingsEvent::DismissReport), None);
-        // Navigation and the packages still work.
-        assert_eq!(m.settings(SettingsEvent::Tab(SettingsTab::Packages)), None);
-        assert_eq!(m.settings_tab, SettingsTab::Packages);
-        assert!(m.settings(SettingsEvent::CheckNow).is_some());
+        // Navigation and the apps still work.
+        assert_eq!(m.settings(SettingsEvent::Tab(SettingsTab::Machine)), None);
+        assert_eq!(m.settings_tab, SettingsTab::Machine);
+        assert!(apps(&mut m, AppsEvent::CheckNow).is_some());
         // The same event on a menu without the note is taken.
         let (_d, mut ok) = settings_menu("not-legacy");
         assert_eq!(
             ok.settings(SettingsEvent::IdleTimeout(60)),
             Some(Effect::WriteScreen { idle: 60 })
         );
+    }
+
+    // FloeStore (2026-12-04): one tile, two tabs, the system and the apps.
+
+    /// The add-on menu with the shipped FloeStore tile, booted from a stick,
+    /// 4.0.0; the tile's index is returned.
+    fn store_menu(tag: &str) -> (crate::testdir::TestDir, Menu, usize) {
+        let bin = crate::testdir::TestDir::new("menu", tag);
+        let mut m = addon_menu(&bin);
+        m.tiles.push(
+            merge(
+                &[SourceFile {
+                    name: "50-upgrade-image.desktop".into(),
+                    entry: desktop::parse(&shipped_upgrade_text()),
+                }],
+                &[],
+            )
+            .remove(0),
+        );
+        let i = m.tiles.len() - 1;
+        m.set_usb_boot(true);
+        m.set_installed(Some("4.0.0".into()));
+        (bin, m, i)
+    }
+
+    #[test]
+    fn floestore_tile_shows_on_netboot() {
+        let mut m = upgrade_menu();
+        m.set_usb_boot(false);
+        assert!(m.visible(UPGRADE));
+        assert!(m.visible_tiles().contains(&UPGRADE));
+        assert!(m.can_activate(UPGRADE));
+    }
+
+    #[test]
+    fn floestore_on_netboot_starts_no_upgrade_job() {
+        let mut m = upgrade_menu();
+        m.set_usb_boot(false);
+        let now = Instant::now();
+        assert_eq!(m.activate(UPGRADE, now), None);
+        assert_eq!(m.screen, Screen::FloeStore);
+        assert_eq!(m.store_tab, StoreTab::ThinFloe);
+        // No drive poll either.
+        assert_eq!(m.tick(now + Duration::from_secs(10)), None);
+    }
+
+    #[test]
+    fn floestore_opens_on_thinfloe() {
+        let (_d, mut m, i) = store_menu("store-open");
+        m.store_tab = StoreTab::Apps;
+        assert_eq!(
+            m.activate(i, Instant::now()),
+            Some(Effect::Start(Job::UpgradeCheck { source: None }))
+        );
+        assert_eq!(m.screen, Screen::FloeStore);
+        assert_eq!(m.store_tab, StoreTab::ThinFloe);
+    }
+
+    #[test]
+    fn floestore_opens_on_apps_when_only_an_app_update_waits() {
+        let (_d, mut m, i) = store_menu("store-apps");
+        m.set_addons(vec![st(AddonState::Pending, Some("4.21.0"))]);
+        m.activate(i, Instant::now());
+        assert_eq!(m.screen, Screen::FloeStore);
+        assert_eq!(m.store_tab, StoreTab::Apps);
+    }
+
+    #[test]
+    fn floestore_opens_on_thinfloe_when_a_release_is_out() {
+        let (_d, mut m, i) = store_menu("store-release");
+        m.set_addons(vec![st(AddonState::Pending, Some("4.21.0"))]);
+        m.upgrade.release = release();
+        m.activate(i, Instant::now());
+        assert_eq!(m.store_tab, StoreTab::ThinFloe);
+    }
+
+    #[test]
+    fn a_store_tab_click_switches_and_back_leaves() {
+        let (_d, mut m, i) = store_menu("store-tab");
+        m.activate(i, Instant::now());
+        assert_eq!(m.store_event(StoreEvent::Tab(StoreTab::Apps), Instant::now()), None);
+        assert_eq!(m.store_tab, StoreTab::Apps);
+        assert_eq!(m.store_event(StoreEvent::Back, Instant::now()), None);
+        assert_eq!(m.screen, Screen::Grid);
+    }
+
+    #[test]
+    fn apps_events_need_the_apps_tab() {
+        let (_d, mut m, i) = store_menu("store-gate");
+        m.set_addons(vec![st(AddonState::Pending, Some("4.21.0"))]);
+        m.activate(i, Instant::now());
+        let update = || StoreEvent::Apps(AppsEvent::UpdateNow("10-thinlinc".into()));
+        m.store_tab = StoreTab::ThinFloe;
+        assert_eq!(m.store_event(update(), Instant::now()), None);
+        m.store_tab = StoreTab::Apps;
+        m.eject.panel_open = true;
+        assert_eq!(m.store_event(update(), Instant::now()), None);
+        m.eject.panel_open = false;
+        assert_eq!(
+            m.store_event(update(), Instant::now()),
+            addon(&["update", "10-thinlinc"])
+        );
+    }
+
+    #[test]
+    fn upgrade_events_need_the_thinfloe_tab() {
+        let mut m = upgrade_menu();
+        let now = Instant::now();
+        opened(&mut m, vec![usb_stick("/dev/sdb", "sn-A:1:1")], now);
+        m.store_tab = StoreTab::Apps;
+        assert_eq!(m.upgrade_event(UpgradeEvent::ShowAll(true), now), None);
+        // No drive poll off the ThinFloe tab.
+        assert_eq!(m.tick(now + Duration::from_secs(60)), None);
+    }
+
+    #[test]
+    fn a_write_survives_a_tab_switch() {
+        let mut m = upgrade_menu();
+        let now = Instant::now();
+        fresh_write(&mut m, now);
+        assert_eq!(m.store_event(StoreEvent::Tab(StoreTab::Apps), now), None);
+        assert!(m.upgrade.writing());
+        assert_eq!(m.store_event(StoreEvent::Tab(StoreTab::ThinFloe), now), None);
+        let a = m.store_event(StoreEvent::Upgrade(UpgradeEvent::Cancel), now);
+        let b = m.store_event(StoreEvent::Upgrade(UpgradeEvent::CancelYes), now);
+        assert_eq!(a.or(b), Some(Effect::Signal(vec![4242], Signal::Term)));
+    }
+
+    // Settings has no add-on rows since FloeStore (2026-12-04): a failure seen
+    // there was only noted and its question never came (review, finding 1).
+    #[test]
+    fn the_retry_waits_on_the_settings_screen() {
+        let (_d, mut m) = settings_menu("retry-settings");
+        m.set_addons(vec![st(AddonState::InstallFailed, None)]);
+        assert!(m.retry.is_none());
+        assert_eq!(m.settings(SettingsEvent::Back), None);
+        assert_eq!(m.retry.as_ref().map(|r| r.id.as_str()), Some("10-thinlinc"));
+    }
+
+    #[test]
+    fn the_retry_waits_on_the_thinfloe_tab() {
+        let (_d, mut m, i) = store_menu("store-retry");
+        m.activate(i, Instant::now());
+        m.store_tab = StoreTab::ThinFloe;
+        m.set_addons(vec![st(AddonState::InstallFailed, None)]);
+        assert!(m.retry.is_none());
+        m.store_event(StoreEvent::Back, Instant::now());
+        assert_eq!(m.retry.as_ref().map(|r| r.id.as_str()), Some("10-thinlinc"));
     }
 }
 

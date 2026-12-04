@@ -1,10 +1,9 @@
-//! Drawing the Upgrade screen: the choice, the running write and its end.
+//! Drawing the ThinFloe tab of FloeStore: the choice, the running write and its end.
 //! Everything that decides something lives in upgrade.rs; this file only
 //! paints it and reports clicks. Repaints come from app.rs (the drive poll
 //! and every message of the write), never from a timer here.
 
 use crate::brand::{self, role};
-use crate::density::GROUP_W;
 use crate::drives::{self, Drive, Mode};
 use crate::menu::Menu;
 use crate::notes::Line;
@@ -23,8 +22,6 @@ use shadcn_egui::components::item::{Item, ItemSize};
 use shadcn_egui::components::progress::Progress;
 use shadcn_egui::components::switch::Switch;
 
-/// Around the panel, as on the Settings screen (`p-4`).
-const PAD: f32 = 16.0;
 /// Between the header and the page, and between two blocks (`gap-2`):
 /// tight, so the four Choose blocks fit above the footer at 1080p.
 const BLOCK_GAP: f32 = 8.0;
@@ -71,15 +68,11 @@ pub fn tone_color(t: &Theme, tone: Tone) -> Color32 {
     }
 }
 
-/// The Upgrade screen in `area`.
-pub fn show(ui: &mut Ui, menu: &Menu, area: Rect) -> Option<UpgradeEvent> {
+/// The ThinFloe tab of FloeStore in `panel`, under the tabs: the page of
+/// the current stage and its footer, and the What's new dialog.
+pub fn body(ui: &mut Ui, menu: &Menu, panel: Rect) -> Option<UpgradeEvent> {
     let t = Theme::current(ui.ctx());
     let u = &menu.upgrade;
-    let mut event = None;
-    // The panel is as wide as the tile group of the desktop, centred.
-    let inner = area.shrink(PAD);
-    let width = GROUP_W.min(inner.width());
-    let panel = Rect::from_center_size(inner.center(), vec2(width, inner.height()));
     // The What's new dialog is modal: the screen under it takes no clicks.
     let open = u.notes != Notes::Closed;
     let mut base = ui.new_child(UiBuilder::new().max_rect(ui.max_rect()));
@@ -87,33 +80,13 @@ pub fn show(ui: &mut Ui, menu: &Menu, area: Rect) -> Option<UpgradeEvent> {
         base.disable();
     }
     let ui = &mut base;
-    let mut p_ui = ui.new_child(UiBuilder::new().max_rect(panel));
-    p_ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new("Upgrade")
-                .font(brand::geo(brand::SETTINGS_TITLE_PT))
-                .color(t.palette().foreground),
-        );
-        if let Some(job) = u.job_name() {
-            ui.add_space(HEADER_GAP);
-            ui.label(egui::RichText::new(job).color(t.palette().muted_foreground));
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(Button::new("Back").variant(ButtonVariant::Secondary)).clicked() {
-                event = Some(UpgradeEvent::Back);
-            }
-        });
-    });
-    let block_w = width - 2.0 * f32::from(BLOCK_PAD);
-    p_ui.add_space(BLOCK_GAP);
-    let page_top = p_ui.cursor().min.y;
+    let block_w = panel.width() - 2.0 * f32::from(BLOCK_PAD);
     // The footer follows the page, one BLOCK_GAP below its last block (the
     // page's height includes that gap); pinned when the page overflows.
-    let rect = Rect::from_min_max(egui::pos2(panel.left(), page_top), panel.max);
     let (footer, page) = ui::page_with_footer(
         ui,
         "upgrade",
-        rect,
+        panel,
         BLOCK_GAP,
         |ui| match &u.stage {
             Stage::Choose => choose_footer(ui, u, &t, block_w),
@@ -127,7 +100,7 @@ pub fn show(ui: &mut Ui, menu: &Menu, area: Rect) -> Option<UpgradeEvent> {
         },
     );
     let notes = open.then(|| notes_dialog(ui, u)).flatten();
-    notes.or(page).or(footer).or(event)
+    notes.or(page).or(footer)
 }
 
 /// The release notes over the screen; Close and Escape close it.

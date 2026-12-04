@@ -4,6 +4,7 @@
 
 use crate::brand::{self, role};
 use crate::density::GROUP_W;
+use crate::floestore::AppsEvent;
 use crate::header::{Header, header_text, until_next_minute};
 use crate::icons::{self, IconJob, IconRoots};
 use crate::log::{Ansi, Kind, Line, Log, Run};
@@ -245,8 +246,10 @@ pub enum UiEvent {
     /// The person clicked the chip of a folded window (its toplevel id).
     Unfold(u64),
     Upgrade(UpgradeEvent),
+    /// Something on the FloeStore screen.
+    Store(crate::floestore::StoreEvent),
     Eject(crate::menu::EjectEvent),
-    /// The person clicked a tile's update mark: Settings at Packages.
+    /// The person clicked a tile's update mark: FloeStore at Apps.
     Packages,
 }
 
@@ -275,10 +278,14 @@ pub struct Layout {
     pub strip: Option<Rect>,
 }
 
-/// The log is small while the Upgrade screen offers its choices; it is
-/// back to its size once a write starts, and on every other screen.
+/// The log is small while the ThinFloe tab offers its choices; it is back
+/// to its size once a write starts, on the Apps tab, on netboot and on
+/// every other screen.
 pub fn small_log(menu: &Menu) -> bool {
-    menu.screen == Screen::Upgrade && menu.upgrade.stage == crate::upgrade::Stage::Choose
+    menu.screen == Screen::FloeStore
+        && menu.store_tab == crate::floestore::StoreTab::ThinFloe
+        && menu.usb_boot()
+        && menu.upgrade.stage == crate::upgrade::Stage::Choose
 }
 
 pub fn layout(screen: Rect, tiles: usize, folded: usize, status_rows: usize, planned_rows: usize) -> Layout {
@@ -847,7 +854,7 @@ pub fn show(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, n
         };
         dialog(ui, "Add-on not installed", |ui, t| {
             ui.label(egui::RichText::new(text).color(t.role(role::WARN)));
-            ui.label(egui::RichText::new("Settings shows it as well.").color(t.palette().muted_foreground));
+            ui.label(egui::RichText::new("FloeStore shows it as well.").color(t.palette().muted_foreground));
             ui.add_space(brand::DIALOG_BUTTONS_GAP);
             ui.horizontal(|ui| {
                 if ui.add(Button::new("Retry")).clicked() {
@@ -891,14 +898,14 @@ pub fn show_screen(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Ch
             short,
             covered: chrome.covered,
         };
-        let event = show_settings(ui, menu, icons, l.area, preview, now);
+        let event = show_settings(ui, menu, l.area, preview, now);
         show_log(ui, &menu.log, l.log);
         return event.map(UiEvent::Settings).or(unfold);
     }
-    if menu.screen == Screen::Upgrade {
-        let event = crate::upgrade_ui::show(ui, menu, l.area);
+    if menu.screen == Screen::FloeStore {
+        let event = crate::floestore_ui::show(ui, menu, icons, l.area);
         show_log(ui, &menu.log, l.log);
-        return event.map(UiEvent::Upgrade).or(unfold);
+        return event.or(unfold);
     }
     let mut clicked = None;
     let mut grid_ui = ui.new_child(UiBuilder::new().max_rect(l.tiles));
@@ -1105,7 +1112,6 @@ const ROW_ICON: f32 = 40.0;
 fn show_settings(
     ui: &mut Ui,
     menu: &Menu,
-    icons: &[Option<Icon>],
     area: Rect,
     preview: crate::statustab_ui::PreviewPlace,
     now: Instant,
@@ -1150,12 +1156,10 @@ fn show_settings(
     s_ui.add_space(GAP);
     // A failed migration leaves the old settings in place: the tabs that
     // would change them show them and take no click.
-    if menu.config_notes.legacy.is_some() && !matches!(menu.settings_tab, SettingsTab::Packages | SettingsTab::Machine)
-    {
+    if menu.config_notes.legacy.is_some() && menu.settings_tab != SettingsTab::Machine {
         s_ui.disable();
     }
     let body = match menu.settings_tab {
-        SettingsTab::Packages => packages_tab(&mut s_ui, menu, icons, width),
         SettingsTab::Screen => screen_tab(&mut s_ui, menu, width, now),
         SettingsTab::Network => {
             crate::network_ui::network_tab(&mut s_ui, &menu.network, width).map(SettingsEvent::Network)
@@ -1247,8 +1251,8 @@ fn config_notes_band(ui: &mut Ui, menu: &Menu, width: f32) -> Option<SettingsEve
     event
 }
 
-/// The Packages tab: when the add-ons were last checked, and one row each.
-fn packages_tab(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], width: f32) -> Option<SettingsEvent> {
+/// The Apps tab of FloeStore: when the add-ons were last checked, and one row each.
+pub(crate) fn apps_tab(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], width: f32) -> Option<AppsEvent> {
     let t = Theme::current(ui.ctx());
     let mut event = None;
     ui.horizontal(|ui| {
@@ -1263,7 +1267,7 @@ fn packages_tab(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], width: f32) ->
                 )
                 .clicked()
             {
-                event = Some(SettingsEvent::CheckNow);
+                event = Some(AppsEvent::CheckNow);
             }
         });
     });
@@ -1439,7 +1443,7 @@ fn graphics_band(ui: &mut Ui, info: Option<&crate::graphics::Info>) {
 }
 
 /// One add-on: tick box, icon, name, source, state, and its button.
-fn settings_row(ui: &mut Ui, row: &settings::Row, icon: Option<&Icon>, t: &Theme) -> Option<SettingsEvent> {
+fn settings_row(ui: &mut Ui, row: &settings::Row, icon: Option<&Icon>, t: &Theme) -> Option<AppsEvent> {
     let mut event = None;
     ui.horizontal(|ui| {
         let mut ticked = row.ticked;
@@ -1447,7 +1451,7 @@ fn settings_row(ui: &mut Ui, row: &settings::Row, icon: Option<&Icon>, t: &Theme
             shadcn_egui::components::checkbox::checkbox(ui, &mut ticked)
         });
         if tick.inner.changed() {
-            event = Some(SettingsEvent::Tick {
+            event = Some(AppsEvent::Tick {
                 id: row.id.clone(),
                 on: ticked,
             });
@@ -1494,8 +1498,8 @@ fn settings_row(ui: &mut Ui, row: &settings::Row, icon: Option<&Icon>, t: &Theme
                     };
                     if ui.add_enabled(!row.busy, b).clicked() {
                         event = Some(match row.button {
-                            Some(RowButton::UpdateNow) => SettingsEvent::UpdateNow(row.id.clone()),
-                            _ => SettingsEvent::InstallNow(row.id.clone()),
+                            Some(RowButton::UpdateNow) => AppsEvent::UpdateNow(row.id.clone()),
+                            _ => AppsEvent::InstallNow(row.id.clone()),
                         });
                     }
                 }
@@ -2897,14 +2901,15 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_screen_draws_a_row_per_addon() {
+    fn the_apps_tab_draws_a_row_per_addon() {
         let mut menu = Menu::new(addon_grid(), false);
-        menu.activate(1, Instant::now());
+        menu.open_packages(Instant::now());
         menu.set_addons(vec![failed()]);
         let texts = texts_of(&menu, &[None, None]);
         for want in [
-            "Settings",
-            "Packages",
+            "FloeStore",
+            "ThinFloe",
+            "Apps",
             "not checked yet",
             "Check now",
             "Back",
@@ -2922,7 +2927,13 @@ mod tests {
         let mut menu = Menu::new(addon_grid(), false);
         menu.set_addons(vec![failed()]);
         let texts = texts_of(&menu, &[None, None]);
-        for want in ["ThinLinc could not be installed: HTTP 404", "Retry", "Later"] {
+        // The rows moved from Settings to FloeStore's Apps tab (2026-12-04).
+        for want in [
+            "ThinLinc could not be installed: HTTP 404",
+            "FloeStore shows it as well.",
+            "Retry",
+            "Later",
+        ] {
             assert!(texts.iter().any(|t| t == want), "{want} not in {texts:?}");
         }
     }
@@ -3029,8 +3040,7 @@ mod tests {
     #[test]
     fn only_a_row_with_a_waiting_update_has_the_ice_edge() {
         let (mut menu, n) = four_addons();
-        let settings = menu.tiles.iter().position(|t| t.name == "Settings").unwrap();
-        menu.activate(settings, Instant::now());
+        menu.open_packages(Instant::now());
         let edges = |m: &Menu| {
             shapes_of(m, n, Instant::now())
                 .iter()
@@ -3443,7 +3453,7 @@ mod tests {
         menu.tiles[i].comment = Some("Write ThinFloe to a stick".into());
         let shapes = shapes_of(&menu, 1, Instant::now());
         let texts = all_texts(&shapes);
-        assert!(texts.iter().any(|t| t == "Upgrade"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "FloeStore"), "{texts:?}");
         assert!(!texts.iter().any(|t| t.contains("Upgrade to")), "{texts:?}");
         assert!(!texts.iter().any(|t| t == "update"), "no update mark: {texts:?}");
         assert!(
@@ -4355,6 +4365,14 @@ mod tests {
         menu
     }
 
+    /// `four_addons()` on the Apps tab of FloeStore.
+    fn open_apps() -> Menu {
+        let (mut menu, _) = four_addons();
+        menu.open_packages(Instant::now());
+        assert_eq!(menu.screen, Screen::FloeStore);
+        menu
+    }
+
     fn text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect)> {
         shapes
             .iter()
@@ -4407,7 +4425,7 @@ mod tests {
             find("Moved 3 files."),
             find("Dismiss"),
             find("Your settings could not be moved."),
-            find("Packages"),
+            find("Network"),
         ];
         // Title, broken, dropped heading, the line, the report, the legacy
         // note, then the tabs: top to bottom (Dismiss sits beside the report).
@@ -4458,7 +4476,6 @@ mod tests {
                             ],
                         )
                     }
-                    crate::settings::SettingsTab::Packages => ((1280.0, 720.0), &["Check now"]),
                     crate::settings::SettingsTab::Keyboard => {
                         // With the layout list loaded, as on a real machine.
                         menu.keyboard = keyboard_menu().keyboard;
@@ -5208,7 +5225,7 @@ mod tests {
         let rect_of = |rects: &[(String, Rect)], name: &str| {
             let tabs = rects
                 .iter()
-                .find(|(t, _)| t == "Packages")
+                .find(|(t, _)| t == "Network")
                 .map_or(0.0, |(_, r)| r.bottom());
             rects
                 .iter()
@@ -5451,13 +5468,59 @@ mod tests {
     }
 
     #[test]
+    fn the_log_is_small_only_on_the_thinfloe_tab() {
+        let mut menu = erase_chosen();
+        assert!(small_log(&menu));
+        menu.store_tab = crate::floestore::StoreTab::Apps;
+        assert!(!small_log(&menu), "Apps");
+        menu.store_tab = crate::floestore::StoreTab::ThinFloe;
+        menu.set_usb_boot(false);
+        assert!(!small_log(&menu), "netboot");
+    }
+
+    #[test]
+    fn floestore_draws_its_title_and_two_tabs() {
+        assert_texts(
+            &settings_shapes(&open_apps(), 1280.0, 720.0),
+            &["FloeStore", "ThinFloe", "Apps", "Back", "Check now"],
+        );
+    }
+
+    #[test]
+    fn the_thinfloe_tab_on_netboot_shows_the_line() {
+        let mut menu = open_apps();
+        menu.set_usb_boot(false);
+        menu.store_tab = crate::floestore::StoreTab::ThinFloe;
+        let texts = all_texts(&settings_shapes(&menu, 1280.0, 720.0));
+        assert!(
+            texts.iter().any(|t| t == crate::floestore_ui::NETBOOT_LINE),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == "Advanced" || t == "Check now"), "{texts:?}");
+    }
+
+    #[test]
+    fn a_store_tab_click_reports_the_tab_and_back_leaves() {
+        use crate::floestore::{StoreEvent, StoreTab};
+        let mut menu = open_apps();
+        menu.store_tab = StoreTab::ThinFloe;
+        assert_eq!(
+            click_labels(&menu, &["Apps", "Back"]).0,
+            [
+                Some(UiEvent::Store(StoreEvent::Tab(StoreTab::Apps))),
+                Some(UiEvent::Store(StoreEvent::Back))
+            ]
+        );
+    }
+
+    #[test]
     fn settings_shows_both_tabs() {
         for tab in crate::settings::SettingsTab::ALL {
             let mut menu = open_settings();
             menu.settings_tab = tab;
             assert_texts(
                 &settings_shapes(&menu, 1280.0, 720.0),
-                &["Settings", "Packages", "Screen", "Back"],
+                &["Settings", "Network", "Screen", "Back"],
             );
         }
     }
@@ -5548,8 +5611,8 @@ mod tests {
             [s(SettingsEvent::Tab(SettingsTab::Screen))]
         );
         assert_eq!(
-            click_labels(&screen_settings(), &["Packages"]).0,
-            [s(SettingsEvent::Tab(SettingsTab::Packages))]
+            click_labels(&screen_settings(), &["Network"]).0,
+            [s(SettingsEvent::Tab(SettingsTab::Network))]
         );
         // The open list offers the other times; a pick reports it.
         let (events, drawn) = click_labels(&screen_settings(), &["5 minutes", "10 minutes"]);
@@ -6990,7 +7053,7 @@ mod tests {
 
     #[test]
     fn the_settings_panel_is_as_wide_as_the_tile_group() {
-        let rows = row_rects(&settings_shapes(&open_settings(), 1920.0, 1080.0));
+        let rows = row_rects(&settings_shapes(&open_apps(), 1920.0, 1080.0));
         assert_eq!(rows.len(), 4, "{rows:?}");
         for r in rows {
             assert!((r.width() - GROUP_W).abs() < 1.0, "{r:?}");
@@ -7021,7 +7084,7 @@ mod tests {
 
     #[test]
     fn a_row_lays_out_name_source_then_status_line_and_button_right() {
-        let shapes = settings_shapes(&open_settings(), 1920.0, 1080.0);
+        let shapes = settings_shapes(&open_apps(), 1920.0, 1080.0);
         let texts = text_rects(&shapes);
         let rows = row_rects(&shapes);
         let mut buttons = 0;
@@ -7050,7 +7113,7 @@ mod tests {
 
     /// `four_addons()` with the source of the tile `name` replaced by 300 `x`.
     fn long_source_shapes(name: &str) -> (Vec<egui::epaint::ClippedShape>, String) {
-        let mut menu = open_settings();
+        let mut menu = open_apps();
         let i = menu.tiles.iter().position(|t| t.name == name).unwrap();
         let long = "x".repeat(300);
         menu.tiles[i].source = Some(long.clone());
@@ -7073,7 +7136,7 @@ mod tests {
 
     #[test]
     fn a_long_name_leaves_room_for_source_and_button() {
-        let mut menu = open_settings();
+        let mut menu = open_apps();
         let i = menu.tiles.iter().position(|t| t.name == "ThinLinc").unwrap();
         menu.tiles[i].name = "N".repeat(300);
         menu.tiles[i].source = Some("https://example.org/client".into());
@@ -7094,7 +7157,7 @@ mod tests {
 
     #[test]
     fn a_long_status_does_not_push_the_button_off() {
-        let mut menu = open_settings();
+        let mut menu = open_apps();
         let st = crate::addons::AddonStatus {
             id: "30-remmina".into(),
             ticked: true,
@@ -7301,7 +7364,7 @@ mod tests {
         menu.set_installed(None);
         let tile = menu.tiles.iter().position(|t| t.action == Action::Upgrade).unwrap();
         menu.activate(tile, now);
-        assert_eq!(menu.screen, Screen::Upgrade);
+        assert_eq!(menu.screen, Screen::FloeStore);
         menu.finished(
             JobResult::Release {
                 custom: false,
@@ -7851,7 +7914,7 @@ mod tests {
     fn the_dialog_names_the_write_and_warns_on_fresh() {
         let mut menu = writing_at(1_000_000_000, Some(3_100_000_000));
         // Restart from the Upgrade screen: the dialog draws over it.
-        assert_eq!(menu.screen, Screen::Upgrade);
+        assert_eq!(menu.screen, Screen::FloeStore);
         menu.ending = Action::Reboot;
         menu.logout = Some(Logout::Confirm);
         let shapes = upgrade_shapes(&menu, 1280.0, 720.0);

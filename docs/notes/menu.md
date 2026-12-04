@@ -1,4 +1,4 @@
-This note covers how the tile menu works: the window rules, tiles and icons, the Upgrade screen, density, monitor arrangement, the Network tab, the Graphics band, the This machine tab, its log, failure handling and its known limits.
+This note covers how the tile menu works: the window rules, tiles and icons, FloeStore (the ThinFloe and Apps tabs), density, monitor arrangement, the Network tab, the Graphics band, the This machine tab, its log, failure handling and its known limits.
 
 ## Window rules and folded windows
 
@@ -14,10 +14,22 @@ This note covers how the tile menu works: the window rules, tiles and icons, the
   the strip is visible exactly when no window is fullscreen, which is when a
   window can go missing.
 
-## Upgrade screen, tiles and icons
+## FloeStore, tiles and icons
 
-- Upgrade screen: the Upgrade tile (`X-TF-Action=upgrade`, shipped files
-  only, hidden on netboot) swaps the grid for a screen drawn by
+- FloeStore: the FloeStore tile (`X-TF-Action=upgrade`, file
+  `50-upgrade-image.desktop`, shipped files only, icon Lucide
+  `circle-fading-arrow-up`, shown on USB and netboot; until 2026-12 the
+  Upgrade tile, hidden on netboot, with Settings → Packages beside it)
+  swaps the grid for one screen with two tabs (`floestore.rs`,
+  `floestore_ui.rs`): ThinFloe, the stick writer below, and Apps, the
+  add-on rows (install, update, remove, Check now; see
+  [add-ons.md](add-ons.md)). It opens on ThinFloe, or on Apps when no newer
+  release is known and an add-on update waits; a tile's update mark opens
+  Apps. A running write is named beside the title on either tab and keeps
+  running across a tab switch. On netboot the ThinFloe tab only says "This
+  machine boots from the network; its server provides the system.", and no
+  release check or drive poll runs.
+- ThinFloe tab: drawn by
   `src/thinfloe-menu/src/upgrade_ui.rs` from the state in `upgrade.rs`. It
   writes through `sudo -n thinfloe-upgrade write` and never sends SIGKILL to
   it. Restart, Power off and Log out wait for a running write ("Writing
@@ -26,7 +38,7 @@ This note covers how the tile menu works: the window rules, tiles and icons, the
   again; before that byte a cancel says "Cancelled before anything was
   written. The stick is as it was." After a successful write, a step the tool
   skipped is left out and one it began without `@done` is drawn done.
-- While a newer release is out, the Upgrade tile keeps its name (a
+- While a newer release is out, the FloeStore tile keeps its name (a
   reworded one too) and its second line says so in the primary blue,
   "4.12.33 available" in place of the comment, the new release only and as
   it names itself; a tile problem still wins. A test checks that
@@ -69,8 +81,8 @@ This note covers how the tile menu works: the window rules, tiles and icons, the
 - Tiles: the shipped tiles are `.desktop` files in `overlay/etc/thinfloe/menu/`,
   outside `$HOME` for the reason `rc.xml` is. Per-machine tiles go in
   `~/.config/thinfloe/menu/*.desktop`: at most 32 files, and they may only `run`
-  a program. `X-TF-Action=upgrade` (the Upgrade tile,
-  `50-upgrade-image.desktop`, shown only on USB boots) is honoured only in
+  a program. `X-TF-Action=upgrade` (the FloeStore tile,
+  `50-upgrade-image.desktop`) is honoured only in
   shipped files, like `settings`. `X-TF-Multiple=true` lets a run tile start again while a
   copy of it still runs (the ThinLinc, oxulnk and Terminal tiles set it); without it a
   tile runs once at a time. A user file rewording a shipped tile cannot set
@@ -103,9 +115,9 @@ This note covers how the tile menu works: the window rules, tiles and icons, the
   `src/thinfloe-menu/src/icons.rs`, and `src/thinfloe-menu/tests/render_icon.rs`
   renders through the real binary.
   The update mark (an add-on update waits for the next boot) is a click
-  target of its own: a click on it opens Settings → Packages, elsewhere on
+  target of its own: a click on it opens FloeStore → Apps, elsewhere on
   the tile it starts the program. It is also a focus stop of its own, right
-  after its tile, so Tab reaches Packages without a mouse; the extra stop
+  after its tile, so Tab reaches Apps without a mouse; the extra stop
   is kept on purpose (round 2026-11-26b, C4). A tile's second line (reason,
   release, comment or note) ends `MARK_GAP` before the leftmost mark
   area, the update mark's click target or the "user" mark; `tile_columns`
@@ -484,7 +496,7 @@ settings the tab is read-only like Keyboard.
 ## Switches
 
 Every switch in the menu (Keyboard tab, the public IP switch, Advanced on
-the Upgrade screen) is lyra's, square, with these edits in `brand::theme()`:
+the ThinFloe tab) is lyra's, square, with these edits in `brand::theme()`:
 the knob is the foreground colour in both positions, and it is 14 points
 with 2 points of track around it on every side, the same gap at either end;
 the track has no border (lyra's transparent 1 px border is one device pixel
@@ -557,7 +569,7 @@ not fixed; they are recorded so they aren't rediscovered from scratch.
 - Not verified on hardware (menu density): the scale chosen from real EDIDs
   (including monitors that report no or a wrong size), and the scaled title
   bars after labwc's reload.
-- Not verified on hardware (Upgrade screen): choosing and clicking a drive
+- Not verified on hardware (ThinFloe tab): choosing and clicking a drive
   with a real mouse, a write to a real stick with its bar, speed and time
   left, Cancel during a write, and Restart while a stick is written. At
   1080p and on a 21 inch 4K screen the Choose page fits without scrolling:
@@ -602,7 +614,7 @@ an icon draws its letter.
 ## The menu's log
 
 The bottom 30 % of the menu (at least eight rows) is a log (four rows
-while the Upgrade screen offers its choices; normal again once a write
+while the ThinFloe tab offers its choices on a stick; normal again once a write
 starts):
 `HH:MM:SS  source | text`, in local time. It shows every tile start and
 exit (with the exit status or signal), each save and its outcome, and every
