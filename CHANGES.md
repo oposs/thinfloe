@@ -5,6 +5,16 @@ pull request adds its entry as a file in `CHANGES.d/new/`,
 `CHANGES.d/changed/` or `CHANGES.d/fixed/`. The release pull request moves
 the entries into this file.
 
+## 4.15.1 - 2026-12-04
+
+### Changed
+
+- The log at the bottom of the screen keeps its height while FloeStore's ThinFloe tab offers its choices; it no longer shrinks to four lines.
+
+### Fixed
+
+- The scroll bar of a long page (the tile grid, FloeStore, every Settings tab) is easy to see: its handle is grey on the darker track and turns ice blue under the pointer. Before, handle and track were almost the same dark grey, and on some pages the bar showed only under the pointer.
+
 ## 4.15.0 - 2026-12-04
 
 ### Changed
