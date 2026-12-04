@@ -1821,7 +1821,7 @@ fn paint_tile(ui: &Ui, rect: Rect, tile: &Tile, icon: Option<&Icon>, release: Op
         cols.text_w,
     );
     // One second line: why the tile is grey, else the newer release (the
-    // Upgrade tile), else its comment, else the note about its file.
+    // FloeStore tile), else its comment, else the note about its file.
     // `--check` has the long form.
     if let Some(why) = &tile.problem {
         line(
@@ -2102,7 +2102,7 @@ mod tests {
 
     fn status_menu(devices: Vec<battery::Device>, t0: Instant) -> Menu {
         let mut m = Menu::new(shipped_grid(), false);
-        // A USB boot, where the Upgrade tile shows too: all shipped tiles.
+        // A USB boot: FloeStore has its ThinFloe tab, as on a stick.
         m.set_usb_boot(true);
         m.set_status_layout(crate::status::Area::shipped().layout);
         m.set_battery(devices, t0);
@@ -2563,7 +2563,7 @@ mod tests {
                 ..terminal
             });
             let mut m = Menu::new(grid, false);
-            // A USB boot, where the Upgrade tile shows too.
+            // A USB boot: FloeStore has its ThinFloe tab, as on a stick.
             m.set_usb_boot(true);
             m.set_status_layout(crate::status::Area::shipped().layout);
             m
@@ -3408,7 +3408,7 @@ mod tests {
         assert!(all_texts(&shapes).iter().any(|t| t == "update"), "marker");
     }
 
-    /// A menu with the shipped Upgrade tile, `installed` running and
+    /// A menu with the shipped FloeStore tile, `installed` running and
     /// `latest` out.
     fn upgrade_tile_menu(installed: &str, latest: &str) -> (Menu, usize) {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../overlay/etc/thinfloe/menu");
@@ -8403,10 +8403,11 @@ mod tests {
         for px in &canvas.pixels {
             ppm.extend([(px >> 16) as u8, (px >> 8) as u8, *px as u8]);
         }
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(std::path::Path::new(&dir).join(name), ppm).unwrap();
     }
 
-    /// The Upgrade tile with a newer release out, an add-on tile with its
+    /// The FloeStore tile with a newer release out, an add-on tile with its
     /// update mark and the Eject tile.
     #[test]
     #[ignore]
@@ -9790,6 +9791,7 @@ mod tests {
         for p in &canvas.pixels {
             ppm.extend([(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
         }
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(std::path::Path::new(&dir).join(format!("{name}.ppm")), ppm).unwrap();
     }
 
