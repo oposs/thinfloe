@@ -1063,8 +1063,11 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("50-upgrade-image.desktop")).unwrap();
         let t = merge(&[src("50-upgrade-image.desktop", &text)], &[]).remove(0);
         assert_eq!(t.action, Action::Upgrade);
-        assert_eq!(t.name, "Upgrade");
-        assert_eq!(t.icon.as_deref(), Some("usb"));
+        assert_eq!(t.name, "FloeStore");
+        assert_eq!(t.icon.as_deref(), Some("circle-fading-arrow-up"));
+        // The icon ships with the menu (installed to /usr/share/thinfloe/icons).
+        let svg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("icons/circle-fading-arrow-up.svg");
+        assert!(svg.is_file(), "{svg:?}");
         assert!(t.argv.is_empty(), "{:?}", t.argv);
         assert!(!t.terminal);
         assert!(t.usable() && !t.addon && !t.multiple && !t.save_on_exit);

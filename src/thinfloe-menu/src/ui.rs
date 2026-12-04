@@ -3447,7 +3447,7 @@ mod tests {
         menu.tiles[i].comment = Some("Write ThinFloe to a stick".into());
         let shapes = shapes_of(&menu, 1, Instant::now());
         let texts = all_texts(&shapes);
-        assert!(texts.iter().any(|t| t == "Upgrade"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "FloeStore"), "{texts:?}");
         assert!(!texts.iter().any(|t| t.contains("Upgrade to")), "{texts:?}");
         assert!(!texts.iter().any(|t| t == "update"), "no update mark: {texts:?}");
         assert!(

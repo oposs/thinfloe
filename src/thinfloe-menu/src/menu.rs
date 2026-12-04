@@ -4534,7 +4534,7 @@ mod tests {
         m.upgrade.release_file(release());
         assert_eq!(m.upgrade.installed.as_deref(), Some("4.0.0"));
         assert_eq!(m.release_note(UPGRADE).as_deref(), Some("4.1.0 available"));
-        assert_eq!(m.tiles[UPGRADE].name, "Upgrade");
+        assert_eq!(m.tiles[UPGRADE].name, "FloeStore");
         // The note replaces the update mark on this tile.
         assert!(!m.pending_update(UPGRADE));
         assert_eq!(m.release_note(0), None);
