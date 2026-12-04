@@ -64,9 +64,6 @@ const EDGE_W: f32 = 5.0;
 /// `LOG_MIN_ROWS` rows.
 pub const LOG_SHARE: f32 = 0.3;
 pub const LOG_MIN_ROWS: usize = 8;
-/// The log's rows while the Upgrade screen offers its choices: the page
-/// needs the room, and nothing is written yet.
-pub const LOG_CHOOSE_ROWS: usize = 4;
 /// One log row, in points; the log draws one line per row.
 pub const LOG_ROW: f32 = 18.0;
 const LOG_PAD: f32 = 10.0;
@@ -278,21 +275,7 @@ pub struct Layout {
     pub strip: Option<Rect>,
 }
 
-/// The log is small while the ThinFloe tab offers its choices; it is back
-/// to its size once a write starts, on the Apps tab, on netboot and on
-/// every other screen.
-pub fn small_log(menu: &Menu) -> bool {
-    menu.screen == Screen::FloeStore
-        && menu.store_tab == crate::floestore::StoreTab::ThinFloe
-        && menu.usb_boot()
-        && menu.upgrade.stage == crate::upgrade::Stage::Choose
-}
-
-pub fn layout(screen: Rect, tiles: usize, folded: usize, status_rows: usize, planned_rows: usize) -> Layout {
-    layout_with(screen, tiles, folded, status_rows, planned_rows, false)
-}
-
-/// The layout, with a log of `LOG_CHOOSE_ROWS` rows when `small_log`.
+/// The layout of the screen. The log has the same height on every screen.
 ///
 /// `status_rows` is the rows the status area uses now (0 to 3; 0 draws none);
 /// `planned_rows` the rows it has when every element shows
@@ -300,20 +283,9 @@ pub fn layout(screen: Rect, tiles: usize, folded: usize, status_rows: usize, pla
 /// by the planned rows, so they stay where they are when an element appears or
 /// goes (the elements inside the area close up); with none planned the tiles
 /// are centred alone.
-pub fn layout_with(
-    screen: Rect,
-    tiles: usize,
-    folded: usize,
-    status_rows: usize,
-    planned_rows: usize,
-    small_log: bool,
-) -> Layout {
-    let small_h = LOG_CHOOSE_ROWS as f32 * LOG_ROW + 2.0 * LOG_PAD;
-    let log_h = if small_log {
-        small_h
-    } else {
-        (screen.height() * LOG_SHARE).max(LOG_MIN_ROWS as f32 * LOG_ROW + 2.0 * LOG_PAD)
-    };
+pub fn layout(screen: Rect, tiles: usize, folded: usize, status_rows: usize, planned_rows: usize) -> Layout {
+    let log_min = LOG_MIN_ROWS as f32 * LOG_ROW + 2.0 * LOG_PAD;
+    let log_h = (screen.height() * LOG_SHARE).max(log_min);
     let (strip, log_bottom) = if folded == 0 {
         (None, screen.bottom() - GAP)
     } else {
@@ -324,11 +296,6 @@ pub fn layout_with(
         (Some(strip), strip.top() - STRIP_GAP)
     };
     // The strip takes its room from the log only, down to the log's minimum.
-    let log_min = if small_log {
-        small_h
-    } else {
-        LOG_MIN_ROWS as f32 * LOG_ROW + 2.0 * LOG_PAD
-    };
     let log_top = (screen.bottom() - GAP - log_h).min(log_bottom - log_min);
     let log = Rect::from_min_max(
         pos2(screen.left() + GAP, log_top),
@@ -879,13 +846,12 @@ pub fn show_screen(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Ch
     let shown = menu.visible_tiles();
     let sources = menu.status_sources();
     let short = short_screen(ui.max_rect().height());
-    let l = layout_with(
+    let l = layout(
         ui.max_rect(),
         shown.len(),
         menu.folded.len(),
         menu.status.rows(&sources, short),
         menu.status.planned_rows(short),
-        small_log(menu),
     );
     show_header(ui, chrome, l.header);
     let unfold = l
@@ -1982,11 +1948,27 @@ pub(crate) fn page_with_footer<F, P>(
         active_handle_opacity: SCROLL_REST_OPACITY,
         ..egui::style::ScrollStyle::solid()
     };
+    // egui draws the handle in the widgets' bg_fill, which the theme sets to
+    // secondary (#262626), on a track of input (white at 15 %): the two
+    // looked alike (field report 2026-12-04). The handle is muted text at
+    // rest and ice under the pointer. Only the bar gets these colours; the
+    // page inside is drawn with the style it had.
+    let page_style = s_ui.style().clone();
+    {
+        let t = Theme::current(s_ui.ctx());
+        let w = &mut s_ui.visuals_mut().widgets;
+        w.inactive.bg_fill = t.palette().muted_foreground;
+        w.hovered.bg_fill = t.palette().primary;
+        w.active.bg_fill = t.palette().primary;
+    }
     let out = egui::ScrollArea::vertical()
         .id_salt(salt)
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .show(&mut s_ui, page);
+        .show(&mut s_ui, |ui| {
+            ui.set_style(page_style);
+            page(ui)
+        });
     let c = out.content_size.y;
     if (h - prev_h).abs() > 0.5 || (c - prev_c).abs() > 0.5 {
         ui.ctx().data_mut(|d| {
@@ -5468,17 +5450,6 @@ mod tests {
     }
 
     #[test]
-    fn the_log_is_small_only_on_the_thinfloe_tab() {
-        let mut menu = erase_chosen();
-        assert!(small_log(&menu));
-        menu.store_tab = crate::floestore::StoreTab::Apps;
-        assert!(!small_log(&menu), "Apps");
-        menu.store_tab = crate::floestore::StoreTab::ThinFloe;
-        menu.set_usb_boot(false);
-        assert!(!small_log(&menu), "netboot");
-    }
-
-    #[test]
     fn floestore_draws_its_title_and_two_tabs() {
         assert_texts(
             &settings_shapes(&open_apps(), 1280.0, 720.0),
@@ -7981,7 +7952,7 @@ mod tests {
             })
             .next_back()
             .unwrap_or_else(|| panic!("{label:?} not drawn"));
-        let log = layout_with(screen(w, h), menu.visible_tiles().len(), 0, 0, 0, small_log(menu)).log;
+        let log = layout(screen(w, h), menu.visible_tiles().len(), 0, 0, 0).log;
         (rect, clip.contains_rect(rect) && rect.bottom() < log.top())
     }
 
@@ -8031,8 +8002,10 @@ mod tests {
             "Check the stick after writing",
             note,
         ];
-        // 1080p, and a 21 inch 4K screen at scale 2.25, in points.
-        for (w, h) in [(1920.0, 1080.0), (3840.0 / 2.25, 2160.0 / 2.25)] {
+        // 1080p. A 21 inch 4K screen at scale 2.25 (1706 x 960 points)
+        // fitted too while the log shrank to four rows here; with the log
+        // at its height (owner, 2026-12-04) that page scrolls, see below.
+        for (w, h) in [(1920.0, 1080.0)] {
             for (menu, extra, summary) in [
                 (
                     erase_chosen(),
@@ -8070,6 +8043,11 @@ mod tests {
                 }
             }
         }
+        // 1706 x 960: the page scrolls and its bar shows; the buttons stay
+        // in view (the_main_buttons_stay_visible_above_the_log).
+        let w = 3840.0 / 2.25;
+        let shapes = upgrade_shapes(&erase_chosen(), w, 2160.0 / 2.25);
+        assert_eq!(scroll_bar_fills(&shapes, w).len(), 2, "no scroll bar on {w} wide");
     }
 
     /// The block a label is drawn in: the smallest filled rect around it
@@ -8093,6 +8071,35 @@ mod tests {
             })
             .min_by(|a, b| a.area().total_cmp(&b.area()))
             .unwrap_or_else(|| panic!("no block around {label:?}"))
+    }
+
+    /// The filled rects of a page's scroll bar: narrow and upright, in the
+    /// right half of the screen.
+    fn scroll_bar_fills(shapes: &[egui::epaint::ClippedShape], w: f32) -> Vec<Color32> {
+        shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.rect.width() <= 12.0 && r.rect.height() > 10.0 && r.rect.left() > w / 2.0 => {
+                    Some(r.fill)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_scroll_bar_handle_stands_out_from_its_track() {
+        // Field report 2026-12-04: the handle (secondary) and the track
+        // (input) were both about #262626 on the dark page.
+        let (w, h) = (1280.0, 600.0);
+        let fills = scroll_bar_fills(&upgrade_shapes(&internal_chosen(), w, h), w);
+        let theme = crate::brand::theme();
+        let p = theme.palette_of(egui::Theme::Dark);
+        assert_eq!(fills.len(), 2, "track and handle: {fills:?}");
+        assert_eq!(fills[1], p.muted_foreground, "handle: {fills:?}");
+        assert_ne!(fills[0], fills[1], "{fills:?}");
+        let fits = scroll_bar_fills(&upgrade_shapes(&erase_chosen(), 1920.0, 1080.0), 1920.0);
+        assert!(fits.is_empty(), "no bar when the page fits: {fits:?}");
     }
 
     #[test]
@@ -8126,7 +8133,7 @@ mod tests {
         let shapes = upgrade_shapes(&menu, w, h);
         let label = "Erase Samsung SSD 980, 500 GB, and install the newest ThinFloe";
         let footer = card_of(&shapes, label);
-        let log = layout_with(screen(w, h), menu.visible_tiles().len(), 0, 0, 0, small_log(&menu)).log;
+        let log = layout(screen(w, h), menu.visible_tiles().len(), 0, 0, 0).log;
         assert!((footer.bottom() - (log.top() - 16.0)).abs() < 1.0, "{footer:?} {log:?}");
         let (rect, ok) = visible_button(&menu, w, h, "Erase Samsung SSD 980 500 GB");
         assert!(ok, "{rect:?}");
@@ -8153,22 +8160,6 @@ mod tests {
         assert_texts(&shapes, &["Restart now", "Write another stick", "Back"]);
         let (rect, ok) = visible_button(&done, 1920.0, 1080.0, "Write another stick");
         assert!(ok, "{rect:?}");
-    }
-
-    #[test]
-    fn the_log_is_small_only_while_choosing() {
-        let rows = |m: &Menu| {
-            let l = layout_with(screen(1920.0, 1080.0), m.visible_tiles().len(), 0, 0, 0, small_log(m));
-            ((l.log.height() - 2.0 * LOG_PAD) / LOG_ROW).round() as usize
-        };
-        let choosing = erase_chosen();
-        assert_eq!(rows(&choosing), LOG_CHOOSE_ROWS);
-        let total = 3_100_000_000;
-        let running = writing_at(total / 2, Some(total));
-        assert!(rows(&running) >= LOG_MIN_ROWS, "{}", rows(&running));
-        let mut desktop = erase_chosen();
-        desktop.upgrade_event(UpgradeEvent::Back, Instant::now());
-        assert_eq!(rows(&desktop), rows(&running));
     }
 
     #[test]

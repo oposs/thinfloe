@@ -25,7 +25,7 @@ None of that is in the code any more.
   goes. The area never takes more rows than planned (see Placement). Where
   the planned rows do not fit, the area is pinned `ui::GAP`
   (16 pt) above the log and only the tile grid scrolls, in the band above it
-  (`ui::layout_with`). The cells take the tiles' height, 76 down to 64 pt.
+  (`ui::layout`). The cells take the tiles' height, 76 down to 64 pt.
 - A fullscreen window (the ThinLinc or OxuLnk client) covers the menu and so
   the area. Covered means winit names no monitor for the window any more
   (`is_covered` in `app.rs`), because winit's Wayland backend never sends
