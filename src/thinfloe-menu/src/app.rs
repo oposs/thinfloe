@@ -584,10 +584,22 @@ fn watch_files(cfg: &Config, shown: &Arc<AtomicBool>, waker: EventLoopProxy<Wake
     });
 }
 
-/// When the loop must wake for the Upgrade screen's drive poll: while the
-/// person chooses a drive and the window is on screen.
-fn upgrade_wake(screen: Screen, stage: &Stage, shown: bool) -> Option<Duration> {
-    (screen == Screen::Upgrade && *stage == Stage::Choose && shown).then_some(upgrade::POLL)
+/// When the loop must wake for the ThinFloe tab's drive poll: while the
+/// person chooses a drive on a machine booted from a stick and the window
+/// is on screen.
+fn upgrade_wake(
+    screen: Screen,
+    tab: crate::floestore::StoreTab,
+    usb: bool,
+    stage: &Stage,
+    shown: bool,
+) -> Option<Duration> {
+    (screen == Screen::FloeStore
+        && tab == crate::floestore::StoreTab::ThinFloe
+        && usb
+        && *stage == Stage::Choose
+        && shown)
+        .then_some(upgrade::POLL)
 }
 
 /// When the loop must wake for the Network tab's status poll: while the tab
@@ -1442,7 +1454,7 @@ impl App {
                 let menu = &self.cfg.menu;
                 let shown = self.shown.load(Ordering::Relaxed);
                 // The countdown of *Keep this arrangement?* runs, shown or not.
-                let poll = upgrade_wake(menu.screen, &menu.upgrade.stage, shown)
+                let poll = upgrade_wake(menu.screen, menu.store_tab, menu.usb_boot(), &menu.upgrade.stage, shown)
                     .into_iter()
                     .chain(network_wake(menu.screen, menu.settings_tab, shown))
                     .chain(machine_wake(menu, now, shown))
@@ -1484,8 +1496,9 @@ impl App {
             Some(ui::UiEvent::Settings(e)) => self.cfg.menu.settings(e),
             Some(ui::UiEvent::Retry(r)) => self.cfg.menu.answer_retry(r),
             Some(ui::UiEvent::Eject(e)) => self.cfg.menu.eject_event(e),
-            Some(ui::UiEvent::Packages) => self.cfg.menu.open_packages(),
+            Some(ui::UiEvent::Packages) => self.cfg.menu.open_packages(now),
             Some(ui::UiEvent::Upgrade(e)) => self.cfg.menu.upgrade_event(e, now),
+            Some(ui::UiEvent::Store(e)) => self.cfg.menu.store_event(e, now),
             Some(ui::UiEvent::Unfold(id)) => {
                 if let Some(Err(e)) = self.windows.as_ref().map(|w| w.restore(id)) {
                     self.cfg
@@ -2337,17 +2350,36 @@ esac"#;
 
     #[test]
     fn the_drive_poll_wakes_the_loop_only_while_choosing_on_screen() {
-        assert_eq!(upgrade_wake(Screen::Upgrade, &Stage::Choose, true), Some(upgrade::POLL));
-        assert_eq!(upgrade_wake(Screen::Upgrade, &Stage::Choose, false), None);
-        assert_eq!(upgrade_wake(Screen::Upgrade, &Stage::Running, true), None);
-        assert_eq!(upgrade_wake(Screen::Grid, &Stage::Choose, true), None);
-        assert_eq!(upgrade_wake(Screen::Settings, &Stage::Choose, true), None);
+        use crate::floestore::StoreTab::{Apps, ThinFloe};
+        assert_eq!(
+            upgrade_wake(Screen::FloeStore, ThinFloe, true, &Stage::Choose, true),
+            Some(upgrade::POLL)
+        );
+        assert_eq!(
+            upgrade_wake(Screen::FloeStore, ThinFloe, true, &Stage::Choose, false),
+            None
+        );
+        assert_eq!(
+            upgrade_wake(Screen::FloeStore, ThinFloe, true, &Stage::Running, true),
+            None
+        );
+        assert_eq!(upgrade_wake(Screen::Grid, ThinFloe, true, &Stage::Choose, true), None);
+        assert_eq!(
+            upgrade_wake(Screen::Settings, ThinFloe, true, &Stage::Choose, true),
+            None
+        );
+        // Not on the Apps tab, and not on netboot.
+        assert_eq!(upgrade_wake(Screen::FloeStore, Apps, true, &Stage::Choose, true), None);
+        assert_eq!(
+            upgrade_wake(Screen::FloeStore, ThinFloe, false, &Stage::Choose, true),
+            None
+        );
         assert_eq!(
             network_wake(Screen::Settings, SettingsTab::Network, true),
             Some(network::POLL)
         );
         assert_eq!(network_wake(Screen::Settings, SettingsTab::Network, false), None);
-        assert_eq!(network_wake(Screen::Settings, SettingsTab::Packages, true), None);
+        assert_eq!(network_wake(Screen::Settings, SettingsTab::Screen, true), None);
         assert_eq!(network_wake(Screen::Grid, SettingsTab::Network, true), None);
     }
 
@@ -2377,7 +2409,7 @@ esac"#;
         );
         assert_eq!(machine_wake(&menu, now, false), None, "covered");
         // Another tab, before a tick told the tab: no wake already.
-        menu.settings_tab = SettingsTab::Packages;
+        menu.settings_tab = SettingsTab::Sound;
         assert_eq!(machine_wake(&menu, now, true), None);
         menu.settings_tab = SettingsTab::Machine;
         menu.screen = Screen::Grid;

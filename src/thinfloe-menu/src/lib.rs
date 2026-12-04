@@ -28,6 +28,8 @@ pub mod deskflowtab;
 pub mod desktop;
 pub mod drives;
 pub mod eject_ui;
+pub mod floestore;
+pub mod floestore_ui;
 pub mod generated;
 pub mod graphics;
 pub mod hardware;

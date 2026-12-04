@@ -1,5 +1,5 @@
-//! The Settings screen: one row per add-on tile, joined with the status
-//! thinfloe-addon wrote. What a click starts is decided in menu.rs; this file
+//! The Settings tabs, and the Apps tab of FloeStore: one row per add-on
+//! tile, joined with the status thinfloe-addon wrote. What a click starts is decided in menu.rs; this file
 //! says what each row shows, and remembers across menu restarts which failed
 //! add-ons were offered a retry in this boot.
 
@@ -13,14 +13,6 @@ use std::path::{Path, PathBuf};
 /// What the person did on the Settings screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsEvent {
-    /// The tick box of an add-on: on installs, off removes.
-    Tick {
-        id: String,
-        on: bool,
-    },
-    InstallNow(String),
-    UpdateNow(String),
-    CheckNow,
     Back,
     Tab(SettingsTab),
     /// A tab click on a frame on which the Network tab's lookup address
@@ -53,7 +45,6 @@ pub enum SettingsEvent {
 /// The tabs of the Settings screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
-    Packages,
     Network,
     Screen,
     Keyboard,
@@ -63,8 +54,7 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 7] = [
-        SettingsTab::Packages,
+    pub const ALL: [SettingsTab; 6] = [
         SettingsTab::Network,
         SettingsTab::Screen,
         SettingsTab::Keyboard,
@@ -75,7 +65,6 @@ impl SettingsTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            SettingsTab::Packages => "Packages",
             SettingsTab::Network => "Network",
             SettingsTab::Screen => "Screen",
             SettingsTab::Keyboard => "Keyboard",
