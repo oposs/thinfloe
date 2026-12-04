@@ -5,6 +5,12 @@ pull request adds its entry as a file in `CHANGES.d/new/`,
 `CHANGES.d/changed/` or `CHANGES.d/fixed/`. The release pull request moves
 the entries into this file.
 
+## 4.15.0 - 2026-12-04
+
+### Changed
+
+- The Upgrade tile is now FloeStore, with an update icon, and it shows on netboot too. It has two tabs: ThinFloe upgrades or writes a stick as before, and Apps installs, updates and removes ThinLinc and OxuLnk; it opens on Apps when only an app update waits, and the "update" mark on an app tile opens Apps too. Settings no longer has a Packages tab and opens on Network.
+
 ## 4.14.1 - 2026-12-03
 
 ### Changed
