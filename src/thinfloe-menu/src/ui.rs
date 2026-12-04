@@ -854,7 +854,7 @@ pub fn show(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, n
         };
         dialog(ui, "Add-on not installed", |ui, t| {
             ui.label(egui::RichText::new(text).color(t.role(role::WARN)));
-            ui.label(egui::RichText::new("Settings shows it as well.").color(t.palette().muted_foreground));
+            ui.label(egui::RichText::new("FloeStore shows it as well.").color(t.palette().muted_foreground));
             ui.add_space(brand::DIALOG_BUTTONS_GAP);
             ui.horizontal(|ui| {
                 if ui.add(Button::new("Retry")).clicked() {
@@ -2927,7 +2927,13 @@ mod tests {
         let mut menu = Menu::new(addon_grid(), false);
         menu.set_addons(vec![failed()]);
         let texts = texts_of(&menu, &[None, None]);
-        for want in ["ThinLinc could not be installed: HTTP 404", "Retry", "Later"] {
+        // The rows moved from Settings to FloeStore's Apps tab (2026-12-04).
+        for want in [
+            "ThinLinc could not be installed: HTTP 404",
+            "FloeStore shows it as well.",
+            "Retry",
+            "Later",
+        ] {
             assert!(texts.iter().any(|t| t == want), "{want} not in {texts:?}");
         }
     }

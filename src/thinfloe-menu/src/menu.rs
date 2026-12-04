@@ -1077,10 +1077,12 @@ impl Menu {
 
     /// Put up the retry question for the first ticked add-on without a copy
     /// whose install or check failed and that was not offered in this boot.
-    /// On the Settings screen the row shows the same, so it is only noted.
-    /// On FloeStore nothing is recorded: the question waits for the grid.
+    /// On the Apps tab of FloeStore the row shows the same, so it is only
+    /// noted. On Settings and the ThinFloe tab nothing is recorded: the
+    /// question waits for the grid.
     fn offer_retry(&mut self) {
-        if self.retry_held || self.retry.is_some() || self.logout.is_some() || self.screen == Screen::FloeStore {
+        let apps = self.screen == Screen::FloeStore && self.store_tab == StoreTab::Apps;
+        if self.retry_held || self.retry.is_some() || self.logout.is_some() || (self.screen != Screen::Grid && !apps) {
             return;
         }
         let failed: Vec<Retry> = self
@@ -1099,7 +1101,7 @@ impl Menu {
                     })
             })
             .collect();
-        if self.screen == Screen::Settings {
+        if apps {
             for r in &failed {
                 self.retry_marker.record(&r.id);
             }
@@ -3285,12 +3287,15 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_seen_on_the_settings_screen_asks_no_more() {
-        // The row shows the same state.
-        let (_d, mut m) = settings_menu("seen");
+    fn a_failure_seen_on_the_apps_tab_asks_no_more() {
+        // The row shows the same state (on Settings → Packages until 2026-12-04).
+        let (_d, mut m, i) = store_menu("seen");
+        m.activate(i, Instant::now());
+        m.store_tab = StoreTab::Apps;
         m.set_addons(vec![failed_install("x")]);
         assert_eq!(m.retry, None);
-        m.settings(SettingsEvent::Back);
+        m.store_event(StoreEvent::Back, Instant::now());
+        assert_eq!(m.screen, Screen::Grid);
         assert_eq!(m.retry, None);
     }
 
@@ -5451,16 +5456,26 @@ mod tests {
         assert_eq!(a.or(b), Some(Effect::Signal(vec![4242], Signal::Term)));
     }
 
+    // Settings has no add-on rows since FloeStore (2026-12-04): a failure seen
+    // there was only noted and its question never came (review, finding 1).
     #[test]
-    fn the_retry_waits_on_both_store_tabs() {
+    fn the_retry_waits_on_the_settings_screen() {
+        let (_d, mut m) = settings_menu("retry-settings");
+        m.set_addons(vec![st(AddonState::InstallFailed, None)]);
+        assert!(m.retry.is_none());
+        assert_eq!(m.settings(SettingsEvent::Back), None);
+        assert_eq!(m.retry.as_ref().map(|r| r.id.as_str()), Some("10-thinlinc"));
+    }
+
+    #[test]
+    fn the_retry_waits_on_the_thinfloe_tab() {
         let (_d, mut m, i) = store_menu("store-retry");
         m.activate(i, Instant::now());
+        m.store_tab = StoreTab::ThinFloe;
         m.set_addons(vec![st(AddonState::InstallFailed, None)]);
-        for tab in StoreTab::ALL {
-            m.store_tab = tab;
-            m.offer_retry();
-            assert!(m.retry.is_none(), "{tab:?}");
-        }
+        assert!(m.retry.is_none());
+        m.store_event(StoreEvent::Back, Instant::now());
+        assert_eq!(m.retry.as_ref().map(|r| r.id.as_str()), Some("10-thinlinc"));
     }
 }
 
