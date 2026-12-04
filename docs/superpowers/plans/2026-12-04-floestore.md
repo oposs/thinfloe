@@ -56,7 +56,7 @@ Worktree: `/scratch/oetiker/claude-worktrees/thinfloe-floestore`, branch `feat/f
   - `floestore_opens_on_thinfloe`: activate tile on USB → `screen == FloeStore`, `store_tab == ThinFloe`, effect is the `UpgradeCheck` job as before.
   - `floestore_opens_on_apps_when_only_an_app_update_waits`: an add-on in `AddonState::Pending`, no newer release → `store_tab == Apps`.
   - `floestore_opens_on_thinfloe_when_a_release_is_out`: pending add-on and newer release → `ThinFloe`.
-  - `floestore_on_netboot_starts_no_upgrade_job`: `set_usb_boot(false)`, activate → returns `None`, `store_tab == Apps` is NOT required; tab is `ThinFloe` unless an app update waits.
+  - `floestore_on_netboot_starts_no_upgrade_job`: `set_usb_boot(false)`, activate → returns `None` (no `UpgradeCheck` job); the tab follows the same rule as on USB.
   - `the_update_mark_opens_floestore_at_apps` (rename of `the_update_mark_opens_settings_at_packages`).
   - `settings_opens_on_network`: Settings tile → `settings_tab == SettingsTab::Network`; `SettingsTab::ALL.len() == 6`.
   - `apps_events_need_the_apps_tab`: `StoreEvent::Apps(AppsEvent::UpdateNow(id))` returns `None` when `store_tab == ThinFloe`, with `logout` set, or under a dialog; returns the update job on Apps (port of `update_now_starts_update`).
