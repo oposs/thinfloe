@@ -57,7 +57,7 @@ if (/[?&]still\b/.test(location.search)) document.documentElement.classList.add(
           <picture>
             <source srcset="img/menu.webp" type="image/webp">
             <img src="img/menu.png" width="2880" height="1920"
-                 alt="The ThinFloe menu: tiles for ThinLinc, OxuLnk, Terminal, Back up home, Upgrade, Settings, Eject, Restart and Power off, the status area and the log.">
+                 alt="The ThinFloe menu: tiles for ThinLinc, OxuLnk, Terminal, Back up home, FloeStore, Settings, Eject, Restart and Power off, the status area and the log.">
           </picture>
           <video id="boot" autoplay muted loop playsinline preload="auto" poster="img/boot-poster.webp" width="1440" height="960"
                  aria-label="ThinFloe boots: the logo above a bar that fills while the steps of the boot are named, then the menu.">
@@ -71,7 +71,7 @@ if (/[?&]still\b/.test(location.search)) document.documentElement.classList.add(
           <canvas id="mirror" width="480" height="320"></canvas>
         </div>
       </div>
-      <p class="floe-note">Release 4.4.0 boots in a virtual machine, shown four times as fast as it ran.</p>
+      <p class="floe-note">Release 4.15.0 boots in a virtual machine, shown four times as fast as it ran.</p>
     </div>
   </div>
 </section>
@@ -82,10 +82,10 @@ if (/[?&]still\b/.test(location.search)) document.documentElement.classList.add(
     <p class="lede">One menu. Tiles start the remote desktop, a terminal or a home backup; below them the machine reports on itself, and the log says what the system did.</p>
     <figure class="shot">
       <img src="img/menu.webp" width="2880" height="1920" loading="lazy"
-           alt="The ThinFloe menu on a 3:2 screen. Nine tiles: ThinLinc, OxuLnk, Terminal, Back up home, Upgrade, Settings, Eject (a USB stick is plugged in), Restart, Power off. Below them the status area: batteries of keyboard and mouse, time, date and time zone, a network traffic graph, the connection with address, gateway, DNS, traffic and uptime, CPU load and memory. At the bottom the log: the add-on installs and checks, and a terminal that started and exited.">
+           alt="The ThinFloe menu on a 3:2 screen. Nine tiles: ThinLinc, OxuLnk, Terminal, Back up home, FloeStore, Settings, Eject (a USB stick is plugged in), Restart, Power off. Below them the status area: batteries of keyboard and mouse, time, date and time zone, a network traffic graph, the connection with address, gateway, DNS, traffic and uptime, CPU load and memory. At the bottom the log: the add-on installs and checks.">
     </figure>
     <dl class="parts">
-      <div><dt>Tiles</dt><dd>ThinLinc, OxuLnk, a terminal, a home backup, upgrades, settings, and Eject while a stick or card is plugged in. Add your own with one small file.</dd></div>
+      <div><dt>Tiles</dt><dd>ThinLinc, OxuLnk, a terminal, a home backup, FloeStore for new versions of ThinFloe and the add-ons, settings, and Eject while a stick or card is plugged in. Add your own with one small file.</dd></div>
       <div><dt>Status area</dt><dd>The machine reports on itself: batteries of keyboard and mouse, network traffic, the connection, load, memory, the time.</dd></div>
       <div><dt>Log</dt><dd>What the system did and when, such as the daily look for new add-on versions.</dd></div>
     </dl>
@@ -95,27 +95,27 @@ if (/[?&]still\b/.test(location.search)) document.documentElement.classList.add(
 <section class="band" id="settings">
   <div class="wrap">
     <h2>Settings on the screen</h2>
-    <p class="lede">WiFi and wired network, monitors, keyboard, sound and the status area are set in the menu. A change applies at once and travels with the home.</p>
+    <p class="lede">WiFi and wired network, monitors, keyboard, sound and the status area are set in the menu; add-ons are picked in FloeStore. A change applies at once and travels with the home.</p>
 
     <div class="tabs">
-      <input type="radio" name="st" id="st-packages" checked>
+      <input type="radio" name="st" id="st-floestore" checked>
       <input type="radio" name="st" id="st-network">
       <input type="radio" name="st" id="st-screen">
       <input type="radio" name="st" id="st-keyboard">
       <input type="radio" name="st" id="st-sound">
       <input type="radio" name="st" id="st-status">
       <div class="tabbar">
-        <label for="st-packages">Packages</label>
+        <label for="st-floestore">FloeStore</label>
         <label for="st-network">Network</label>
         <label for="st-screen">Screen</label>
         <label for="st-keyboard">Keyboard</label>
         <label for="st-sound">Sound</label>
         <label for="st-status">Status</label>
       </div>
-      <figure class="panel p-packages">
-        <img src="img/settings-packages.webp" width="1872" height="858" loading="lazy"
-             alt="The Packages tab: ThinLinc 4.21.0 and OxuLnk, both ticked and up to date, each with the address it comes from.">
-        <figcaption><b>Packages</b>Tick ThinLinc or OxuLnk. ThinFloe fetches it from its source, keeps it on the stick and looks for a new version every day.</figcaption>
+      <figure class="panel p-floestore">
+        <img src="img/floestore-apps.webp" width="1872" height="858" loading="lazy"
+             alt="The Apps tab of FloeStore: ThinLinc 4.21.0 and OxuLnk, both ticked and up to date, each with the address it comes from.">
+        <figcaption><b>FloeStore</b>Tick ThinLinc or OxuLnk on the Apps tab of the FloeStore tile. ThinFloe fetches it from its source, keeps it on the stick and looks for a new version every day.</figcaption>
       </figure>
       <figure class="panel p-network">
         <img src="img/settings-network.webp" width="1872" height="858" loading="lazy"
@@ -134,7 +134,7 @@ if (/[?&]still\b/.test(location.search)) document.documentElement.classList.add(
       </figure>
       <figure class="panel p-sound">
         <img src="img/settings-sound.webp" width="1872" height="858" loading="lazy"
-             alt="The Sound tab: Set the volume on this machine switched on, the volume slider at 65 %, Mute off.">
+             alt="The Sound tab: Set the volume on this machine switched on, the volume slider at 64 %, Mute off.">
         <figcaption><b>Sound</b>A volume slider and a mute switch, for keyboards without volume keys. With the switch off, the remote session sets the loudness.</figcaption>
       </figure>
       <figure class="panel p-status">

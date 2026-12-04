@@ -36,8 +36,8 @@ itself is not written) and gives the machine the demo model name
 1. **Add-ons.** In FloeStore, Apps, click Install now for ThinLinc and
    OxuLnk (the VM needs the network), then click Restart so the home is
    saved to the stick. Stop the VM with `qmp.py … quit`.
-2. **Still pictures** (`img/menu.webp`, `img/menu.png`, `img/settings-packages.webp`,
-   `-keyboard`, `-sound`, `-status`). Boot at 2880x1920, open the Terminal tile and
+2. **Still pictures** (`img/menu.webp`, `img/menu.png`, `img/floestore-apps.webp`,
+   `img/settings-keyboard.webp`, `-sound`, `-status`). Boot at 2880x1920, open the Terminal tile and
    run a script as root (under `systemd-run`, so it outlives the session) that
    - stops `thinfloe-peripheral-battery.timer` and writes two demo lines to
      `/run/thinfloe/peripherals/battery` every 45 s (`MX Mechanical`, 87,
@@ -68,7 +68,8 @@ itself is not written) and gives the machine the demo model name
    (`qmp.py … move 2879 1919 2880 1920`) and take the shots. The menu
    picture is the whole screen; the Settings pictures are the crop
    `1872x858+504+432` (the Keyboard one with the layout list closed, so
-   the key switches show). WebP lossless (`cwebp -lossless -z 9`);
+   the key switches show); the FloeStore picture is its Apps tab, with the
+   same crop. WebP lossless (`cwebp -lossless -z 9`);
    `menu.png` is the same picture with 256 colours (`convert -dither None
    -colors 256 PNG8:`, then `oxipng`).
 3. **Network and Screen tabs** (`img/settings-network.webp`, `-screen`).
@@ -85,16 +86,16 @@ itself is not written) and gives the machine the demo model name
        tools/boot-vm.sh $W/thinfloe-usb.img $W/vm 1440 960 &
        tools/qmp.py $W/vm/qmp-rec.sock record $W/frames 15 80
 
-   Send pointer moves to the corner while the session starts (seconds 44
-   to 50), or the pointer sits beside the logo. Look at the frames, then
+   Send pointer moves to the corner while the session starts (seconds 25
+   to 40 for 4.15.0), or the pointer sits beside the logo. Look at the frames, then
    give `make-movie.sh` the ranges to keep: the boot screen before and
    after the graphics driver takes over (the frames between are garbage),
-   two black frames, the menu. For 4.4.0:
+   two black frames, the menu. For 4.15.0:
 
-       TF_WEBM_CRF=24 TF_MP4_CRF=19 tools/make-movie.sh $W/frames $W . 170-346 359-638 648-650 669-1000
+       TF_WEBM_CRF=24 TF_MP4_CRF=19 tools/make-movie.sh $W/frames $W . 53-160 167-417 419-421 427-860
 
    The movie runs four times as fast as the boot did, which the page says.
-   The poster is the first frame of the boot screen.
+   The poster is the first frame of the boot screen (`cwebp -q 75 -m 6`).
 5. **Ads** (`ad/thinfloe-1200x630.png`, `-1080x1080`, `-1080x1350`, `-social-1280x640`):
    `TMPDIR=$W tools/screenshots.sh --ads`, then `oxipng -o 4 --strip safe ad/*.png`.
    `tools/screenshots.sh DIR` renders `index.html` for a look at desktop and
