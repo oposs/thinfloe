@@ -1058,7 +1058,8 @@ fi
 # appends "pass" to /tmp/hits, XF86AudioLowerVolume without it "plain". wtype
 # starts first, so a virtual keyboard exists before Xwayland starts (Xwayland
 # installs its grab hook only when the seat has a keyboard), and is stopped
-# (SIGSTOP) inside its 6 s sleep. The probe maps a window, takes the X11 grab
+# (SIGSTOP) inside its 6 s sleep once its keyboard has its keymap (its own
+# WAYLAND_DEBUG lines in /tmp/wt.log). The probe maps a window, takes the X11 grab
 # with --grab and creates /tmp/ready; only then wtype goes on (SIGCONT) and
 # sends both keys, at the end of its sleep or at once when the sleep is over.
 # A fixed 4 s let a loaded host send the keys before the grab (2026-12-04). A
@@ -1082,9 +1083,10 @@ gb_rcxml='<?xml version="1.0"?>
 </labwc_config>'
 # shellcheck disable=SC2016 # expands inside the container
 gb_script='touch /tmp/hits
-wtype -s 6000 -k XF86AudioRaiseVolume -s 300 -k XF86AudioLowerVolume &
+wtype -s 6000 -k XF86AudioRaiseVolume -s 300 -k XF86AudioLowerVolume 2>/tmp/wt.log &
 wt=$!
-sleep 0.5
+n=0
+until grep -q "zwp_virtual_keyboard_v1.*keymap(" /tmp/wt.log || [ $n -ge 300 ]; do n=$((n + 1)); sleep 0.1; done
 kill -STOP $wt
 python3 /usr/local/bin/x11-probe.py $GB_GRAB --ready /tmp/ready --keymap XF86AudioRaiseVolume,XF86AudioLowerVolume --keys 10 &
 probe=$!
