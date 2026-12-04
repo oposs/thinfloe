@@ -16,10 +16,12 @@ use shadcn_egui::components::switch::Switch;
 pub fn keyboard_tab(ui: &mut Ui, tab: &KeyboardTab, width: f32) -> Option<KbEvent> {
     let t = Theme::current(ui.ctx());
     let mut event = None;
-    egui::ScrollArea::vertical()
-        .id_salt("keyboard")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    crate::ui::solid_scroll(
+        ui,
+        egui::ScrollArea::vertical()
+            .id_salt("keyboard")
+            .auto_shrink([false, false]),
+        |ui| {
             let inner_w = ui.available_width().min(width) - ROW_MARGIN_X;
             let card = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
                 egui::Frame::new()
@@ -55,7 +57,8 @@ pub fn keyboard_tab(ui: &mut Ui, tab: &KeyboardTab, width: f32) -> Option<KbEven
                     }
                 });
             });
-        });
+        },
+    );
     event
 }
 

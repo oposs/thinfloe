@@ -572,7 +572,8 @@ not fixed; they are recorded so they aren't rediscovered from scratch.
 - Not verified on hardware (ThinFloe tab): choosing and clicking a drive
   with a real mouse, a write to a real stick with its bar, speed and time
   left, Cancel during a write, and Restart while a stick is written. At
-  1080p and on a 21 inch 4K screen the Choose page fits without scrolling:
+  1080p the Choose page fits without scrolling (on a 21 inch 4K screen,
+  1706 x 960 points, it scrolls, with the footer pinned):
   Release on top (with Advanced), the drives in a left column under a
   Target heading that carries "Show all drives", Action and Options in a
   right one (one column below `UPGRADE_TWO_COLUMNS_W` in `brand.rs`). The
@@ -584,6 +585,8 @@ not fixed; they are recorded so they aren't rediscovered from scratch.
   then a solid scroll bar shows (egui's floating default drew none until
   hovered), its handle muted grey on the input-coloured track and ice under
   the pointer (up to 4.15.0 handle and track were both about #262626).
+  Every long page has this bar (`ui::solid_scroll`: the tile grid,
+  FloeStore, and the Settings tabs).
   `the_scroll_bar_handle_stands_out_from_its_track` guards the colours. `the_choose_blocks_fit_above_the_footer` and
   `the_footer_follows_the_page_and_is_pinned_only_on_overflow` guard this.
   On opening with nothing chosen, the screen chooses this machine's stick

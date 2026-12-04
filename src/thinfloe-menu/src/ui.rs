@@ -875,10 +875,10 @@ pub fn show_screen(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Ch
     }
     let mut clicked = None;
     let mut grid_ui = ui.new_child(UiBuilder::new().max_rect(l.tiles));
-    egui::ScrollArea::vertical()
-        .id_salt("grid")
-        .auto_shrink([false, false])
-        .show(&mut grid_ui, |ui| {
+    solid_scroll(
+        &mut grid_ui,
+        egui::ScrollArea::vertical().id_salt("grid").auto_shrink([false, false]),
+        |ui| {
             ui.spacing_mut().item_spacing = vec2(TILE_GAP, TILE_GAP);
             // add_space moves the cursor by exactly its amount; the item
             // spacing comes only between the rows and tiles that follow.
@@ -926,7 +926,8 @@ pub fn show_screen(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Ch
             }
             // token-ok: an empty spacer, no size.
             ui.add_space(0.0);
-        });
+        },
+    );
     // Outside the scroll area: the tiles scroll, the status area stays.
     if let Some(st) = l.status {
         let place = StatusPlace {
@@ -1238,10 +1239,12 @@ pub(crate) fn apps_tab(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], width: 
         });
     });
     ui.add_space(GAP);
-    egui::ScrollArea::vertical()
-        .id_salt("settings")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    solid_scroll(
+        ui,
+        egui::ScrollArea::vertical()
+            .id_salt("settings")
+            .auto_shrink([false, false]),
+        |ui| {
             let rows = settings::rows(menu);
             if rows.is_empty() {
                 ui.label(egui::RichText::new("No add-ons are defined.").color(t.palette().muted_foreground));
@@ -1275,7 +1278,8 @@ pub(crate) fn apps_tab(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], width: 
                     event = Some(e);
                 }
             }
-        });
+        },
+    );
     event
 }
 
@@ -1903,6 +1907,43 @@ fn paint_tile(ui: &Ui, rect: Rect, tile: &Tile, icon: Option<&Icon>, release: Op
 /// A page's scroll bar is drawn whole, also while the pointer is away.
 const SCROLL_REST_OPACITY: f32 = 1.0;
 
+/// `area` with a scroll bar you can see, shown only when the content
+/// overflows. egui's default scroll style is floating, with the bar at zero
+/// opacity until the pointer hovers it; this bar is solid and drawn at full
+/// opacity also at rest. egui draws the handle in the widgets' bg_fill,
+/// which the theme sets to secondary (#262626), on a track of input (white
+/// at 15 %): the two looked alike (field report 2026-12-04). The handle is
+/// muted text at rest and ice under the pointer. Only the bar gets these
+/// colours; the content is drawn with the style it had.
+pub(crate) fn solid_scroll<R>(
+    ui: &mut Ui,
+    area: egui::ScrollArea,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    ui.scope(|ui| {
+        ui.spacing_mut().scroll = egui::style::ScrollStyle {
+            dormant_background_opacity: SCROLL_REST_OPACITY,
+            dormant_handle_opacity: SCROLL_REST_OPACITY,
+            active_background_opacity: SCROLL_REST_OPACITY,
+            active_handle_opacity: SCROLL_REST_OPACITY,
+            ..egui::style::ScrollStyle::solid()
+        };
+        // Cloned before the colours: a scroll area inside is solid too.
+        let content_style = ui.style().clone();
+        let t = Theme::current(ui.ctx());
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.bg_fill = t.palette().muted_foreground;
+        w.hovered.bg_fill = t.palette().primary;
+        w.active.bg_fill = t.palette().primary;
+        area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .show(ui, |ui| {
+                ui.set_style(content_style);
+                add(ui)
+            })
+    })
+    .inner
+}
+
 /// A scrolling page above a footer in `rect`. The footer follows the page,
 /// which ends with `gap` of its own. When the page does not fit, the
 /// footer is pinned to the bottom of `rect` and the page scrolls above it,
@@ -1937,38 +1978,11 @@ pub(crate) fn page_with_footer<F, P>(
     let h = f_ui.min_rect().height().max(0.0);
     let mut s_ui =
         ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(rect.min, pos2(rect.right(), page_bottom))));
-    // egui's default scroll style is floating, with the bar at zero
-    // opacity until the pointer hovers it. A solid bar, drawn at full
-    // opacity also at rest, in the theme's colours, and only when the
-    // page overflows.
-    s_ui.spacing_mut().scroll = egui::style::ScrollStyle {
-        dormant_background_opacity: SCROLL_REST_OPACITY,
-        dormant_handle_opacity: SCROLL_REST_OPACITY,
-        active_background_opacity: SCROLL_REST_OPACITY,
-        active_handle_opacity: SCROLL_REST_OPACITY,
-        ..egui::style::ScrollStyle::solid()
-    };
-    // egui draws the handle in the widgets' bg_fill, which the theme sets to
-    // secondary (#262626), on a track of input (white at 15 %): the two
-    // looked alike (field report 2026-12-04). The handle is muted text at
-    // rest and ice under the pointer. Only the bar gets these colours; the
-    // page inside is drawn with the style it had.
-    let page_style = s_ui.style().clone();
-    {
-        let t = Theme::current(s_ui.ctx());
-        let w = &mut s_ui.visuals_mut().widgets;
-        w.inactive.bg_fill = t.palette().muted_foreground;
-        w.hovered.bg_fill = t.palette().primary;
-        w.active.bg_fill = t.palette().primary;
-    }
-    let out = egui::ScrollArea::vertical()
-        .id_salt(salt)
-        .auto_shrink([false, false])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .show(&mut s_ui, |ui| {
-            ui.set_style(page_style);
-            page(ui)
-        });
+    let out = solid_scroll(
+        &mut s_ui,
+        egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]),
+        page,
+    );
     let c = out.content_size.y;
     if (h - prev_h).abs() > 0.5 || (c - prev_c).abs() > 0.5 {
         ui.ctx().data_mut(|d| {

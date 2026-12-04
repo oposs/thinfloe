@@ -21,10 +21,12 @@ pub fn machine_tab(ui: &mut Ui, menu: &Menu, width: f32, now: Instant) -> Option
     let tab = &menu.machine;
     let panels = menu.machine_panels(now);
     let mut event = None;
-    egui::ScrollArea::vertical()
-        .id_salt("machine")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    crate::ui::solid_scroll(
+        ui,
+        egui::ScrollArea::vertical()
+            .id_salt("machine")
+            .auto_shrink([false, false]),
+        |ui| {
             let w = ui.available_width().min(width);
             if w >= brand::INFO_TWO_COLUMNS_W {
                 // The machine's facts are one block of known height, the
@@ -56,7 +58,8 @@ pub fn machine_tab(ui: &mut Ui, menu: &Menu, width: f32, now: Instant) -> Option
                 bands(ui, &t, w, &all);
                 copy_row(ui, &t, tab, &mut event);
             }
-        });
+        },
+    );
     event
 }
 
