@@ -11,6 +11,8 @@ keysyms: wtype gives the keys it sends the codes 1, 2, ... (X 9, 10, ...) in
 a keymap of its own, but Xwayland in this rig keeps its default evdev keymap
 (xkbcomp -xkb $DISPLAY shows <ESC> = 9 after wtype's keymap arrived), so the
 names would otherwise be Escape, 1, ...
+With --ready FILE and --keys it creates FILE once the window has its grab
+(with --grab) and listens for keys, so a test sends them only then.
 With --background RRGGBB the window is filled with that colour.
 With --buttons it prints "BUTTON <x> <y>" (window coordinates) for every
 mouse button press, and with --hold SECONDS it stays fullscreen that long
@@ -45,6 +47,9 @@ fullscreen_keys = "--fullscreen" in sys.argv
 hold = 0.0
 if "--hold" in sys.argv:
     hold = float(sys.argv[sys.argv.index("--hold") + 1])
+ready = None
+if "--ready" in sys.argv:
+    ready = sys.argv[sys.argv.index("--ready") + 1]
 keymap = []
 if "--keymap" in sys.argv:
     keymap = sys.argv[sys.argv.index("--keymap") + 1].split(",")
@@ -173,6 +178,8 @@ if keys is not None:
         ask_fullscreen()
     win.change_attributes(event_mask=X.StructureNotifyMask | X.KeyPressMask)
     d.sync()
+    if ready:
+        open(ready, "w").close()
     end = time.monotonic() + keys
     while time.monotonic() < end:
         while d.pending_events():

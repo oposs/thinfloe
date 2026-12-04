@@ -412,21 +412,35 @@ FOLD_CONTAINER_NAME="thinfloe-runtime-test-fold-$$"
 
 # The session script travels in an environment variable and is written to a
 # file in the container, so no quoting has to survive labwc's -S.
-# The --windows lists go to files and are printed only after labwc has
-# exited: the menu's debug lines (eprintln!, unbuffered, several writes per
-# line) and labwc's log share the output stream, and a list line printed
-# into the middle of one of them no longer starts with "foot".
-FOLD_SCRIPT='foot sleep 60 &
-sleep 2
-TF_MENU_DEBUG=1 timeout 20 thinfloe-menu 2>&1 &
-sleep 4
+# The --windows lists and the menu's debug lines go to files and are printed
+# only after labwc has exited: the menu's lines (eprintln!, unbuffered,
+# several writes per line) and labwc's log would share the output stream,
+# and a list line printed into the middle of one of them no longer starts
+# with "foot". Each step waits for the one before it (foot listed, the menu
+# saw the fold, the menu saw the unfold), up to 30 s, never a fixed time:
+# with fixed sleeps and a menu ended by `timeout 20`, a loaded host
+# unfolded foot after the menu had gone (2026-12-04).
+# shellcheck disable=SC2016 # expands inside the container
+FOLD_SCRIPT='wait_for() {
+    n=0
+    until eval "$1"; do
+        n=$((n + 1))
+        if [ $n -ge 300 ]; then echo "fold: gave up waiting for: $1"; return 1; fi
+        sleep 0.1
+    done
+}
+foot sleep 60 &
+foot=$!
+TF_MENU_DEBUG=1 thinfloe-menu >/tmp/menu.log 2>&1 &
+menu=$!
+wait_for "thinfloe-menu --windows 2>/dev/null | grep -q ^foot"
 wlrctl toplevel minimize app_id:foot
-sleep 2
+wait_for "grep -q \"thinfloe-menu: folded: foot \" /tmp/menu.log"
 thinfloe-menu --windows >/tmp/list1
 thinfloe-menu --unfold foot; echo unfold-rc=$?
-sleep 2
+wait_for "grep -q \"thinfloe-menu: unfolded: foot \" /tmp/menu.log"
 thinfloe-menu --windows >/tmp/list2
-sleep 1
+kill $menu $foot
 wait'
 
 fold_out=$(timeout --kill-after=10 "$RUNTIME_TIMEOUT" podman run --rm --log-driver=none --name "$FOLD_CONTAINER_NAME" \
@@ -439,6 +453,7 @@ fold_out=$(timeout --kill-after=10 "$RUNTIME_TIMEOUT" podman run --rm --log-driv
     sh -c 'mkdir -p /tmp/xdg && chmod 700 /tmp/xdg &&
            printf "%s\n" "$FOLD_SCRIPT" >/tmp/fold.sh &&
            { labwc -C /etc/thinfloe/labwc -S "sh /tmp/fold.sh"; rc=$?; } &&
+           cat /tmp/menu.log;
            for l in list1 list2; do echo "BEGIN-$l"; cat "/tmp/$l"; echo "END-$l"; done;
            exit $rc' 2>&1)
 fold_rc=$?
@@ -1042,9 +1057,14 @@ fi
 # rc.xml has two bindings: XF86AudioRaiseVolume with allowWhenInhibited="yes"
 # appends "pass" to /tmp/hits, XF86AudioLowerVolume without it "plain". wtype
 # starts first, so a virtual keyboard exists before Xwayland starts (Xwayland
-# installs its grab hook only when the seat has a keyboard), and sends both
-# keys after 4 s. The probe maps a window, takes the X11 grab with --grab, and
-# prints the keys it gets (--keymap names wtype's key codes, which Xwayland's
+# installs its grab hook only when the seat has a keyboard), and is stopped
+# (SIGSTOP) inside its 6 s sleep. The probe maps a window, takes the X11 grab
+# with --grab and creates /tmp/ready; only then wtype goes on (SIGCONT) and
+# sends both keys, at the end of its sleep or at once when the sleep is over.
+# A fixed 4 s let a loaded host send the keys before the grab (2026-12-04). A
+# second wtype is no way out: its keyboard makes Xwayland load a new keymap,
+# which undoes --keymap.
+# The probe prints the keys it gets (--keymap names wtype's key codes, which Xwayland's
 # default keymap in this rig does not). Under the grab only the marked binding runs and the
 # plain key reaches the probe; the control run without the grab runs both
 # bindings, which proves the rig sends both keys.
@@ -1062,9 +1082,16 @@ gb_rcxml='<?xml version="1.0"?>
 </labwc_config>'
 # shellcheck disable=SC2016 # expands inside the container
 gb_script='touch /tmp/hits
-wtype -s 4000 -k XF86AudioRaiseVolume -s 300 -k XF86AudioLowerVolume &
+wtype -s 6000 -k XF86AudioRaiseVolume -s 300 -k XF86AudioLowerVolume &
+wt=$!
 sleep 0.5
-python3 /usr/local/bin/x11-probe.py $GB_GRAB --keymap XF86AudioRaiseVolume,XF86AudioLowerVolume --keys 7
+kill -STOP $wt
+python3 /usr/local/bin/x11-probe.py $GB_GRAB --ready /tmp/ready --keymap XF86AudioRaiseVolume,XF86AudioLowerVolume --keys 10 &
+probe=$!
+n=0
+until [ -e /tmp/ready ] || [ $n -ge 300 ]; do n=$((n + 1)); sleep 0.1; done
+kill -CONT $wt
+wait $probe
 echo "hits=$(tr "\n" " " </tmp/hits)"
 exit 0'
 gb_run() {
