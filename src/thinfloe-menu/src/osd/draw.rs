@@ -582,6 +582,7 @@ mod tests {
             return;
         };
         let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let save = |c: &Canvas, name: &str| {
             let mut pm = resvg::tiny_skia::Pixmap::new(c.width as u32, c.height as u32).unwrap();
             for (d, p) in pm.data_mut().chunks_exact_mut(4).zip(&c.pixels) {

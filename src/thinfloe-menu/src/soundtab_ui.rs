@@ -29,10 +29,12 @@ pub fn sound_tab(
     let mut event = None;
     let shown = tab.shown(now);
     let (enabled, why) = soundtab::controls(switch_on, shown);
-    egui::ScrollArea::vertical()
-        .id_salt("sound")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    crate::ui::solid_scroll(
+        ui,
+        egui::ScrollArea::vertical()
+            .id_salt("sound")
+            .auto_shrink([false, false]),
+        |ui| {
             let inner_w = ui.available_width().min(width) - ROW_MARGIN_X;
             egui::Frame::new()
                 .fill(t.palette().card)
@@ -89,6 +91,7 @@ pub fn sound_tab(
                         control_note(ui, &t, why);
                     }
                 });
-        });
+        },
+    );
     event
 }

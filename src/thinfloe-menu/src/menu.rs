@@ -801,7 +801,7 @@ impl Menu {
             .collect()
     }
 
-    /// The second line of the Upgrade tile while a newer release is out,
+    /// The second line of the FloeStore tile while a newer release is out,
     /// "4.12.33 available", the version as the release names it; it stands
     /// in for the tile's comment.
     pub fn release_note(&self, index: usize) -> Option<String> {
@@ -1222,7 +1222,7 @@ impl Menu {
     }
 
     /// Whether the tile is at work: a copy of its program runs, or, for
-    /// the save tile, a save, or, for the Upgrade tile, a write.
+    /// the save tile, a save, or, for the FloeStore tile, a stick write.
     pub fn active(&self, index: usize) -> bool {
         let action = self.tiles.get(index).map(|t| t.action);
         self.running(index) > 0
@@ -1232,7 +1232,7 @@ impl Menu {
     }
 
     /// Whether an add-on update waits for the next boot, independent of
-    /// whether a copy runs now. The Upgrade tile has its `release_note`
+    /// whether a copy runs now. The FloeStore tile has its `release_note`
     /// instead.
     pub fn pending_update(&self, index: usize) -> bool {
         self.addon_of(index).is_some_and(|a| a.state == AddonState::Pending)
@@ -4404,7 +4404,7 @@ mod tests {
     use crate::upgrade::{Outcome, POLL, Stage};
     use crate::upgrade_proto::Msg;
 
-    /// The index of the Upgrade tile in `upgrade_menu`.
+    /// The index of the FloeStore tile in `upgrade_menu`.
     const UPGRADE: usize = 6;
     const REBOOT: usize = 4;
     const LOGOUT: usize = 3;
@@ -4414,7 +4414,7 @@ mod tests {
         std::fs::read_to_string(dir.join("50-upgrade-image.desktop")).unwrap()
     }
 
-    /// `grid()` with the shipped Upgrade tile, booted from a stick, 4.0.0.
+    /// `grid()` with the shipped FloeStore tile, booted from a stick, 4.0.0.
     fn upgrade_menu() -> Menu {
         let mut g = grid();
         g.tiles.push(

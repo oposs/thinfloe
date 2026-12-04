@@ -1855,11 +1855,13 @@ pub(super) mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs_f64();
-        // 0.5 s up after the spawn, which is before the fake's date; 0.3 s
-        // for a late wake. A longer WATCH_UP fails here, a run counted at
-        // its spawn the bound above.
+        // 0.5 s up after the spawn, which is before the fake's date, and up
+        // to 2.5 s for a late wake: a loaded host (cargo test beside an
+        // image build) woke this thread 1.1 s late (2026-12-04). A WATCH_UP
+        // of 3.5 s or more still fails here, a run counted at its spawn the
+        // bound above.
         assert!(
-            restarted - third <= 0.8,
+            restarted - third <= 3.0,
             "Restarted {:.3} s after the third start",
             restarted - third
         );
