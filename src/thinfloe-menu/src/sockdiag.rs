@@ -81,7 +81,7 @@ fn addr(family: u8, raw: &[u8], port: u16) -> Option<SocketAddr> {
         }
         libc::AF_INET6 => {
             let o: [u8; 16] = raw.get(..16)?.try_into().ok()?;
-            IpAddr::V6(Ipv6Addr::from(o))
+            Ipv6Addr::from(o).to_canonical()
         }
         _ => return None,
     };
@@ -129,20 +129,43 @@ fn parse_one(p: &[u8]) -> Option<TcpSock> {
 /// 4096 in `out`). `Ok(true)` at `NLMSG_DONE`; `NLMSG_ERROR` and every
 /// bad length are `Err`.
 pub fn parse_messages(buf: &[u8], out: &mut Vec<TcpSock>) -> Result<bool, String> {
+    parse_inner(buf, out).map_err(|e| match e {
+        DiagErr::Errno(n) => format!("sock_diag answered with errno {n}"),
+        DiagErr::Bad(m) => m,
+    })
+}
+
+/// Why a parse stopped: the kernel's errno, or a malformed message.
+#[derive(Debug, PartialEq, Eq)]
+enum DiagErr {
+    Errno(i32),
+    Bad(String),
+}
+
+fn parse_inner(buf: &[u8], out: &mut Vec<TcpSock>) -> Result<bool, DiagErr> {
+    let bad = |m: &str| DiagErr::Bad(m.to_string());
     let mut pos = 0usize;
     while pos < buf.len() {
         let rest = &buf[pos..];
         if rest.len() < NLMSG_HDRLEN {
-            return Err("truncated netlink header".into());
+            return Err(bad("truncated netlink header"));
         }
-        let len = u32_at(rest, 0).ok_or("truncated netlink header")? as usize;
-        let kind = u16_at(rest, 4).ok_or("truncated netlink header")?;
+        let len = u32_at(rest, 0).ok_or_else(|| bad("truncated netlink header"))? as usize;
+        let kind = u16_at(rest, 4).ok_or_else(|| bad("truncated netlink header"))?;
         if len < NLMSG_HDRLEN || len > rest.len() {
-            return Err(format!("bad netlink message length {len}"));
+            return Err(DiagErr::Bad(format!("bad netlink message length {len}")));
         }
         match kind {
             NLMSG_DONE => return Ok(true),
-            NLMSG_ERROR => return Err("sock_diag answered with an error".into()),
+            NLMSG_ERROR => {
+                // The payload starts with a negative errno.
+                let errno = i32::from_ne_bytes(
+                    rest.get(NLMSG_HDRLEN..NLMSG_HDRLEN + 4)
+                        .and_then(|b| b.try_into().ok())
+                        .ok_or_else(|| bad("truncated netlink error"))?,
+                );
+                return Err(DiagErr::Errno(errno.checked_neg().unwrap_or(i32::MAX)));
+            }
             SOCK_DIAG_BY_FAMILY => {
                 if out.len() < MAX_SOCKETS
                     && let Some(s) = parse_one(&rest[NLMSG_HDRLEN..len])
@@ -201,7 +224,12 @@ fn dump_family(fd: &OwnedFd, family: i32, out: &mut Vec<TcpSock>) -> io::Result<
         if n > buf.len() {
             return Err(io::Error::other("sock_diag datagram too large"));
         }
-        if parse_messages(&buf[..n], out).map_err(io::Error::other)? {
+        let done = match parse_inner(&buf[..n], out) {
+            Ok(d) => d,
+            Err(DiagErr::Errno(e)) => return Err(io::Error::from_raw_os_error(e)),
+            Err(DiagErr::Bad(m)) => return Err(io::Error::other(m)),
+        };
+        if done {
             return Ok(());
         }
         if out.len() >= MAX_SOCKETS {
@@ -210,6 +238,14 @@ fn dump_family(fd: &OwnedFd, family: i32, out: &mut Vec<TcpSock>) -> io::Result<
         }
     }
     Err(io::Error::other("sock_diag dump did not end"))
+}
+
+/// The errors a kernel without IPv6 gives for the AF_INET6 dump.
+fn ipv6_absent(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOENT | libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::ENOPROTOOPT)
+    )
 }
 
 /// All established TCP sockets, IPv4 then IPv6, at most 4096.
@@ -248,10 +284,8 @@ pub fn dump() -> io::Result<Vec<TcpSock>> {
         }
         match dump_family(&fd, family, &mut out) {
             Ok(()) => {}
-            // A host without IPv6 answers the second request with an error.
-            Err(e) if family == libc::AF_INET6 && !out.is_empty() => {
-                let _ = e;
-            }
+            // A host without IPv6 (ipv6.disable=1) answers with an error.
+            Err(e) if family == libc::AF_INET6 && ipv6_absent(&e) => {}
             Err(e) => return Err(e),
         }
     }
@@ -370,6 +404,40 @@ mod tests {
         put32(&mut m, 0, (NLMSG_HDRLEN + 4) as u32);
         m[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
         assert!(parse_messages(&m, &mut Vec::new()).is_err());
+    }
+
+    fn error_msg(errno: i32) -> Vec<u8> {
+        let mut m = vec![0u8; NLMSG_HDRLEN + 4];
+        put32(&mut m, 0, (NLMSG_HDRLEN + 4) as u32);
+        m[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
+        m[NLMSG_HDRLEN..].copy_from_slice(&(-errno).to_ne_bytes());
+        m
+    }
+
+    #[test]
+    fn the_errno_of_an_error_message_is_carried_out() {
+        let r = parse_inner(&error_msg(libc::ENOENT), &mut Vec::new());
+        assert_eq!(r, Err(DiagErr::Errno(libc::ENOENT)));
+        assert!(ipv6_absent(&io::Error::from_raw_os_error(libc::EAFNOSUPPORT)));
+        assert!(!ipv6_absent(&io::Error::from_raw_os_error(libc::EPERM)));
+        assert!(!ipv6_absent(&io::Error::other("x")));
+    }
+
+    #[test]
+    fn an_ipv4_mapped_address_becomes_ipv4() {
+        let mut m = msg(1000, 2000, 5);
+        m[NLMSG_HDRLEN] = libc::AF_INET6 as u8;
+        let id = NLMSG_HDRLEN + 4;
+        let mut mapped = [0u8; 16];
+        mapped[10] = 0xff;
+        mapped[11] = 0xff;
+        mapped[12..].copy_from_slice(&[192, 0, 2, 7]);
+        m[id + 4..id + 20].copy_from_slice(&mapped);
+        m[id + 20..id + 36].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        let mut out = Vec::new();
+        parse_messages(&m, &mut out).unwrap();
+        assert_eq!(out[0].local, "192.0.2.7:1000".parse().unwrap());
+        assert_eq!(out[0].remote, "[::1]:2000".parse().unwrap());
     }
 
     #[test]
