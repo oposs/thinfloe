@@ -4649,11 +4649,14 @@ mod tests {
             .filter(|(t, _)| t == name)
             .map(|(_, r)| *r)
             .min_by(|a, b| a.top().total_cmp(&b.top()))?;
+        // In two columns the nearest to the right of the name is the row's own.
         texts
             .iter()
-            .filter(|(t, r)| t == label && (r.center().y - row.center().y).abs() < 20.0)
+            .filter(|(t, r)| {
+                t == label && (r.center().y - row.center().y).abs() < 20.0 && r.center().x > row.center().x
+            })
             .map(|(_, r)| r.center())
-            .next()
+            .min_by(|a, b| a.x.total_cmp(&b.x))
     }
 
     /// The tick box of the row named `name`: left of the name.
@@ -4688,13 +4691,23 @@ mod tests {
         }
         assert_eq!(count("Up"), crate::status::ELEMENTS.len());
         assert_eq!(count("Down"), crate::status::ELEMENTS.len());
-        // The rows are in the order of the file.
-        let ys: Vec<f32> = crate::status::ELEMENTS
+        // The rows are in the order of the file: down the left column, then
+        // down the right one.
+        let rects: Vec<Rect> = crate::status::ELEMENTS
             .iter()
-            .map(|e| texts.iter().find(|(t, _)| t == e.name()).unwrap().1.top())
+            .map(|e| texts.iter().find(|(t, _)| t == e.name()).unwrap().1)
             .collect();
-        assert!(ys.windows(2).all(|w| w[0] < w[1]), "{ys:?}");
-        assert!(heading.top() > *ys.last().unwrap(), "the preview stands below the list");
+        let half = rects.len().div_ceil(2);
+        for col in [&rects[..half], &rects[half..]] {
+            assert!(col.windows(2).all(|w| w[0].top() < w[1].top()), "{col:?}");
+            assert!(col.iter().all(|r| r.left() == col[0].left()), "{col:?}");
+        }
+        assert!(rects[half].left() > rects[0].left(), "two columns at 1920");
+        assert_eq!(rects[half].top(), rects[0].top());
+        assert!(
+            heading.top() > rects.iter().map(|r| r.top()).fold(0.0, f32::max),
+            "the preview stands below the list"
+        );
     }
 
     fn keyboard_menu() -> Menu {
@@ -4956,6 +4969,23 @@ mod tests {
     }
 
     #[test]
+    fn at_1080p_the_taller_column_has_room_for_one_more_row() {
+        let menu = status_tab_menu();
+        let shapes = settings_shapes(&menu, 1920.0, 1080.0);
+        let texts = text_rects(&shapes);
+        let mut downs: Vec<Rect> = texts.iter().filter(|(t, _)| t == "Down").map(|(_, r)| *r).collect();
+        assert_eq!(downs.len(), crate::status::ELEMENTS.len());
+        downs.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        let first_column = downs.iter().filter(|r| r.left() == downs[0].left()).count();
+        assert_eq!(first_column, crate::status::ELEMENTS.len().div_ceil(2), "two columns");
+        let pitch = downs.iter().find(|r| r.top() > downs[0].top() + 1.0).unwrap().top() - downs[0].top();
+        // Everything the tab draws, the preview included, ends above the
+        // screen's bottom by one more row.
+        let lowest = texts.iter().map(|(_, r)| r.bottom()).fold(0.0, f32::max);
+        assert!(lowest + pitch + GAP < 1080.0, "{lowest} + {pitch} + {GAP}");
+    }
+
+    #[test]
     fn the_size_select_offers_only_the_sizes_of_its_element() {
         let menu = status_tab_menu();
         for e in crate::status::ELEMENTS {
@@ -5092,15 +5122,12 @@ mod tests {
         let mut menu = status_tab_menu();
         menu.set_battery(Vec::new(), Instant::now());
         menu.status_error = Some("disk full".into());
+        // Two columns at this width: the note is cut to its start.
         let shapes = settings_shapes(&menu, 1920.0, 2000.0);
         let texts = text_rects(&shapes);
-        let note = in_row(
-            &texts,
-            "Keyboard and mouse batteries",
-            "nothing to show on this machine",
-        );
+        let note = in_row(&texts, "Keyboard and mouse batteries", "no…");
         assert!(note.is_some(), "{texts:?}");
-        assert!(in_row(&texts, "Clock", "nothing to show on this machine").is_none());
+        assert!(in_row(&texts, "Clock", "no…").is_none());
         let colour = |want: &str| {
             shapes.iter().find_map(|c| match &c.shape {
                 egui::Shape::Text(t) if t.galley.text().contains(want) => Some(t.galley.job.sections[0].format.color),

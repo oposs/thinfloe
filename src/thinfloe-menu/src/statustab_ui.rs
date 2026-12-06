@@ -16,7 +16,12 @@ use shadcn_egui::components::select::{Select, SelectSize};
 use std::time::Instant;
 
 /// Above and below the content of a row.
-const ROW_PAD: i8 = 0;
+const ROW_PAD: i8 = 2;
+
+/// The narrowest a row can be (points): its tick box and name, the note
+/// that is cut when it must, the size select, Up and Down. Two columns of
+/// rows need twice this and the gap between them.
+pub const ROW_MIN_W: f32 = 430.0;
 
 /// Where the main screen puts the status area, for the preview.
 #[derive(Debug, Clone, Copy)]
@@ -45,9 +50,25 @@ pub fn status_tab(ui: &mut Ui, menu: &Menu, place: PreviewPlace, now: Instant) -
         |ui| {
             ui.spacing_mut().item_spacing.y = TILE_GAP;
             let mut event = None;
-            for row in &rows {
-                if let Some(e) = row_band(ui, row) {
-                    event = Some(e);
+            if ui.available_width() >= 2.0 * ROW_MIN_W + TILE_GAP {
+                // Two columns, read down the left one, then down the right.
+                let half = rows.len().div_ceil(2);
+                ui.spacing_mut().item_spacing.x = TILE_GAP;
+                ui.columns(2, |cols| {
+                    for (col, part) in cols.iter_mut().zip([&rows[..half], &rows[half..]]) {
+                        col.spacing_mut().item_spacing.y = TILE_GAP;
+                        for row in part {
+                            if let Some(e) = row_band(col, row) {
+                                event = Some(e);
+                            }
+                        }
+                    }
+                });
+            } else {
+                for row in &rows {
+                    if let Some(e) = row_band(ui, row) {
+                        event = Some(e);
+                    }
                 }
             }
             // The footer's gap belongs to the page.
@@ -117,9 +138,13 @@ fn row_band(ui: &mut Ui, row: &Row) -> Option<StatusEvent> {
                         event = Some(StatusEvent::Size(row.id.into(), size));
                     }
                     if let Some(note) = row.note {
+                        // Cut when the row is narrow: the whole note on hover.
                         ui.add(
-                            egui::Label::new(RichText::new(note.text()).color(t.palette().muted_foreground)).truncate(),
-                        );
+                            egui::Label::new(RichText::new(note.text()).color(t.palette().muted_foreground))
+                                .truncate()
+                                .sense(Sense::hover()),
+                        )
+                        .on_hover_text(note.text());
                     }
                 });
             });
