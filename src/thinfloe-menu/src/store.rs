@@ -19,7 +19,7 @@ const CONFIG_MODE: u32 = 0o600;
 pub const CONFIG_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Every generated file, in the order they are regenerated.
-const ALL_FILES: [&str; 8] = [
+const ALL_FILES: [&str; 9] = [
     "environment",
     "screen",
     "kanshi",
@@ -28,6 +28,7 @@ const ALL_FILES: [&str; 8] = [
     "time",
     "deskflow",
     "share",
+    "wireguard",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -735,6 +736,14 @@ mod tests {
         assert_eq!(o.store.cfg.keyboard.layout, "ch");
         let on_disk = parse(&fs::read_to_string(cdir(&d).config_toml()).unwrap()).unwrap();
         assert_eq!(on_disk.keyboard.layout, "ch");
+        let changed = o
+            .store
+            .update(Table::Wireguard, |c| c.wireguard.enabled = Some(false))
+            .unwrap();
+        assert_eq!(changed, ["wireguard"]);
+        assert_eq!(gen_text(&d, "wireguard").unwrap(), format!("{HEADER}\noff\n"));
+        assert_eq!(gen_text(&d, "wifi.yaml").unwrap(), staged);
+        assert!(gen_text(&d, "environment").unwrap().contains("XKB_DEFAULT_LAYOUT=ch"));
     }
 
     #[test]
