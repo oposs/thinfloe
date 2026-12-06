@@ -40,6 +40,12 @@ unsquashfs -d "$ROOT" -f "$SQSH" "${FILES[@]}" >/dev/null 2>&1
 
 [[ -x "$ROOT/usr/libexec/thinfloe/thinfloe-probe" ]] \
     || fail "/usr/libexec/thinfloe/thinfloe-probe is missing or not executable"
+U="$ROOT/etc/systemd/system/thinfloe-probe.service"
+if [[ ! -f "$U" ]] || [[ -L "$U" ]]; then
+    fail "/etc/systemd/system/thinfloe-probe.service is missing"
+elif ! grep -Fqx "ExecStart=/usr/libexec/thinfloe/thinfloe-probe" "$U"; then
+    fail "thinfloe-probe.service does not start /usr/libexec/thinfloe/thinfloe-probe"
+fi
 # systemctl enable makes an absolute link; do not follow it onto the host.
 L="$ROOT/etc/systemd/system/multi-user.target.wants/thinfloe-probe.service"
 if [[ ! -L "$L" ]]; then
@@ -56,7 +62,7 @@ done
 
 # One round in the build container: no network, a want file asking for vpn.
 if [[ -n "${TF_UBUNTU_IMAGE:-}" ]]; then
-    OUT=$(podman run --rm --network=none "$TF_UBUNTU_IMAGE" bash -c '
+    OUT=$(podman run --rm --log-driver=none --network=none "$TF_UBUNTU_IMAGE" bash -c '
         d=$(mktemp -d)
         echo vpn > "$d/want"
         TF_PROBE_WANT="$d/want" TF_PROBE_OUT="$d/probe" TF_PROBE_SYS="$d/sys" \

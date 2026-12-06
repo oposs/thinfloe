@@ -69,7 +69,10 @@ that file every 10 s and makes no `wg` call. While a fresh want file holds
 `vpn` or `all` it reads `wg show wg0 dump` and the interface counters once a
 second and writes the probe file. A round whose `wg show` and route read left
 less than 0.2 s of its second to wait for answers is not counted (no false
-loss). Without a want it removes the probe file.
+loss). A round that fails (a `wg` error, say) is logged and tried again
+within the second while the want stays. Without a want it removes the probe
+file. `thinfloe-probe --once`, which the image test runs, makes one round
+without pings: its probe file has no `ping` lines.
 The private key and the preshared keys of the dump are dropped in the
 parser; they never reach the probe file.
 
@@ -83,7 +86,8 @@ want file.
 service), the words `vpn` and `all`, one per line. Only the menu writes it, every
 10 s, and removes it when it ends. The service reads at most 256 bytes,
 opens it with `O_NOFOLLOW|O_NONBLOCK`, accepts a regular file only and
-ignores one with a modification time older than 30 s.
+ignores one with a modification time more than 30 s away from its clock, in
+the past or in the future.
 
 ### The probe file
 
@@ -108,12 +112,15 @@ means no such interface, and then there is no `peer` line.
 
 The service pings only what the want file asks for. `vpn` gives the VPN
 endpoint of each peer and the VPN DNS server; `all` adds the default
-gateway. The VPN DNS server is the first `DNS =` entry of
+gateway. Peers behind one address give one endpoint target.
+The VPN DNS server is the first `DNS =` entry of
 `/etc/wireguard/wg0.conf` that is an address inside a peer's
 `AllowedIPs`. Each second one echo goes to every target over a raw socket,
 and the round waits at most 1 s for the answers. The endpoint ping carries
 `SO_MARK` set to the interface's fwmark, so it leaves outside the tunnel
-even with `AllowedIPs = 0.0.0.0/0`.
+even with `AllowedIPs = 0.0.0.0/0`. The echo idents start at the service's
+pid, so another ping on the host keeps its own; a socket for a fwmark no
+target uses any more is closed.
 
 A `ping` line holds the round trip in microseconds (`-` when the echo was not
 answered), the echoes sent and answered since the target appeared, and

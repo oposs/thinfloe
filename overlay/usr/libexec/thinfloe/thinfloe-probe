@@ -13,6 +13,9 @@ Output lines, tab-separated (readers ignore unknown trailing fields and lines):
   peer<TAB>pubkey<TAB>endpoint or -<TAB>handshake_epoch or 0<TAB>rx_bytes<TAB>tx_bytes
   ping<TAB>gateway|vpn-endpoint|vpn-dns<TAB>address<TAB>rtt_us or -<TAB>sent<TAB>answered<TAB>answered_ever 0|1
 
+--once makes one round without pings (no ping lines) and exits; the tests
+of the image use it.
+
 Environment overrides (tests): TF_PROBE_OUT, TF_PROBE_WANT, TF_PROBE_WG,
 TF_PROBE_SYS, TF_PROBE_ROUTE, TF_PROBE_CONF. Notes: docs/notes/vpn-latency.md.
 """
@@ -58,14 +61,15 @@ def want_path():
 
 def read_want(path, now):
     """The words the menu wants measured; empty for anything but a fresh,
-    regular file (a link, a FIFO or a stale file counts as no want)."""
+    regular file (a link, a FIFO or a stale file counts as no want). A file
+    dated more than WANT_MAX_AGE into the future is stale too."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
         return set()
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or now - st.st_mtime > WANT_MAX_AGE:
+        if not stat.S_ISREG(st.st_mode) or abs(now - st.st_mtime) > WANT_MAX_AGE:
             return set()
         data = os.read(fd, WANT_MAX_BYTES)
     except OSError:
@@ -116,7 +120,8 @@ def default_gateway(route_text):
         if dest != 0 or mask != 0 or not flags & RTF_GATEWAY:
             continue
         if best is None or metric < best[0]:
-            best = (metric, socket.inet_ntoa(struct.pack("<I", gw)))
+            # /proc/net/route prints the address in host byte order.
+            best = (metric, socket.inet_ntoa(struct.pack("=I", gw)))
     return best[1] if best else None
 
 
@@ -159,14 +164,15 @@ def endpoint_host(endpoint):
 
 
 def targets(want, gateway, peers, dns, fwmark):
-    """What to ping: all = gateway, endpoints, DNS; vpn = endpoints and DNS."""
+    """What to ping: all = gateway, endpoints, DNS; vpn = endpoints and DNS.
+    Peers behind one address give one target."""
     out = []
     if "all" in want and gateway:
         out.append(Target("gateway", gateway, None))
     if want & {"vpn", "all"}:
         for p in peers:
             host = endpoint_host(p.get("endpoint"))
-            if host:
+            if host and not any(t.id == "vpn-endpoint" and t.address == host for t in out):
                 out.append(Target("vpn-endpoint", host, fwmark))
         if dns:
             out.append(Target("vpn-dns", dns, None))
@@ -190,13 +196,20 @@ def checksum(data):
 
 class Pinger:
     """One echo per target and round over raw sockets, one socket per
-    (family, mark). Tests give a socket factory and a select function."""
+    (family, mark). Tests give a socket factory and a select function.
+
+    A raw ICMP socket sees every echo reply of the host, so the idents start
+    at the pid (another ping keeps its own); each target keeps its ident
+    while it stays, a target that is gone gives its ident up, and a socket
+    whose (family, mark) no target uses any more is closed."""
 
     def __init__(self, factory=new_socket, select_fn=select.select):
         self.factory = factory
         self.select = select_fn
         self.socks = {}
         self.idents = {}
+        self.ident_base = os.getpid()
+        self.ident_next = 0
         self.seq = 0
         self.pending = {}  # (ident, seq) -> (key, family, sent_at)
 
@@ -210,12 +223,26 @@ class Pinger:
             self.socks[key] = s
         return self.socks[key]
 
+    def _ident(self, key):
+        if key not in self.idents:
+            self.ident_next += 1
+            self.idents[key] = (self.ident_base + self.ident_next) & 0xFFFF
+        return self.idents[key]
+
     def send_all(self, ts):
         self.seq = (self.seq + 1) & 0xFFFF
         self.pending = {}
+        keys = {(t.id, t.address) for t in ts}
+        self.idents = {k: v for k, v in self.idents.items() if k in keys}
+        used = {(ipaddress.ip_address(t.address).version, t.mark) for t in ts}
+        for key in [k for k in self.socks if k not in used]:
+            try:
+                self.socks.pop(key).close()
+            except OSError:
+                pass
         for t in ts:
             family = ipaddress.ip_address(t.address).version
-            ident = self.idents.setdefault((t.id, t.address), len(self.idents) + 1 & 0xFFFF)
+            ident = self._ident((t.id, t.address))
             kind = ICMP_ECHO if family == 4 else ICMP6_ECHO
             body = struct.pack("!BBHHH", kind, 0, 0, ident, self.seq) + b"thinfloe-probe"
             if family == 4:  # the kernel fills in the ICMPv6 checksum
@@ -242,7 +269,7 @@ class Pinger:
                 while True:
                     try:
                         data, addr = s.recvfrom(2048)
-                    except (OSError, IndexError):  # drained (a fake raises IndexError)
+                    except OSError:  # drained: EAGAIN on the non-blocking socket
                         break
                     self._take(data, addr, rtts)
         return rtts
@@ -382,7 +409,6 @@ def write_atomic(path, text):
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o644)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            fd = -1
             f.write(text)
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
@@ -435,20 +461,33 @@ def step(now, prober=None, deadline=None):
     return True
 
 
+def wanted_now():
+    try:
+        return bool(read_want(want_path(), time.time()))
+    except Exception:
+        return False
+
+
+def run_round(prober):
+    """One pass of the service loop; the seconds to sleep before the next."""
+    started = time.monotonic()
+    try:
+        wanted = step(time.time(), prober, started + ROUND_S)
+    except Exception as e:  # one bad round must not end the service
+        print(f"thinfloe-probe: {e}", file=sys.stderr, flush=True)
+        # A failed round the menu still wants is tried again within the second.
+        wanted = wanted_now()
+    # One sample a second: the answers' wait counts against the second.
+    return max(0.0, started + ROUND_S - time.monotonic()) if wanted else IDLE_EVERY
+
+
 def main(argv):
     if "--once" in argv[1:]:
         step(time.time())
         return 0
     prober = Prober()
     while True:
-        wanted = False
-        started = time.monotonic()
-        try:
-            wanted = step(time.time(), prober, started + ROUND_S)
-        except Exception as e:  # one bad round must not end the service
-            print(f"thinfloe-probe: {e}", file=sys.stderr, flush=True)
-        # One sample a second: the answers' wait counts against the second.
-        time.sleep(max(0.0, started + ROUND_S - time.monotonic()) if wanted else IDLE_EVERY)
+        time.sleep(run_round(prober))
 
 
 if __name__ == "__main__":

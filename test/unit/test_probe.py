@@ -11,6 +11,7 @@ import importlib.util
 import os
 import socket
 import stat
+import struct
 import sys
 import tempfile
 import time
@@ -45,6 +46,7 @@ def load_tool():
 
 
 pr = load_tool()
+
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -98,6 +100,11 @@ class ReadWantTests(Base):
         self.assertEqual(pr.read_want(self.want("vpn\n", age=31), self.NOW), set())
         self.assertEqual(pr.read_want(self.want("vpn\n", age=29), self.NOW), {"vpn"})
 
+    def test_a_want_from_the_future_is_stale_too(self):
+        # A clock set back must not keep the pings going for ever.
+        self.assertEqual(pr.read_want(self.want("vpn\n", age=-31), self.NOW), set())
+        self.assertEqual(pr.read_want(self.want("vpn\n", age=-29), self.NOW), {"vpn"})
+
     def test_symlink_ignored(self):
         real = self.want("vpn\n")
         link = self.dir / "link"
@@ -142,7 +149,7 @@ class ParseTests(Base):
         text = pr.render(1700000100, "up", fwmark, (1, 2, 3, 4), peers, [])
         self.assertEqual(text, (
             "time\t1700000100\n"
-            "wg\tup\t51820\t1\t2\t3\t4\n".replace("51820", str(0xCA6C)) +
+            "wg\tup\t51820\t1\t2\t3\t4\n" +  # fwmark 0xca6c is 51820
             f"peer\t{PEER1}\t192.0.2.1:51820\t1700000000\t1234\t5678\n"
             f"peer\t{PEER2}\t-\t0\t0\t0\n"))
 
@@ -197,10 +204,11 @@ class StepTests(Base):
         script.write_text("#!/bin/sh\nexit 1\n")
         script.chmod(0o755)
         out = self.dir / "probe"
+        out.write_text("old\n")
         with self.env(self.want("vpn\n"), self.make_sys(), str(script), str(out)):
             with self.assertRaises(Exception):
                 pr.step(1_000_000.0)
-        self.assertFalse(out.exists())
+        self.assertEqual(out.read_text(), "old\n")
 
 
 ROUTE = (
@@ -218,6 +226,7 @@ class FakeSock:
         self.opts = []
         self.sent = []
         self.queue = []
+        self.closed = False
         log.append(self)
 
     def setsockopt(self, level, opt, value):
@@ -231,18 +240,16 @@ class FakeSock:
         return len(data)
 
     def recvfrom(self, n):
+        if not self.queue:
+            raise BlockingIOError(11, "Resource temporarily unavailable")
         return self.queue.pop(0)
 
-    def fileno(self):
-        return id(self) & 0xFFFF
-
     def close(self):
-        pass
+        self.closed = True
 
 
 def echo_reply(sent_packet, family, src):
     """The answer to an echo request packet, as a raw socket delivers it."""
-    import struct
     ident, seq = struct.unpack("!HH", sent_packet[4:8])
     if family == 4:
         ip = bytes([0x45]) + bytes(19)
@@ -281,6 +288,11 @@ class RouteDnsTargetTests(unittest.TestCase):
             ("vpn-endpoint", "192.0.2.1", None), ("vpn-endpoint", "2001:db8::1", None)])
         self.assertEqual(pr.targets(set(), "192.168.1.1", peers, "10.8.0.1", None), [])
 
+    def test_two_peers_on_one_endpoint_are_one_target(self):
+        peers = [{"endpoint": "192.0.2.1:51820"}, {"endpoint": "192.0.2.1:51821"}]
+        ts = pr.targets({"vpn"}, None, peers, None, None)
+        self.assertEqual([(t.id, t.address) for t in ts], [("vpn-endpoint", "192.0.2.1")])
+
 
 class PingerTests(unittest.TestCase):
     def make(self):
@@ -316,6 +328,44 @@ class PingerTests(unittest.TestCase):
         rtts = pinger.collect(time.monotonic() + 1)
         self.assertEqual(set(rtts), {("gateway", "192.168.1.1")})
         self.assertGreaterEqual(rtts[("gateway", "192.168.1.1")], 0)
+
+    def test_idents_follow_the_targets_and_the_pid(self):
+        with mock.patch.object(pr.os, "getpid", return_value=0x4321):
+            pinger, log = self.make()
+        a = pr.Target("gateway", "192.168.1.1", None)
+        b = pr.Target("vpn-dns", "10.8.0.1", None)
+        pinger.send_all([a, b])
+        idents = [struct.unpack("!H", p[4:6])[0] for p, _ in log[0].sent]
+        self.assertEqual(idents, [0x4322, 0x4323])
+        pinger.send_all([b])
+        self.assertEqual(set(pinger.idents), {(b.id, b.address)})
+        pinger.send_all([a, b])
+        ident_a = struct.unpack("!H", log[0].sent[-2][0][4:6])[0]
+        self.assertNotIn(ident_a, (0x4322, 0x4323))
+
+    def test_a_socket_with_an_old_mark_is_closed(self):
+        pinger, log = self.make()
+        pinger.send_all([pr.Target("vpn-endpoint", "192.0.2.1", 1)])
+        pinger.send_all([pr.Target("vpn-endpoint", "192.0.2.1", 2)])
+        self.assertEqual(len(log), 2)
+        self.assertTrue(log[0].closed)
+        self.assertFalse(log[1].closed)
+        self.assertEqual(list(pinger.socks), [(4, 2)])
+
+    def test_collect_waits_no_longer_than_the_deadline(self):
+        waits = []
+        log = []
+
+        def select_fn(r, w, x, t):
+            waits.append(t)
+            return [], [], []
+        pinger = pr.Pinger(lambda family: FakeSock(family, log), select_fn=select_fn)
+        pinger.send_all([pr.Target("gateway", "192.168.1.1", None)])
+        self.assertEqual(pinger.collect(time.monotonic() - 0.1), {})
+        self.assertEqual(waits, [])
+        pinger.collect(time.monotonic() + 0.3)
+        self.assertEqual(len(waits), 1)
+        self.assertTrue(0 < waits[0] <= 0.3)
 
     def test_collect_ipv6(self):
         pinger, log = self.make()
@@ -372,6 +422,57 @@ class StepPingTests(Base):
         text = out.read_text()
         self.assertIn("ping\tgateway\t192.168.1.1\t-\t1\t0\t0\n", text)
         self.assertIn("ping\tvpn-endpoint\t192.0.2.1\t-\t1\t0\t0\n", text)
+
+
+class StepWantTests(Base):
+    def run_step(self, want, prober):
+        wg, _ = self.fake_wg()
+        route = self.dir / "route"
+        route.write_text(ROUTE)
+        if not hasattr(self, "sys_net"):
+            self.sys_net = self.make_sys()
+        with self.env(want, self.sys_net, wg, str(self.dir / "probe")), \
+                mock.patch.dict(os.environ, {"TF_PROBE_ROUTE": str(route),
+                                             "TF_PROBE_CONF": str(self.dir / "none")}):
+            return pr.step(1_000_000.0, prober=prober)
+
+    def prober(self, log):
+        return pr.Prober(pr.Pinger(lambda f: FakeSock(f, log),
+                                   select_fn=lambda r, w, x, t: ([], [], [])))
+
+    def test_vpn_alone_pings_no_gateway(self):
+        log = []
+        self.assertTrue(self.run_step(self.want("vpn\n"), self.prober(log)))
+        text = (self.dir / "probe").read_text()
+        self.assertNotIn("ping\tgateway", text)
+        self.assertIn("ping\tvpn-endpoint\t192.0.2.1\t", text)
+
+    def test_a_gone_want_resets_the_prober(self):
+        log = []
+        prober = self.prober(log)
+        self.assertTrue(self.run_step(self.want("all\n"), prober))
+        self.assertTrue(prober.counts.data)
+        self.assertFalse(self.run_step(str(self.dir / "nowant"), prober))
+        self.assertEqual(prober.counts.data, {})
+        self.assertEqual(prober.pinger.socks, {})
+        self.assertTrue(all(s.closed for s in log))
+        self.assertFalse((self.dir / "probe").exists())
+
+
+class LoopTests(Base):
+    def test_a_failed_round_that_is_wanted_is_retried_within_the_second(self):
+        script = self.dir / "wg"
+        script.write_text("#!/bin/sh\nexit 1\n")
+        script.chmod(0o755)
+        prober = pr.Prober(pr.Pinger(lambda f: FakeSock(f, []),
+                                     select_fn=lambda r, w, x, t: ([], [], [])))
+        want = self.dir / "want"
+        want.write_text("vpn\n")
+        with self.env(str(want), self.make_sys(), str(script), str(self.dir / "probe")), \
+                mock.patch("sys.stderr"):
+            self.assertLessEqual(pr.run_round(prober), pr.ROUND_S)
+            want.unlink()
+            self.assertEqual(pr.run_round(prober), pr.IDLE_EVERY)
 
 
 class SlowRoundTests(unittest.TestCase):
