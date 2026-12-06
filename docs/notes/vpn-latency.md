@@ -175,7 +175,7 @@ the status area: [status-area.md](status-area.md).
 `status/remote.rs`, id `remote`, sizes 1x2 and 2x1, source Remote, refresh
 1 s, hidden until added in Settings, Status. Rows: Session (the client, with
 `+N` for further connections), Server, Latency (round trip with its jitter),
-Down (with the session's peak), Up, Retrans (per second, in the warning
+Down (with the connection's peak), Up, Retrans (per second, in the warning
 colour for 10 s after a retransmission) and Via (`VPN` when the local
 address is the one of `wg0`). Without a session it shows `none`.
 
@@ -212,9 +212,11 @@ a ping, with the same legend and no jitter figure.
 
 ### Why no capacity
 
-The element shows the peak it saw, not a link capacity: the kernel knows what
-a connection did, not what the path could carry, and a measurement would
-need load the session did not ask for.
+The client cannot measure the line's spare capacity: the sender knows its
+congestion window, and for screen data the sender is the server. The element
+shows the throughput now and the connection's peak; the retransmits show when
+the link is at its limit. `tcpi_delivery_rate` measures only our sending side
+and is not shown.
 
 ## Tests and owner checks
 
@@ -226,4 +228,6 @@ need load the session did not ask for.
 - Owner checks on hardware: save a configuration from a real provider, switch
   on, see *connected* within a few seconds and traffic grow; switch off and
   see the interface gone; reboot with the switch off and see it stay off;
-  add the VPN element in Settings, Status and see it follow; start a ThinLinc or OxuLnk session from its tile, add Remote desktop and see the server, round trip and rates, and the Remote line in the Latency element.
+  add the VPN element in Settings, Status and see it follow; start a ThinLinc
+  or OxuLnk session from its tile, add Remote desktop and see the server,
+  round trip and rates, and the Remote line in the Latency element.
