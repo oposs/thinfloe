@@ -183,12 +183,7 @@ fn counts(remote: &SocketAddr) -> bool {
 impl Tracker {
     /// One reading. A socket gone from `socks` is forgotten, with its peak.
     pub fn push(&mut self, now: Instant, sessions: &[Session], socks: Vec<(Client, TcpSock)>, vpn_addrs: &[IpAddr]) {
-        self.sessions.clear();
-        for s in sessions {
-            if !self.sessions.contains(&s.client) {
-                self.sessions.push(s.client);
-            }
-        }
+        self.set_sessions(sessions);
         let mut old = std::mem::take(&mut self.socks);
         for (client, s) in socks.into_iter().filter(|(_, s)| counts(&s.remote)) {
             let prev = old.remove(&s.inode);
@@ -234,11 +229,31 @@ impl Tracker {
                 },
             );
         }
+        let sample = self.top().map_or(Sample::Gap, |t| Sample::Rtt(t.conn.rtt_us));
+        self.push_rtt(sample);
+    }
+
+    /// A second without a reading (the kernel query failed): the tracked
+    /// sockets, their peaks and counters stay, the series gets a gap.
+    pub fn miss(&mut self, sessions: &[Session]) {
+        self.set_sessions(sessions);
+        self.push_rtt(Sample::Gap);
+    }
+
+    fn set_sessions(&mut self, sessions: &[Session]) {
+        self.sessions.clear();
+        for s in sessions {
+            if !self.sessions.contains(&s.client) {
+                self.sessions.push(s.client);
+            }
+        }
+    }
+
+    fn push_rtt(&mut self, sample: Sample) {
         if self.sessions.is_empty() {
             self.rtt.clear();
             return;
         }
-        let sample = self.top().map_or(Sample::Gap, |t| Sample::Rtt(t.conn.rtt_us));
         self.rtt.push(sample);
         if self.rtt.len() > WINDOW {
             let extra = self.rtt.len() - WINDOW;
@@ -280,6 +295,7 @@ pub fn spawn(
     let shared = tracker.clone();
     std::thread::spawn(move || {
         let mut shown: (Vec<Client>, bool) = (Vec::new(), false);
+        let mut failing = false;
         loop {
             // The menu dropped its handle: nothing reads the result.
             if Arc::strong_count(&shared) == 1 {
@@ -294,7 +310,7 @@ pub fn spawn(
             };
             let now = Instant::now();
             let socks = if list.is_empty() {
-                Vec::new()
+                Ok(Vec::new())
             } else {
                 read_socks(&proc_dir, &list)
             };
@@ -309,7 +325,19 @@ pub fn spawn(
             };
             let snap = match shared.lock() {
                 Ok(mut t) => {
-                    t.push(now, &list, socks, &vpn);
+                    match socks {
+                        Ok(socks) => {
+                            failing = false;
+                            t.push(now, &list, socks, &vpn);
+                        }
+                        Err(e) => {
+                            // Keep what is tracked; say so once per failure run.
+                            if !std::mem::replace(&mut failing, true) {
+                                eprintln!("thinfloe-menu: remote sessions: socket query failed: {e}");
+                            }
+                            t.miss(&list);
+                        }
+                    }
                     t.snapshot()
                 }
                 Err(_) => return,
@@ -326,7 +354,7 @@ pub fn spawn(
 }
 
 /// The established sockets of the sessions' processes.
-fn read_socks(proc_dir: &Path, sessions: &[Session]) -> Vec<(Client, TcpSock)> {
+fn read_socks(proc_dir: &Path, sessions: &[Session]) -> Result<Vec<(Client, TcpSock)>, String> {
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
     let procs = processes(proc_dir, uid);
@@ -337,15 +365,14 @@ fn read_socks(proc_dir: &Path, sessions: &[Session]) -> Vec<(Client, TcpSock)> {
         }
     }
     if by_inode.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(all) = crate::sockdiag::dump() else {
-        return Vec::new();
-    };
-    all.into_iter()
+    let all = crate::sockdiag::dump().map_err(|e| e.to_string())?;
+    Ok(all
+        .into_iter()
         .filter(|s| counts(&s.remote))
         .filter_map(|s| Some((*by_inode.get(&s.inode)?, s)))
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
@@ -555,6 +582,38 @@ mod tests {
         assert_eq!(s.conns[0].client, Client::OxuLnk);
         assert_eq!(s.rtt.len(), WINDOW);
         assert_eq!(*s.rtt.last().unwrap(), Sample::Rtt(777));
+    }
+
+    #[test]
+    fn a_missed_reading_keeps_the_tracked_sockets() {
+        let t0 = Instant::now();
+        let mut t = Tracker::default();
+        let s = [tl(1)];
+        let (a, b) = ("192.0.2.5:40000", "203.0.113.9:443");
+        t.push(t0, &s, vec![(Client::ThinLinc, sock(1, a, b, 1000, 0, 0))], &[]);
+        t.push(
+            t0 + Duration::from_secs(1),
+            &s,
+            vec![(Client::ThinLinc, sock(1, a, b, 3000, 0, 0))],
+            &[],
+        );
+        t.miss(&s);
+        let snap = t.snapshot();
+        assert_eq!(snap.conns.len(), 1);
+        assert_eq!(snap.conns[0].peak_down_bps, 16000.0);
+        assert_eq!(snap.rtt.last(), Some(&Sample::Gap));
+        // The next good reading measures against the last one, not from zero.
+        t.push(
+            t0 + Duration::from_secs(3),
+            &s,
+            vec![(Client::ThinLinc, sock(1, a, b, 5000, 0, 0))],
+            &[],
+        );
+        let c = &t.snapshot().conns[0];
+        assert_eq!(c.down_bps, 8000.0);
+        assert_eq!(c.peak_down_bps, 16000.0);
+        t.miss(&[]);
+        assert!(t.snapshot().sessions.is_empty() && t.snapshot().rtt.is_empty());
     }
 
     #[test]
