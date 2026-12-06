@@ -37,6 +37,7 @@ WORDS = ("vpn", "all")
 IFACE = "wg0"
 IFF_UP = 0x1
 ROUND_S = 1.0
+MIN_COLLECT_S = 0.2  # less left after the send: the round is not counted
 SO_MARK = 36
 RTF_GATEWAY = 0x2
 ICMP_ECHO, ICMP_ECHO_REPLY = 8, 0
@@ -285,11 +286,13 @@ class Counts:
     def __init__(self):
         self.data = {}
 
-    def update(self, ts, rtts):
+    def update(self, ts, rtts, counted=True):
         keys = {(t.id, t.address) for t in ts}
         self.data = {k: v for k, v in self.data.items() if k in keys}
         for k in keys:
             c = self.data.setdefault(k, [0, 0, 0])
+            if not counted:
+                continue
             c[0] += 1
             if k in rtts:
                 c[1] += 1
@@ -322,8 +325,11 @@ class Prober:
 
     def round(self, ts, deadline):
         self.pinger.send_all(ts)
-        rtts = self.pinger.collect(deadline)
-        self.counts.update(ts, rtts)
+        # A slow wg show or route read can leave no time to wait for answers;
+        # such a round says nothing about loss, so it is not counted.
+        counted = deadline - time.monotonic() >= MIN_COLLECT_S
+        rtts = self.pinger.collect(deadline) if counted else {}
+        self.counts.update(ts, rtts, counted)
         return ping_lines(ts, rtts, self.counts)
 
 

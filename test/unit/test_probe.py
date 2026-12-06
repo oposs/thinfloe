@@ -374,6 +374,29 @@ class StepPingTests(Base):
         self.assertIn("ping\tvpn-endpoint\t192.0.2.1\t-\t1\t0\t0\n", text)
 
 
+class SlowRoundTests(unittest.TestCase):
+    def make(self):
+        log = []
+        return pr.Prober(pr.Pinger(lambda f: FakeSock(f, log),
+                                   select_fn=lambda r, w, x, t: ([], [], []))), log
+
+    def test_a_round_with_no_time_left_is_not_counted(self):
+        prober, _ = self.make()
+        t = pr.Target("vpn-endpoint", "192.0.2.1", None)
+        prober.round([t], time.monotonic() + 1)
+        self.assertEqual(prober.counts.get(t), (1, 0, 0))
+        # wg show and the route read used up the second: no loss is booked.
+        lines = prober.round([t], time.monotonic() - 0.5)
+        self.assertEqual(prober.counts.get(t), (1, 0, 0))
+        self.assertEqual(lines, [("vpn-endpoint", "192.0.2.1", "-", 1, 0, 0)])
+        # A target that is new in a skipped round starts at zero.
+        u = pr.Target("vpn-dns", "10.8.0.1", None)
+        lines = prober.round([t, u], time.monotonic() + 0.05)
+        self.assertEqual(prober.counts.get(u), (0, 0, 0))
+        prober.round([t, u], time.monotonic() + 1)
+        self.assertEqual(prober.counts.get(u), (1, 0, 0))
+
+
 class FileTests(unittest.TestCase):
     def test_file_is_executable(self):
         self.assertTrue(os.access(SCRIPT, os.X_OK))
