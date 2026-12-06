@@ -127,7 +127,11 @@ fn parse_one(p: &[u8]) -> Option<TcpSock> {
 
 /// Parses the netlink messages in `buf` and appends their sockets (at most
 /// 4096 in `out`). `Ok(true)` at `NLMSG_DONE`; `NLMSG_ERROR` and every
-/// bad length are `Err`.
+/// bad length are `Err`. Two things are ignored on purpose: the error
+/// code an `NLMSG_DONE` may carry (the sockets before it are good) and the
+/// `NLM_F_DUMP_INTR` flag of a dump the kernel's tables changed under; such
+/// a dump may miss or repeat a socket for this one reading, and the next
+/// reading a second later is a fresh dump.
 pub fn parse_messages(buf: &[u8], out: &mut Vec<TcpSock>) -> Result<bool, String> {
     parse_inner(buf, out).map_err(|e| match e {
         DiagErr::Errno(n) => format!("sock_diag answered with errno {n}"),
@@ -193,7 +197,17 @@ fn request(family: i32) -> [u8; REQ_LEN] {
     r
 }
 
-fn dump_family(fd: &OwnedFd, family: i32, out: &mut Vec<TcpSock>) -> io::Result<()> {
+/// Calls `f` again while it fails with EINTR (a signal during `recv`).
+fn retry_eintr(mut f: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
+    loop {
+        match f() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            r => return r,
+        }
+    }
+}
+
+fn dump_family(fd: &OwnedFd, family: i32, buf: &mut [u8], out: &mut Vec<TcpSock>) -> io::Result<()> {
     let req = request(family);
     // SAFETY: sockaddr_nl is plain data; all zero addresses the kernel.
     let mut to: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
@@ -212,15 +226,18 @@ fn dump_family(fd: &OwnedFd, family: i32, out: &mut Vec<TcpSock>) -> io::Result<
     if sent < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut buf = vec![0u8; RECV_BUF];
-    // Each datagram holds at least one message, so this bounds the loop.
+    // A dump of at most MAX_SOCKETS sockets ends well within this many
+    // datagrams; the bound only stops a kernel that never sends NLMSG_DONE.
     for _ in 0..(MAX_SOCKETS + 16) {
-        // SAFETY: `buf` is valid for `buf.len()` bytes.
-        let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_TRUNC) };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let n = n as usize;
+        let n = retry_eintr(|| {
+            // SAFETY: `buf` is valid for `buf.len()` bytes.
+            let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_TRUNC) };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        })?;
         if n > buf.len() {
             return Err(io::Error::other("sock_diag datagram too large"));
         }
@@ -278,11 +295,13 @@ pub fn dump() -> io::Result<Vec<TcpSock>> {
         return Err(io::Error::last_os_error());
     }
     let mut out = Vec::new();
+    // One receive buffer for both families.
+    let mut buf = vec![0u8; RECV_BUF];
     for family in [libc::AF_INET, libc::AF_INET6] {
         if out.len() >= MAX_SOCKETS {
             break;
         }
-        match dump_family(&fd, family, &mut out) {
+        match dump_family(&fd, family, &mut buf, &mut out) {
             Ok(()) => {}
             // A host without IPv6 (ipv6.disable=1) answers with an error.
             Err(e) if family == libc::AF_INET6 && ipv6_absent(&e) => {}
@@ -462,18 +481,66 @@ mod tests {
     }
 
     #[test]
+    fn an_ipv6_message_parses() {
+        let mut m = msg(1000, 2000, 9);
+        m[NLMSG_HDRLEN] = libc::AF_INET6 as u8;
+        let id = NLMSG_HDRLEN + 4;
+        let a: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let b: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        m[id + 4..id + 20].copy_from_slice(&a.octets());
+        m[id + 20..id + 36].copy_from_slice(&b.octets());
+        let mut out = Vec::new();
+        parse_messages(&m, &mut out).unwrap();
+        assert_eq!(out[0].local, "[2001:db8::1]:1000".parse().unwrap());
+        assert_eq!(out[0].remote, "[2001:db8::2]:2000".parse().unwrap());
+        assert_eq!((out[0].inode, out[0].rtt_us, out[0].bytes_received), (9, 1111, 5555));
+    }
+
+    #[test]
+    fn an_interrupted_recv_is_tried_again() {
+        let mut calls = 0;
+        let r = retry_eintr(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(io::Error::from_raw_os_error(libc::EINTR))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!((r.unwrap(), calls), (42, 3));
+        let r = retry_eintr(|| Err(io::Error::from_raw_os_error(libc::EAGAIN)));
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EAGAIN));
+    }
+
+    #[test]
     fn dump_finds_a_loopback_connection() {
+        use std::io::Read;
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-        let (_s, _) = l.accept().unwrap();
+        let (mut s, _) = l.accept().unwrap();
         c.write_all(&[7u8; 1000]).unwrap();
+        s.read_exact(&mut [0u8; 1000]).unwrap();
         let local = c.local_addr().unwrap();
         let remote = c.peer_addr().unwrap();
-        let all = dump().unwrap();
-        let hit = all
-            .iter()
-            .find(|s| s.local == local && s.remote == remote)
-            .expect("the connection is in the dump");
-        assert!(hit.inode > 0);
+        // The ack of the last byte may still be on its way.
+        let start = std::time::Instant::now();
+        loop {
+            let all = dump().unwrap();
+            let hit = all
+                .iter()
+                .find(|s| s.local == local && s.remote == remote)
+                .expect("the connection is in the dump")
+                .clone();
+            assert!(hit.inode > 0);
+            if hit.bytes_acked >= 1000 {
+                break;
+            }
+            assert!(
+                start.elapsed().as_secs() < 5,
+                "bytes_acked {} from tcp_info",
+                hit.bytes_acked
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }
