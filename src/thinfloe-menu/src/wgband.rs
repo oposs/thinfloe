@@ -238,10 +238,7 @@ impl WgBand {
             let seen = reading
                 .and_then(|r| {
                     let key = first_peer.map(|p| p.public_key.as_str());
-                    r.peers
-                        .iter()
-                        .find(|p| Some(p.public_key.as_str()) == key)
-                        .or(r.peers.first())
+                    r.peers.iter().find(|p| Some(p.public_key.as_str()) == key)
                 })
                 .and_then(|p| p.endpoint.clone())
                 .filter(|seen| *seen != written);
@@ -512,6 +509,10 @@ mod tests {
         // The endpoint as written stands alone when the probe agrees.
         let same = snapshot(1000, 950, "vpn.example:51820", [0, 0, 0, 0]);
         assert_eq!(row(&b.rows(Some(&same), 1000), "Endpoint"), Some("vpn.example:51820"));
+        // Another peer's address is never shown as this endpoint's.
+        let mut other = snapshot(1000, 950, "198.51.100.9:51820", [0, 0, 0, 0]);
+        other.reading.as_mut().unwrap().peers[0].public_key = "SOMEONEELSE".into();
+        assert_eq!(row(&b.rows(Some(&other), 1000), "Endpoint"), Some("vpn.example:51820"));
         // Errors: the non-zero counters only.
         let bad = snapshot(1000, 0, "203.0.113.7:51820", [3, 0, 0, 1]);
         let rows = b.rows(Some(&bad), 1000);

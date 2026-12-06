@@ -1536,9 +1536,11 @@ pub fn wg_load(paths: &Paths) -> Result<Option<String>, String> {
         .map_err(|_| "wg0.conf is not text".to_string())
 }
 
-/// Check `text` as root, then keep it as `wg0.conf` (mode 0600), store the
-/// first-shown switch when `store_enabled` is given and, when `apply`,
-/// install it and restart the tunnel.
+/// Check `text` as root, store the first-shown switch when `store_enabled`
+/// is given, then keep the text as `wg0.conf` (mode 0600) and, when
+/// `apply`, install it and restart the tunnel. The switch goes first: a
+/// `wg0.conf` without its stored switch would start the tunnel at the next
+/// boot although the band showed it off.
 pub fn wg_save(
     paths: &Paths,
     text: &str,
@@ -1559,14 +1561,14 @@ pub fn wg_save(
     // The root tool has read it by now; nothing else may.
     let _ = std::fs::remove_file(check);
     checked.map_err(WgFail::Refused)?;
-    let wg0 = lock(&paths.config).dir.wg0();
-    crate::atomic::write(&wg0, text.as_bytes(), 0o600)
-        .map_err(|e| WgFail::NotSaved(format!("wg0.conf cannot be written: {e}")))?;
     if let Some(on) = store_enabled {
         lock(&paths.config)
             .update(crate::generated::Table::Wireguard, |c| c.wireguard.enabled = Some(on))
-            .map_err(|e| WgFail::NotApplied(format!("The VPN switch cannot be saved: {e}")))?;
+            .map_err(|e| WgFail::NotSaved(format!("The VPN switch cannot be saved: {e}")))?;
     }
+    let wg0 = lock(&paths.config).dir.wg0();
+    crate::atomic::write(&wg0, text.as_bytes(), 0o600)
+        .map_err(|e| WgFail::NotSaved(format!("wg0.conf cannot be written: {e}")))?;
     if apply {
         network_json(paths, &["wg-apply", "on"], WG_APPLY_TIMEOUT, feed, |_| {}).map_err(WgFail::NotApplied)?;
     }
@@ -3047,7 +3049,6 @@ mod tests {
 
     #[test]
     fn wg_save_writes_nothing_when_the_check_fails() {
-        use std::os::unix::fs::PermissionsExt;
         let d = dir("wg-check-fails");
         let tool = r#"test "$(stat -c %a "$2")" = 600 || exit 3
 echo '{"result":"failed","reason":"Endpoint is not usable"}'; exit 1"#;
@@ -3064,9 +3065,21 @@ echo '{"result":"failed","reason":"Endpoint is not usable"}'; exit 1"#;
         assert_eq!(config_bytes(&p), before, "nothing stored");
         let log = fs::read_to_string(d.join("log")).unwrap();
         assert_eq!(log.lines().count(), 1, "no apply: {log}");
+        // The copy the tool read was private: the tool exits 3 otherwise,
+        // without the JSON line the reason above comes from.
         assert!(log.starts_with("wg-check "));
-        // The copy the tool read was private: the tool exits 3 otherwise.
-        assert!(fs::metadata(d.join("log")).unwrap().permissions().mode() != 0);
+    }
+
+    #[test]
+    fn wg_save_writes_nothing_when_the_switch_cannot_be_stored() {
+        let d = dir("wg-save-store-fails");
+        let mut p = wg_paths(&d, r#"echo '{"result":"ok","reason":""}'"#);
+        p.config = read_only_store(&d);
+        let feed = Arc::new(Feed::default());
+        let wg0 = lock(&p.config).dir.wg0();
+        let r = wg_save(&p, &wg_text(), Some(false), false, &feed);
+        assert!(matches!(r, Err(WgFail::NotSaved(_))), "{r:?}");
+        assert!(!wg0.exists(), "no wg0.conf without its switch");
     }
 
     #[test]
@@ -3144,6 +3157,8 @@ echo '{"result":"ok","reason":""}'"#;
         fs::write(&wg0, vec![b'#'; crate::wgconf::MAX_BYTES + 1]).unwrap();
         assert!(wg_load(&p).is_err());
         fs::remove_file(&wg0).unwrap();
+        // The link's target is a good file: only a refusal to follow fails.
+        fs::write(d.join("elsewhere"), wg_text()).unwrap();
         std::os::unix::fs::symlink(d.join("elsewhere"), &wg0).unwrap();
         assert!(wg_load(&p).is_err(), "a link is not followed");
     }

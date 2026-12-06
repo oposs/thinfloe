@@ -308,9 +308,13 @@ fn build_menu(marker: settings::RetryMarker, mode: OpenMode) -> Built {
     menu.network.time_mut().set_zones(thinfloe_menu::timecfg::read_zones());
     menu.network.time_mut().set_cfg(time_cfg);
     menu.network.share_mut().set_cfg(share_cfg);
-    menu.network
-        .wireguard_mut()
-        .set_loaded(jobs::wg_load(&paths).ok().flatten(), wireguard_cfg);
+    menu.network.wireguard_mut().set_loaded(
+        jobs::wg_load(&paths).unwrap_or_else(|e| {
+            eprintln!("thinfloe-menu: {e}");
+            None
+        }),
+        wireguard_cfg,
+    );
     menu.network.share_mut().set_host(thinfloe_menu::header::host_name());
     menu.keyboard = keyboard::KeyboardTab::new(keyboard_cfg, registry);
     menu.config_notes = config_notes;

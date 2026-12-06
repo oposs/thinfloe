@@ -6121,10 +6121,72 @@ mod tests {
         );
         let mut net = wg_net(Some(conf));
         net.event(NetEvent::Wireguard(WgEvent::OpenEdit), false);
-        let all = net_texts(&network_settings(net)).join("\n");
+        let menu = network_settings(net);
+        let all = net_texts(&menu).join("\n");
         assert!(all.contains("••••••"), "{all}");
         assert!(all.contains("Save") && all.contains("Cancel"), "{all}");
-        assert!(!all.contains(&WG_KEY[..12]), "{all}");
+        assert!(!all.contains(WG_KEY), "{all}");
+        for i in 0..=WG_KEY.len() - 8 {
+            assert!(!all.contains(&WG_KEY[i..i + 8]), "a piece of the key in {all}");
+        }
+        // The editor's text is monospace.
+        let shapes = settings_shapes(&menu, 1920.0, NET_SCREEN_H);
+        let mono = shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => {
+                t.galley.text().contains("••••••")
+                    && t.galley
+                        .job
+                        .sections
+                        .iter()
+                        .all(|s| s.format.font_id.family == egui::FontFamily::Monospace)
+            }
+            _ => false,
+        });
+        assert!(mono, "the editor text is not monospace");
+    }
+
+    /// The band's buttons and Escape report their events.
+    #[test]
+    fn the_wireguard_band_reports_its_events() {
+        use crate::network::NetEvent;
+        use crate::wgband::WgEvent;
+        let conf = format!(
+            "[Interface]\nPrivateKey = {WG_KEY}\nAddress = 10.8.0.2/24\n\n[Peer]\nPublicKey = {WG_PEER}\nEndpoint = vpn.example:51820\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        let ev = |e| Some(UiEvent::Settings(SettingsEvent::Network(NetEvent::Wireguard(e))));
+        let menu = network_settings(wg_net(Some(conf.clone())));
+        let (texts, _) = net_frames(&menu, vec![]);
+        let at = |label: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("{label}"))
+                .1
+        };
+        let (_, events) = net_frames(&menu, vec![click_at(at("Edit…").center())]);
+        assert_eq!(events, [ev(WgEvent::OpenEdit)]);
+        // The switch sits left of its label.
+        let tunnel = at("Tunnel");
+        let switch = egui::pos2(tunnel.left() - 20.0, tunnel.center().y);
+        let (_, events) = net_frames(&menu, vec![click_at(switch)]);
+        assert_eq!(events, [ev(WgEvent::Switch(false))]);
+        let mut net = wg_net(Some(conf));
+        net.event(NetEvent::Wireguard(WgEvent::OpenEdit), false);
+        let menu = network_settings(net);
+        let (texts, _) = net_frames(&menu, vec![]);
+        let at = |label: &str| {
+            texts
+                .iter()
+                .rfind(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("{label}"))
+                .1
+        };
+        let (_, events) = net_frames(&menu, vec![click_at(at("Save").center())]);
+        assert_eq!(events, [ev(WgEvent::Save)]);
+        let (_, events) = net_frames(&menu, vec![click_at(at("Cancel").center())]);
+        assert_eq!(events, [ev(WgEvent::CancelEdit)]);
+        let (_, events) = net_frames(&menu, vec![vec![key(egui::Key::Escape)]]);
+        assert_eq!(events, [ev(WgEvent::CancelEdit)]);
     }
 
     /// WiFi with other servers than the wired setting: the DNS band says

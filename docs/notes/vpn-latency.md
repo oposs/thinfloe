@@ -20,18 +20,19 @@ request that runs as a job (`jobs::wg_save`, `jobs::wg_switch`).
 - With one: the switch, *Edit* and the rows State, Address, Endpoint,
   Handshake, Traffic and, when a counter is above zero, Errors. The Endpoint
   row shows the address as written, and the resolved one in brackets when the
-  probe saw another.
+  probe saw that peer at another address (never another peer's address).
 - The editor shows the file with every `PrivateKey` and `PresharedKey`
   value replaced by `••••••` (six U+2022). On save a mask is replaced by the
   saved key again; a preshared key is matched by the peer's public key, so
   peers can be reordered. A mask with no saved key is refused. A key is 44
   characters of base64 (32 bytes). The file may be up to 64 KiB.
 - Save: the menu writes the text to `$XDG_RUNTIME_DIR/thinfloe-wg-check.conf`
-  (0600) and runs `thinfloe-network wg-check`, removes the check copy, then
-  writes `wg0.conf`. The first save also stores the switch as shown. When the
-  switch is on, `wg-apply on` follows.
-- A refused check or an unwritten file keeps the text in the editor with the
-  reason. A file that was written but not installed closes the editor and
+  (0600) and runs `thinfloe-network wg-check`, removes the check copy,
+  stores the switch as shown on the first save, then writes `wg0.conf`. When
+  the switch is on, `wg-apply on` follows.
+- A refused check, a switch that cannot be stored or an unwritten file keeps
+  the text in the editor with the reason (no `wg0.conf` is written without
+  its switch, which would start the tunnel at the next boot). A file that was written but not installed closes the editor and
   shows the reason in the band. A switch that was not written goes back; one
   that was written but not applied stays and shows the reason.
 
