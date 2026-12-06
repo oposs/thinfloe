@@ -211,12 +211,12 @@ pub struct App {
 
 /// Starts a sampler thread with its `on` flag and returns its shared copy.
 type Spawn<T> = Box<dyn FnMut(Arc<AtomicBool>) -> Arc<Mutex<T>>>;
-/// Starts the VPN probe sampler with what is wanted of it and returns its
-/// readings.
 /// Starts the remote desktop sampler with the sessions to look at and its
 /// `on` flag and returns its tracker.
 type SpawnRemote =
     Box<dyn FnMut(Arc<Mutex<Vec<crate::remote::Session>>>, Arc<AtomicBool>) -> Arc<Mutex<crate::remote::Tracker>>>;
+/// Starts the VPN probe sampler with what is wanted of it and returns its
+/// readings.
 type SpawnProbe = Box<dyn FnMut(Arc<Mutex<crate::probe::Want>>) -> Arc<Mutex<crate::probe::Series>>>;
 /// Starts the public IP lookup with what is wanted of it and returns its
 /// last answer.
@@ -294,7 +294,7 @@ impl Samplers {
         self
     }
 
-    /// The sessions the tracker looks at; the lock is taken only on a change.
+    /// The sessions the tracker looks at; the shared list is written only on a change.
     fn set_remote_sessions(&self, sessions: Vec<crate::remote::Session>) {
         let mut now = self.remote_sessions.lock().unwrap_or_else(|e| e.into_inner());
         if *now != sessions {

@@ -67,7 +67,9 @@ off the file is still installed, so *on* later needs no reboot.
 It has no `Before=`. It is idle unless the menu's want file asks: it looks at
 that file every 10 s and makes no `wg` call. While a fresh want file holds
 `vpn` or `all` it reads `wg show wg0 dump` and the interface counters once a
-second and writes the probe file. Without a want it removes the probe file.
+second and writes the probe file. A round whose `wg show` and route read left
+less than 0.2 s of its second to wait for answers is not counted (no false
+loss). Without a want it removes the probe file.
 The private key and the preshared keys of the dump are dropped in the
 parser; they never reach the probe file.
 
@@ -125,7 +127,7 @@ How the menu words a target (`probe::ping_text`):
 | `4.2 ms`, `41 ms`, `41 ms 2 %` | it answers; the loss over the last five minutes only above 0 |
 | `waiting` (muted) | it has not answered yet and has had fewer than 10 sends |
 | `no answer` (muted) | it never answered in 10 or more sends |
-| `no data` (muted) | the newest reading does not list it |
+| `no data` (muted) | the newest reading does not list it, or it is older than 5 s (each second since adds a gap to the chart) |
 | `lost` (warning) | it has answered before and the last second went unanswered |
 
 Loss is never shown for a target that never answered: a server that drops
@@ -173,9 +175,9 @@ the status area: [status-area.md](status-area.md).
 ## The Remote desktop status element
 
 `status/remote.rs`, id `remote`, sizes 1x2 and 2x1, source Remote, refresh
-1 s, hidden until added in Settings, Status. Rows: Session (the client, with
+1 s, hidden until added in Settings, Status. Rows: Session (the client of the shown connection, else of the first session, with
 `+N` for further connections), Server, Latency (round trip with its jitter),
-Down (with the connection's peak), Up, Retrans (per second, in the warning
+Down (bytes per second, with the connection's peak), Up, Retrans (per second, in the warning
 colour for 10 s after a retransmission) and Via (`VPN` when the local
 address is the one of `wg0`). Without a session it shows `none`.
 
@@ -192,7 +194,7 @@ loopback peers are left out. Nothing else on the machine is looked at.
 `sockdiag.rs` asks the kernel over a netlink `sock_diag` socket for the
 established TCP sockets with their `tcp_info`: round trip and its variance,
 bytes received and acknowledged, retransmissions. The rates are the change
-between two readings a second apart; the peak is kept per socket until it
+in bytes between two readings a second apart, shown as `MB/s`; the peak is kept per socket until it
 closes. An IPv4-mapped IPv6 address is shown as IPv4. A host without IPv6 is
 fine. A failed query keeps the last values and leaves a gap in the line; the
 menu logs it once per run of failures.

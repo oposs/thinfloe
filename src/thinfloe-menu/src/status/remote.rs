@@ -19,7 +19,11 @@ const SIZES: &[Size] = &[Size { w: 1, h: 2 }, Size { w: 2, h: 1 }];
 /// A byte rate as `4.2 MB/s`: the three digits of `netstat::bytes` without
 /// trailing zeros.
 fn rate_text(bytes_s: f64) -> String {
-    let t = crate::netstat::bytes(if bytes_s.is_finite() { bytes_s.max(0.0) as u64 } else { 0 });
+    let t = crate::netstat::bytes(if bytes_s.is_finite() {
+        bytes_s.max(0.0) as u64
+    } else {
+        0
+    });
     let (num, unit) = t.split_once(' ').unwrap_or((&t, ""));
     let num = if num.contains('.') {
         num.trim_end_matches('0').trim_end_matches('.')
