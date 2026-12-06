@@ -140,9 +140,9 @@ pub struct Conn {
     pub remote: SocketAddr,
     pub rtt_us: u32,
     pub rttvar_us: u32,
-    pub down_bps: f64,
-    pub up_bps: f64,
-    pub peak_down_bps: f64,
+    pub down_bytes_s: f64,
+    pub up_bytes_s: f64,
+    pub peak_down_bytes_s: f64,
     pub retrans_per_s: f64,
     pub retrans_warn: bool,
     pub via_vpn: bool,
@@ -193,8 +193,8 @@ impl Tracker {
                 grew = p.grew;
                 let dt = now.saturating_duration_since(p.at).as_secs_f64();
                 if dt > 0.0 {
-                    down = s.bytes_received.saturating_sub(p.rx) as f64 * 8.0 / dt;
-                    up = s.bytes_acked.saturating_sub(p.acked) as f64 * 8.0 / dt;
+                    down = s.bytes_received.saturating_sub(p.rx) as f64 / dt;
+                    up = s.bytes_acked.saturating_sub(p.acked) as f64 / dt;
                     let more = s.total_retrans.saturating_sub(p.retrans);
                     rps = more as f64 / dt;
                     if more > 0 {
@@ -218,9 +218,9 @@ impl Tracker {
                         remote: s.remote,
                         rtt_us: s.rtt_us,
                         rttvar_us: s.rttvar_us,
-                        down_bps: down,
-                        up_bps: up,
-                        peak_down_bps: peak,
+                        down_bytes_s: down,
+                        up_bytes_s: up,
+                        peak_down_bytes_s: peak,
                         retrans_per_s: rps,
                         retrans_warn: warn,
                         via_vpn: vpn_addrs.contains(&s.local.ip()),
@@ -485,7 +485,7 @@ mod tests {
         t.push(t0, &s, vec![(Client::ThinLinc, sock(1, a, b, 1000, 500, 0))], &[]);
         let c = &t.snapshot().conns[0];
         assert_eq!(
-            (c.down_bps, c.up_bps, c.retrans_per_s, c.retrans_warn),
+            (c.down_bytes_s, c.up_bytes_s, c.retrans_per_s, c.retrans_warn),
             (0.0, 0.0, 0.0, false)
         );
         t.push(
@@ -495,11 +495,11 @@ mod tests {
             &[],
         );
         let c = &t.snapshot().conns[0];
-        assert_eq!(c.down_bps, 16000.0);
-        assert_eq!(c.up_bps, 1600.0);
+        assert_eq!(c.down_bytes_s, 2000.0);
+        assert_eq!(c.up_bytes_s, 200.0);
         assert_eq!(c.retrans_per_s, 2.0);
         assert!(c.retrans_warn);
-        assert_eq!(c.peak_down_bps, 16000.0);
+        assert_eq!(c.peak_down_bytes_s, 2000.0);
         t.push(
             t0 + Duration::from_secs(12),
             &s,
@@ -507,8 +507,8 @@ mod tests {
             &[],
         );
         let c = &t.snapshot().conns[0];
-        assert_eq!((c.down_bps, c.retrans_per_s, c.retrans_warn), (0.0, 0.0, false));
-        assert_eq!(c.peak_down_bps, 16000.0);
+        assert_eq!((c.down_bytes_s, c.retrans_per_s, c.retrans_warn), (0.0, 0.0, false));
+        assert_eq!(c.peak_down_bytes_s, 2000.0);
         assert_eq!(c.bytes_received, 3000);
         // A socket that is gone is forgotten; a new one starts its peak anew.
         t.push(t0 + Duration::from_secs(13), &s, Vec::new(), &[]);
@@ -519,7 +519,7 @@ mod tests {
             vec![(Client::ThinLinc, sock(1, a, b, 100, 0, 0))],
             &[],
         );
-        assert_eq!(t.snapshot().conns[0].peak_down_bps, 0.0);
+        assert_eq!(t.snapshot().conns[0].peak_down_bytes_s, 0.0);
     }
 
     #[test]
@@ -600,7 +600,7 @@ mod tests {
         t.miss(&s);
         let snap = t.snapshot();
         assert_eq!(snap.conns.len(), 1);
-        assert_eq!(snap.conns[0].peak_down_bps, 16000.0);
+        assert_eq!(snap.conns[0].peak_down_bytes_s, 2000.0);
         assert_eq!(snap.rtt.last(), Some(&Sample::Gap));
         // The next good reading measures against the last one, not from zero.
         t.push(
@@ -610,8 +610,8 @@ mod tests {
             &[],
         );
         let c = &t.snapshot().conns[0];
-        assert_eq!(c.down_bps, 8000.0);
-        assert_eq!(c.peak_down_bps, 16000.0);
+        assert_eq!(c.down_bytes_s, 1000.0);
+        assert_eq!(c.peak_down_bytes_s, 2000.0);
         t.miss(&[]);
         assert!(t.snapshot().sessions.is_empty() && t.snapshot().rtt.is_empty());
     }

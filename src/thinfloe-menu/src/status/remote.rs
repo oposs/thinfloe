@@ -18,8 +18,8 @@ const SIZES: &[Size] = &[Size { w: 1, h: 2 }, Size { w: 2, h: 1 }];
 
 /// A byte rate as `4.2 MB/s`: the three digits of `netstat::bytes` without
 /// trailing zeros.
-fn rate_text(bps: f64) -> String {
-    let t = crate::netstat::bytes(if bps.is_finite() { bps.max(0.0) as u64 } else { 0 });
+fn rate_text(bytes_s: f64) -> String {
+    let t = crate::netstat::bytes(if bytes_s.is_finite() { bytes_s.max(0.0) as u64 } else { 0 });
     let (num, unit) = t.split_once(' ').unwrap_or((&t, ""));
     let num = if num.contains('.') {
         num.trim_end_matches('0').trim_end_matches('.')
@@ -52,11 +52,12 @@ pub fn rows(snap: Option<&remote::Snapshot>) -> Vec<Row> {
         drop,
         right,
     };
+    // The shown connection names the client; before it exists, the first session.
     let Some(first) = snap.and_then(|s| {
-        s.sessions
+        s.conns
             .first()
-            .copied()
-            .or_else(|| s.conns.first().map(|c| c.client))
+            .map(|c| c.client)
+            .or_else(|| s.sessions.first().copied())
     }) else {
         return vec![Row {
             label: "Session",
@@ -91,12 +92,12 @@ pub fn rows(snap: Option<&remote::Snapshot>) -> Vec<Row> {
     out.push(row("Latency", latency_text(c), Tone::Normal, 1, false));
     out.push(row(
         "Down",
-        format!("{}, peak {}", rate_text(c.down_bps), rate_text(c.peak_down_bps)),
+        format!("{}, peak {}", rate_text(c.down_bytes_s), rate_text(c.peak_down_bytes_s)),
         Tone::Normal,
         1,
         true,
     ));
-    out.push(row("Up", rate_text(c.up_bps), Tone::Normal, 3, true));
+    out.push(row("Up", rate_text(c.up_bytes_s), Tone::Normal, 3, true));
     let tone = if c.retrans_warn { Tone::Warn } else { Tone::Normal };
     out.push(row("Retrans", per_s(c.retrans_per_s), tone, 3, true));
     if c.via_vpn {
@@ -162,9 +163,9 @@ mod tests {
             remote: "203.0.113.9:22".parse().unwrap(),
             rtt_us: 23_000,
             rttvar_us: 4_000,
-            down_bps: 4_200_000.0,
-            up_bps: 120_000.0,
-            peak_down_bps: 11_000_000.0,
+            down_bytes_s: 4_200_000.0,
+            up_bytes_s: 120_000.0,
+            peak_down_bytes_s: 11_000_000.0,
             retrans_per_s: 0.0,
             retrans_warn: false,
             via_vpn: false,
@@ -278,5 +279,51 @@ mod tests {
         let r = rows(Some(&s));
         let t = r.iter().find(|x| x.label == "Retrans").unwrap();
         assert_eq!(t.runs[0].tone, Tone::Normal);
+    }
+
+    #[test]
+    fn a_received_megabyte_count_reads_as_bytes_per_second() {
+        use crate::sockdiag::TcpSock;
+        use std::time::Duration;
+        let t0 = Instant::now();
+        let mut t = crate::remote::Tracker::default();
+        let s = [crate::remote::Session {
+            client: Client::ThinLinc,
+            pgid: 1,
+        }];
+        let sock = |rx: u64| {
+            (
+                Client::ThinLinc,
+                TcpSock {
+                    inode: 1,
+                    local: "192.0.2.5:40000".parse().unwrap(),
+                    remote: "203.0.113.9:443".parse().unwrap(),
+                    rtt_us: 20_000,
+                    rttvar_us: 3_000,
+                    total_retrans: 0,
+                    bytes_received: rx,
+                    bytes_acked: 0,
+                },
+            )
+        };
+        t.push(t0, &s, vec![sock(1_000)], &[]);
+        t.push(t0 + Duration::from_secs(1), &s, vec![sock(1_000 + 4_200_000)], &[]);
+        let snap = t.snapshot();
+        let r = rows(Some(&snap));
+        let down = r.iter().find(|x| x.label == "Down").unwrap();
+        assert_eq!(text_of(down), "4.2 MB/s, peak 4.2 MB/s");
+    }
+
+    #[test]
+    fn the_session_is_named_from_the_shown_connection() {
+        let mut c = conn();
+        c.client = Client::OxuLnk;
+        let s = remote::Snapshot {
+            sessions: vec![Client::ThinLinc, Client::OxuLnk],
+            conns: vec![c],
+            rtt: vec![],
+        };
+        let r = rows(Some(&s));
+        assert_eq!(text_of(&r[0]), Client::OxuLnk.name());
     }
 }
