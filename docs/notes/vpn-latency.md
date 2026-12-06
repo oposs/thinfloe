@@ -125,10 +125,12 @@ target uses any more is closed.
 
 A `ping` line holds the round trip in microseconds (`-` when the echo was not
 answered), the echoes sent and answered since the target appeared, and
-`answered_ever` (1 once it has answered). A target missing from a round is
-forgotten, and its counters start again when it returns.
+`answered_ever` (1 once it has answered). The service forgets a target
+missing from a round, and its counters start again when it returns; the
+menu keeps a gone target's history for the 300 s of its window.
 
-How the menu words a target (`probe::ping_text`):
+How the menu words a target (`probe::ping_text`); the first that applies
+wins, in the order `no answer`, `no data`, `waiting`, `lost`, then the time:
 
 | shown | when |
 |---|---|
@@ -152,7 +154,8 @@ short mark at the top edge; a target that never answered has no line. The
 legend carries each target's colour and its `ping_text`; it stands below the
 graph in 2x2 and beside it in 3x1, and 2x1 shows only the newest values. While
 the element is shown the menu asks the probe for `all`; the VPN element and
-the Network tab ask for `vpn`. The VPN element and the WireGuard band show
+the Network tab ask for `vpn`. A window covering the menu does not stop the
+probe: the history matters most while a remote session runs in front. The VPN element and the WireGuard band show
 the same readings as the rows Inside (the VPN DNS server) and Outside (the VPN
 endpoint).
 
