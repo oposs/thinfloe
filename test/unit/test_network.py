@@ -645,6 +645,30 @@ class WireguardTests(Env):
         self.assertEqual((rc, json.loads(out)["result"]), (0, "ok"))
         self.assertEqual(self.calls_of("systemctl"), ["systemctl stop wg-quick@wg0"])
 
+    def test_wg_apply_off_stops_even_when_the_saved_conf_is_unreadable(self):
+        target = self.dir / "target.conf"
+        target.write_text(self.CONF)
+        stop = ["systemctl stop wg-quick@wg0"]
+        (self.cfg / "wg0.conf").symlink_to(target)
+        rc, out, _ = self.run_main("wg-apply", "off")
+        self.assertEqual((rc, json.loads(out)), (0, {"result": "ok", "reason": ""}))
+        self.assertEqual(self.calls_of("systemctl"), stop)
+        (self.cfg / "wg0.conf").unlink()
+        (self.cfg / "wg0.conf").write_text("x" * (64 * 1024 + 1))
+        self.calls.write_text("")
+        rc, out, _ = self.run_main("wg-apply", "off")
+        self.assertEqual((rc, json.loads(out)["result"]), (0, "ok"))
+        self.assertEqual(self.calls_of("systemctl"), stop)
+        (self.cfg / "wg0.conf").write_text(self.CONF)
+        moved = self.dir / "moved"
+        self.cfg.rename(moved)
+        self.cfg.symlink_to(moved)
+        self.calls.write_text("")
+        rc, out, _ = self.run_main("wg-apply", "off")
+        self.assertEqual((rc, json.loads(out)["result"]), (0, "ok"))
+        self.assertEqual(self.calls_of("systemctl"), stop)
+        self.assertFalse(self.etc_wg.exists())
+
     def test_wg_apply_on_without_conf_fails(self):
         rc, out, _ = self.run_main("wg-apply", "on")
         self.assertEqual(rc, 1)

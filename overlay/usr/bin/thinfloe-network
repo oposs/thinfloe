@@ -705,16 +705,22 @@ def wg_apply(state: str) -> dict:
     except OSError as e:
         raise NetworkError("cannot take the lock: %s" % (e.strerror or e))
     try:
-        path = home_dir()
-        for part in (".config", "thinfloe"):
-            path = os.path.join(path, part)
-            if os.path.islink(path):
-                raise NetworkError("%s is a link" % part)
-        conf = read_home_file(os.path.join(path, "wg0.conf"))
-        if conf is None and state == "on":
-            raise NetworkError("No WireGuard configuration saved")
-        if conf is not None:
-            install_wg_conf(conf)
+        try:
+            path = home_dir()
+            for part in (".config", "thinfloe"):
+                path = os.path.join(path, part)
+                if os.path.islink(path):
+                    raise NetworkError("%s is a link" % part)
+            conf = read_home_file(os.path.join(path, "wg0.conf"))
+            if conf is None and state == "on":
+                raise NetworkError("No WireGuard configuration saved")
+            if conf is not None:
+                install_wg_conf(conf)
+        except NetworkError as e:
+            # Switching off must stop the tunnel whatever the saved file is.
+            if state == "on":
+                raise
+            log("wg-apply off: not installing wg0.conf: %s" % e)
         verb = "restart" if state == "on" else "stop"
         try:
             rc, _, err = run([SYSTEMCTL, verb, "wg-quick@wg0"], WG_APPLY_TIMEOUT)
