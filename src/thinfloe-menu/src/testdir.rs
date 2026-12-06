@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// the inode stays the same. So a child process copies the file to a new
 /// inode, which no descriptor of this process ever had open for writing,
 /// and renames it over the old one.
+// main.rs compiles this file again for the bin's tests, which run no program.
+#[allow(dead_code)]
 pub fn settle_executable(path: &Path) {
     let tmp = path.with_extension("settle-tmp");
     let ok = std::process::Command::new("/bin/sh")
