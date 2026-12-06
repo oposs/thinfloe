@@ -561,6 +561,16 @@ mod tests {
         assert_eq!(row(&rows, "Outside"), Some("no answer"));
         let tone = |l: &str| rows.iter().find(|r| r.0 == l).map(|r| r.2);
         assert_eq!(tone("Outside"), Some(Tone::Muted));
+        // The targets vanish: muted, no live time.
+        s.push(Reading {
+            time: 1001,
+            wg: snap.reading.as_ref().unwrap().wg.clone(),
+            peers: vec![],
+            pings: vec![],
+        });
+        let gone = s.snapshot();
+        let rows = b.rows(Some(&gone), 1001);
+        assert_eq!(row(&rows, "Inside"), Some("no data"));
         // None without a ping target.
         let none = snapshot(1000, 950, "203.0.113.7:51820", [0; 4]);
         let rows = b.rows(Some(&none), 1000);

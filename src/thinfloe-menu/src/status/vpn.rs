@@ -245,23 +245,32 @@ mod tests {
         ];
         series.push(r);
         let s = series.snapshot();
-        let rows = rows(Some(&s), setup(), NOW);
+        let shown = rows(Some(&s), setup(), NOW);
         assert_eq!(
-            labels(&rows),
+            labels(&shown),
             ["VPN", "Endpoint", "Handshake", "Traffic", "Inside", "Outside"]
         );
-        let inside = &rows[4];
+        let inside = &shown[4];
         assert_eq!(
             (text_of(inside).as_str(), inside.drop, inside.right),
             ("41 ms", 1, true)
         );
         assert_eq!(inside.runs[0].tone, Tone::Normal);
-        let outside = &rows[5];
+        let outside = &shown[5];
         assert_eq!(
             (text_of(outside).as_str(), outside.drop, outside.right),
             ("no answer", 3, true)
         );
         assert_eq!(outside.runs[0].tone, Tone::Muted);
+        // The targets vanish from the next reading: no live-looking time.
+        let mut r = s.reading.clone().unwrap();
+        r.time += 1;
+        r.pings.clear();
+        series.push(r);
+        let s = series.snapshot();
+        let gone = rows(Some(&s), setup(), NOW);
+        assert_eq!(text_of(&gone[4]), "no data");
+        assert_eq!(gone[4].runs[0].tone, Tone::Muted);
     }
 
     #[test]

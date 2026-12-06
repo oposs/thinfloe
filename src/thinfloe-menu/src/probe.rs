@@ -317,6 +317,11 @@ pub struct TargetStat {
     pub loss_pct: Option<f32>,
     /// Never answered although `NO_ANSWER_AFTER` pings went out.
     pub no_answer: bool,
+    /// The target has answered at least once (a target that never did has
+    /// no loss figure).
+    pub answered_ever: bool,
+    /// The newest reading lists the target; `false` for one that has gone.
+    pub present: bool,
 }
 
 /// What `Series` keeps per target.
@@ -378,7 +383,7 @@ impl TargetState {
         self.last_seen = time;
     }
 
-    fn stat(&self, kind: TargetKind, address: &str) -> TargetStat {
+    fn stat(&self, kind: TargetKind, address: &str, now: u64) -> TargetStat {
         let (sent, answered) = self
             .window
             .iter()
@@ -388,8 +393,10 @@ impl TargetState {
             address: address.to_string(),
             samples: self.window.iter().map(|x| x.0).collect(),
             last_rtt_us: self.last_rtt,
-            loss_pct: (sent > 0).then(|| (1.0 - answered as f32 / sent as f32) * 100.0),
+            loss_pct: (sent > 0 && self.answered_ever).then(|| (1.0 - answered as f32 / sent as f32) * 100.0),
             no_answer: !self.answered_ever && self.sent >= NO_ANSWER_AFTER,
+            answered_ever: self.answered_ever,
+            present: self.last_seen == now,
         }
     }
 }
@@ -410,6 +417,13 @@ pub fn ms_text(us: u32) -> String {
 pub fn ping_text(s: &TargetStat) -> (String, Tone) {
     if s.no_answer {
         return ("no answer".into(), Tone::Muted);
+    }
+    if !s.present {
+        return ("no data".into(), Tone::Muted);
+    }
+    if !s.answered_ever {
+        // Below NO_ANSWER_AFTER sends: not loss, not yet "no answer".
+        return ("waiting".into(), Tone::Muted);
     }
     if s.samples.last() == Some(&Sample::Lost) {
         return ("lost".into(), Tone::Warn);
@@ -452,7 +466,7 @@ impl Series {
         }
         self.sample(&r);
         self.last = Snapshot {
-            targets: self.targets.iter().map(|((k, a), t)| t.stat(*k, a)).collect(),
+            targets: self.targets.iter().map(|((k, a), t)| t.stat(*k, a, r.time)).collect(),
             reading: Some(r),
             sent_unanswered: unanswered,
         };
@@ -933,9 +947,25 @@ mod tests {
             s.push(with_pings(i, vec![pl("vpn-endpoint", i + 1, 0, None, false)]));
             let t = &s.snapshot().targets[0];
             assert_eq!(t.no_answer, i + 1 >= NO_ANSWER_AFTER, "after {} sends", i + 1);
+            assert_eq!(t.loss_pct, None, "never answered: no loss figure");
+            let (text, tone) = ping_text(t);
+            assert_eq!(tone, Tone::Muted, "after {} sends: {text}", i + 1);
+            assert_eq!(text == "no answer", i + 1 >= NO_ANSWER_AFTER);
+            assert_ne!(text, "lost");
         }
         let t = &s.snapshot().targets[0];
         assert_eq!(ping_text(t), ("no answer".to_string(), Tone::Muted));
+    }
+
+    #[test]
+    fn a_gone_target_shows_no_live_time() {
+        let mut s = Series::default();
+        s.push(with_pings(0, vec![pl("vpn-dns", 1, 1, Some(41_000), true)]));
+        assert_eq!(ping_text(&s.snapshot().targets[0]), ("41 ms".to_string(), Tone::Normal));
+        s.push(with_pings(1, vec![]));
+        let t = &s.snapshot().targets[0];
+        assert!(!t.present);
+        assert_eq!(ping_text(t), ("no data".to_string(), Tone::Muted));
     }
 
     #[test]
