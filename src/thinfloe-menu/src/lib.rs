@@ -71,6 +71,7 @@ pub mod screentab;
 pub mod settings;
 pub mod share_state;
 pub mod sharecfg;
+pub mod sockdiag;
 pub mod soundtab;
 pub mod soundtab_ui;
 pub mod speed;
