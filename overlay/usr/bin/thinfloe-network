@@ -19,9 +19,11 @@ Commands:
             the menu's check file (<runtime dir>/thinfloe-wg-check.conf, the
             only path accepted)
   wg-apply on|off
-            installs ~/.config/thinfloe/wg0.conf (when present) as
+            {"result": "ok", "reason": ""}: installs
+            ~/.config/thinfloe/wg0.conf (when present) as
             /etc/wireguard/wg0.conf and restarts (on) or stops (off)
-            wg-quick@wg0
+            wg-quick@wg0; off stops the unit even when the saved file
+            cannot be installed
 
 Exit 0 on success, 1 on a failure, 2 on misuse. A failure prints
 {"result": "failed", "reason": "..."}. Log lines go to stderr and the journal.
@@ -84,7 +86,8 @@ WG_CHECK_NAME = "thinfloe-wg-check.conf"
 TEMPLATE_MARKER = "device name of your wifi card"
 INSTALLED = ("wifi.yaml", "ethernet.yaml")
 
-USAGE = "usage: thinfloe-network status | scan | apply | wg-check <path> | wg-apply on|off"
+USAGE = ("usage: thinfloe-network status | scan | apply | wg-check <path> | "
+         "wg-apply on|off")
 
 
 class NetworkError(Exception):
@@ -654,8 +657,11 @@ def wg_check(path: str) -> dict:
     data = read_home_file(path)
     if data is None:
         raise NetworkError("The check file is missing")
-    os.makedirs(WORK_DIR, mode=0o700, exist_ok=True)
-    root = tempfile.mkdtemp(dir=WORK_DIR)
+    try:
+        os.makedirs(WORK_DIR, mode=0o700, exist_ok=True)
+        root = tempfile.mkdtemp(dir=WORK_DIR)
+    except OSError as e:
+        raise NetworkError("cannot check the configuration: %s" % (e.strerror or e))
     try:
         copy = os.path.join(root, "wg0.conf")
         write_file(copy, data)
@@ -676,8 +682,11 @@ def install_wg_conf(data: bytes) -> None:
     """Put data at /etc/wireguard/wg0.conf, mode 600, through a temp file."""
     if os.path.islink(ETC_WIREGUARD):
         raise NetworkError("/etc/wireguard is a link")
-    os.makedirs(ETC_WIREGUARD, mode=0o700, exist_ok=True)
-    os.chmod(ETC_WIREGUARD, 0o700)
+    try:
+        os.makedirs(ETC_WIREGUARD, mode=0o700, exist_ok=True)
+        os.chmod(ETC_WIREGUARD, 0o700)
+    except OSError as e:
+        raise NetworkError("cannot install wg0.conf: %s" % (e.strerror or e))
     dest = os.path.join(ETC_WIREGUARD, "wg0.conf")
     if os.path.islink(dest):
         raise NetworkError("wg0.conf in /etc/wireguard is a link")

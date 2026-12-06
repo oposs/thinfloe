@@ -669,6 +669,27 @@ class WireguardTests(Env):
         self.assertEqual(self.calls_of("systemctl"), stop)
         self.assertFalse(self.etc_wg.exists())
 
+    def test_wg_apply_off_stops_when_etc_wireguard_cannot_be_made(self):
+        (self.cfg / "wg0.conf").write_text(self.CONF)
+        # /etc is a file: makedirs of /etc/wireguard fails with a plain OSError.
+        self.etc_wg.parent.write_text("")
+        rc, out, _ = self.run_main("wg-apply", "off")
+        self.assertEqual((rc, json.loads(out)), (0, {"result": "ok", "reason": ""}))
+        self.assertEqual(self.calls_of("systemctl"), ["systemctl stop wg-quick@wg0"])
+        rc, out, _ = self.run_main("wg-apply", "on")
+        self.assertEqual(rc, 1)
+        self.assertTrue(json.loads(out)["reason"].startswith("cannot install wg0.conf: "))
+        self.assertEqual(self.calls_of("systemctl"), ["systemctl stop wg-quick@wg0"])
+
+    def test_wg_check_answers_when_the_work_dir_cannot_be_made(self):
+        self.check.write_text(self.CONF)
+        self.work.write_text("")
+        with mock.patch.object(nw, "WORK_DIR", str(self.work / "sub")):
+            rc, out, _ = self.run_main("wg-check", str(self.check))
+        self.assertEqual(rc, 1)
+        self.assertTrue(json.loads(out)["reason"].startswith("cannot check the configuration: "))
+        self.assertEqual(self.calls_of("wg-quick"), [])
+
     def test_wg_apply_on_without_conf_fails(self):
         rc, out, _ = self.run_main("wg-apply", "on")
         self.assertEqual(rc, 1)
