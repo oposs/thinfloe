@@ -9814,6 +9814,7 @@ mod tests {
             wall: Some(std::time::SystemTime::now()),
             zone: None,
             public_ip: None,
+            ..Data::EMPTY
         };
         for e in ELEMENTS {
             for size in e.sizes() {

@@ -134,6 +134,8 @@ pub enum Source {
     Network,
     /// The hardware sampler.
     Hardware,
+    /// The VPN probe: the root service's readings of the tunnel.
+    Probe,
 }
 
 /// What the elements draw from: the menu's data sources, read by the app.
@@ -157,6 +159,10 @@ pub struct Data<'a> {
     /// The public IP lookup's last answer; `None` while the switch is off
     /// or before the first answer.
     pub public_ip: Option<&'a crate::publicip::Answer>,
+    /// The VPN probe's last copy; `None` while nothing wants it.
+    pub probe: Option<&'a crate::probe::Snapshot>,
+    /// What the menu knows of the VPN's set-up.
+    pub vpn_setup: crate::probe::VpnSetup,
 }
 
 impl Data<'_> {
@@ -168,6 +174,7 @@ impl Data<'_> {
             Source::Battery => self.battery_since.is_some(),
             Source::Network => self.network.is_some(),
             Source::Hardware => self.hardware.is_some(),
+            Source::Probe => self.probe.is_some(),
         }
     }
 
@@ -180,6 +187,11 @@ impl Data<'_> {
         wall: None,
         zone: None,
         public_ip: None,
+        probe: None,
+        vpn_setup: crate::probe::VpnSetup {
+            conf: false,
+            enabled: false,
+        },
     };
 }
 
@@ -363,6 +375,12 @@ impl Area {
     /// yet: its source must run to find out.
     pub fn needs(&self, source: Source) -> bool {
         self.chosen().any(|(e, _)| e.sources().contains(&source))
+    }
+
+    /// A shown choice with this id, one this image knows. The element
+    /// itself is not looked up: the want file follows the layout.
+    pub fn shows(&self, id: &str) -> bool {
+        self.layout.choices.iter().any(|c| c.shown && c.known && c.id == id)
     }
 
     /// The element `id` gets cells on this screen, whether or not it has

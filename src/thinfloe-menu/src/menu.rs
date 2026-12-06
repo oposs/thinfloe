@@ -355,6 +355,11 @@ pub struct Menu {
     pub hardware: Option<crate::hardware::Snapshot>,
     /// The public IP lookup's last answer, set by the app before each frame.
     public_ip: Option<crate::publicip::Answer>,
+    /// The VPN probe's last copy, set by the app before each frame; `None`
+    /// while nothing wants it.
+    probe: Option<crate::probe::Snapshot>,
+    /// Whether a VPN is set up and switched on, set with `probe`.
+    vpn_setup: crate::probe::VpnSetup,
     /// The frame's time on the wall clock and the machine's zone, set by the
     /// app before each frame, for the clock element.
     wall: Option<std::time::SystemTime>,
@@ -459,6 +464,8 @@ impl Menu {
             netstat: None,
             hardware: None,
             public_ip: None,
+            probe: None,
+            vpn_setup: crate::probe::VpnSetup::default(),
             wall: None,
             zone: jiff::tz::TimeZone::UTC,
             status_error: None,
@@ -960,12 +967,26 @@ impl Menu {
             // The switch decides at once: an answer from before it went off
             // is not shown while the thread has yet to clear it.
             public_ip: self.public_ip.as_ref().filter(|_| self.network.public_ip().on),
+            probe: self.probe.as_ref(),
+            vpn_setup: self.vpn_setup,
         }
     }
 
     /// Take the public IP lookup's answer.
     pub fn set_public_ip(&mut self, answer: Option<crate::publicip::Answer>) {
         self.public_ip = answer;
+    }
+
+    /// Take the VPN probe's copy and what is known of the set-up.
+    pub fn set_probe(&mut self, snap: Option<crate::probe::Snapshot>, setup: crate::probe::VpnSetup) {
+        self.probe = snap;
+        self.vpn_setup = setup;
+    }
+
+    /// The Settings screen shows the Network tab (its VPN band wants the
+    /// probe).
+    pub fn network_tab_open(&self) -> bool {
+        self.logout.is_none() && self.screen == Screen::Settings && self.settings_tab == SettingsTab::Network
     }
 
     /// Take the hardware sampler's copy.

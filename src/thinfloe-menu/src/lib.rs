@@ -61,6 +61,7 @@ pub mod osd;
 pub mod outputs;
 pub mod pciids;
 pub mod power;
+pub mod probe;
 pub mod publicip;
 pub mod quiet;
 pub mod raster;

@@ -67,6 +67,8 @@ pub enum Wake {
     Hardware,
     /// The public IP lookup has a new answer.
     PublicIp,
+    /// The VPN probe has a new reading.
+    Probe,
     /// The status layout file changed.
     Status,
     /// The Deskflow daemon ended.
@@ -209,6 +211,9 @@ pub struct App {
 type Spawn<T> = Box<dyn FnMut(Arc<AtomicBool>) -> Arc<Mutex<T>>>;
 /// Starts the public IP lookup with what is wanted of it and returns its
 /// last answer.
+/// Starts the VPN probe sampler with what is wanted of it and returns its
+/// readings.
+type SpawnProbe = Box<dyn FnMut(Arc<Mutex<crate::probe::Want>>) -> Arc<Mutex<crate::probe::Series>>>;
 type SpawnPublic = Box<dyn FnMut(Arc<Mutex<crate::publicip::Want>>) -> Arc<Mutex<Option<crate::publicip::Answer>>>>;
 
 /// The samplers of the status area. Each starts the first time a ticked
@@ -234,6 +239,12 @@ struct Samplers {
     public: Option<Arc<Mutex<Option<crate::publicip::Answer>>>>,
     public_want: Arc<Mutex<crate::publicip::Want>>,
     spawn_public: SpawnPublic,
+    /// The VPN probe: started the first time something wants it, never
+    /// again. A covering window does not stop it: the latency history
+    /// matters most during a remote session.
+    probe: Option<Arc<Mutex<crate::probe::Series>>>,
+    probe_want: Arc<Mutex<crate::probe::Want>>,
+    spawn_probe: SpawnProbe,
 }
 
 impl Samplers {
@@ -253,6 +264,28 @@ impl Samplers {
             public: None,
             public_want: Arc::default(),
             spawn_public,
+            probe: None,
+            probe_want: Arc::default(),
+            spawn_probe: Box::new(|_| Arc::default()),
+        }
+    }
+
+    /// The same, with the sampler `spawn` for the VPN probe.
+    fn with_probe(mut self, spawn: SpawnProbe) -> Samplers {
+        self.spawn_probe = spawn;
+        self
+    }
+
+    /// Whether the probe is asked for the tunnel now.
+    fn probe_wanted(&self) -> bool {
+        self.probe_want.lock().unwrap_or_else(|e| e.into_inner()).vpn
+    }
+
+    /// Stop asking the probe service and take the want file away.
+    fn stop_probe(&self, want_file: Option<&std::path::Path>) {
+        *self.probe_want.lock().unwrap_or_else(|e| e.into_inner()) = crate::probe::Want::default();
+        if let Some(p) = want_file {
+            crate::probe::remove_want(p);
         }
     }
 
@@ -289,7 +322,14 @@ impl Samplers {
     /// The samplers' latest copies, taken under their locks for as long as
     /// a copy of 600 numbers takes; `None` from a sampler that has not read
     /// yet, so its elements wait rather than have nothing to show.
-    fn copies(&self) -> (Option<crate::netstat::Snapshot>, Option<crate::hardware::Snapshot>) {
+    #[allow(clippy::type_complexity)]
+    fn copies(
+        &self,
+    ) -> (
+        Option<crate::netstat::Snapshot>,
+        Option<crate::hardware::Snapshot>,
+        Option<crate::probe::Snapshot>,
+    ) {
         let network = self
             .network
             .as_ref()
@@ -298,12 +338,18 @@ impl Samplers {
             .hardware
             .as_ref()
             .and_then(|h| h.lock().ok().and_then(|s| s.clone()));
-        (network, hardware)
+        let probe = self
+            .probe
+            .as_ref()
+            .and_then(|p| p.lock().ok().map(|s| s.snapshot()))
+            .filter(|s| s.reading.is_some());
+        (network, hardware, probe)
     }
 
     /// Start what `area` needs for the first time and set the flags, for a
-    /// menu `covered` or not and `height` points high.
-    fn sync(&mut self, area: &crate::status::Area, covered: bool, height: f32) {
+    /// menu `covered` or not and `height` points high, with the Network tab
+    /// `net_open` or not.
+    fn sync(&mut self, area: &crate::status::Area, covered: bool, height: f32, net_open: bool) {
         use crate::status::Source;
         let network = area.needs(Source::Network);
         // The flags first, so a new thread's first look finds them set.
@@ -316,6 +362,11 @@ impl Samplers {
         }
         if area.needs(Source::Hardware) && self.hardware.is_none() {
             self.hardware = Some((self.spawn_hardware)(self.hardware_on.clone()));
+        }
+        let want = crate::probe::want_for(area, net_open);
+        *self.probe_want.lock().unwrap_or_else(|e| e.into_inner()) = want;
+        if !want.is_none() && self.probe.is_none() {
+            self.probe = Some((self.spawn_probe)(self.probe_want.clone()));
         }
     }
 }
@@ -395,6 +446,7 @@ pub fn run(mut cfg: Config) -> Result<i32, String> {
     let samplers = {
         let (net_waker, hw_waker) = (event_loop.create_proxy(), event_loop.create_proxy());
         let (net_roots, hw_roots) = (cfg.network_roots.clone(), cfg.hardware_roots.clone());
+        let probe_waker = event_loop.create_proxy();
         let (public_waker, curl, public_feed) = (event_loop.create_proxy(), cfg.curl_cmd.clone(), feed.clone());
         Samplers::new(
             Box::new(move |on| {
@@ -417,6 +469,12 @@ pub fn run(mut cfg: Config) -> Result<i32, String> {
                 })
             }),
         )
+        .with_probe(Box::new(move |want| {
+            let waker = probe_waker.clone();
+            crate::probe::spawn(crate::probe::FILE.into(), crate::probe::want_path(), want, move || {
+                let _ = waker.send_event(Wake::Probe);
+            })
+        }))
     };
     // Spawned from this thread only (tick in about_to_wait): the daemon's
     // PR_SET_PDEATHSIG follows the thread that forked it, and the event
@@ -480,6 +538,8 @@ pub fn run(mut cfg: Config) -> Result<i32, String> {
     // WiFi card.
     app.deskflow.stop(DESKFLOW_STOP_WAIT);
     app.share.stop(DESKFLOW_STOP_WAIT);
+    // The probe service stops measuring without a want file.
+    app.samplers.stop_probe(crate::probe::want_path().as_deref());
     ran?;
     app.exit
         .ok_or_else(|| "the event loop ended without an exit request".to_string())
@@ -1010,7 +1070,18 @@ fn reload_status(menu: &mut Menu, samplers: &mut Samplers, file: &std::path::Pat
     if let Some(layout) = crate::status::read_config_layout(file) {
         menu.set_status_layout(layout);
     }
-    samplers.sync(&menu.status, covered, height);
+    samplers.sync(&menu.status, covered, height, menu.network_tab_open());
+}
+
+/// Whether a VPN is set up and switched on: `wg0.conf` exists, and the
+/// `[wireguard]` switch, else that file, says on.
+fn vpn_setup(store: &Mutex<crate::store::ConfigStore>) -> crate::probe::VpnSetup {
+    let store = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let conf = store.dir.wg0().exists();
+    crate::probe::VpnSetup {
+        conf,
+        enabled: store.cfg.wireguard.effective(conf),
+    }
 }
 
 /// Whether the hardware sampler reads: not while a window covers the menu,
@@ -1075,7 +1146,8 @@ impl App {
     /// where a cover change is seen.
     fn sync_samplers(&mut self) {
         let menu = &self.cfg.menu;
-        self.samplers.sync(&menu.status, self.covered, self.height);
+        self.samplers
+            .sync(&menu.status, self.covered, self.height, menu.network_tab_open());
         self.samplers.sync_public(
             &menu.status,
             menu.network.public_ip(),
@@ -1323,7 +1395,13 @@ impl App {
             .set_daemon(self.share.started(), self.share.last_failure());
         // The sampler's latest copy, taken under its lock for as long as a
         // copy of 600 numbers takes.
-        let (network, hardware) = self.samplers.copies();
+        let (network, hardware, probe) = self.samplers.copies();
+        let setup = if self.samplers.probe_wanted() {
+            vpn_setup(&self.cfg.paths.config)
+        } else {
+            Default::default()
+        };
+        self.cfg.menu.set_probe(probe, setup);
         if let Some(snap) = network {
             self.cfg.menu.set_network(snap);
         }
@@ -1335,7 +1413,8 @@ impl App {
         self.height = live.window.inner_size().height as f32 / self.ctx.pixels_per_point();
         // `sync_samplers`, with the fields apart: `live` is borrowed.
         let menu = &self.cfg.menu;
-        self.samplers.sync(&menu.status, self.covered, self.height);
+        self.samplers
+            .sync(&menu.status, self.covered, self.height, menu.network_tab_open());
         self.samplers.sync_public(
             &menu.status,
             menu.network.public_ip(),
@@ -1835,7 +1914,7 @@ impl ApplicationHandler<Wake> for App {
             Wake::DeskflowState => self.refresh_deskflow_state(),
             Wake::Share => {}
             Wake::ShareState => self.refresh_share_state(),
-            Wake::Output | Wake::Network | Wake::Hardware | Wake::PublicIp => {}
+            Wake::Output | Wake::Network | Wake::Hardware | Wake::PublicIp | Wake::Probe => {}
         }
         if let Some(live) = self.live.as_ref() {
             live.window.request_redraw();
@@ -2449,29 +2528,62 @@ esac"#;
             b"-battery 1x1\n-network 2x2\n-connection 1x2\n-temperatures 1x1\n\
               -cpu 1x1\n-memory 1x1\n-clock 1x1\n",
         );
-        s.sync(&none, false, tall);
+        s.sync(&none, false, tall, false);
         assert_eq!((nets.get(), hws.get()), (0, 0), "nothing ticked: nothing starts");
         assert_eq!(on(&s), (false, false));
         let shipped = crate::status::Area::shipped();
-        s.sync(&shipped, false, tall);
+        s.sync(&shipped, false, tall, false);
         assert_eq!((nets.get(), hws.get()), (1, 1));
         assert_eq!(on(&s), (true, true));
         // Unticked: both rest, and stay started.
-        s.sync(&none, false, tall);
+        s.sync(&none, false, tall, false);
         assert_eq!(on(&s), (false, false));
         // Ticked again: the same threads read again, none is started anew.
-        s.sync(&shipped, false, tall);
+        s.sync(&shipped, false, tall, false);
         assert_eq!((nets.get(), hws.get()), (1, 1));
         assert_eq!(on(&s), (true, true));
         // Covered: the network reads on, so the traffic graph holds the
         // minutes under the window; the hardware rests.
-        s.sync(&shipped, true, tall);
+        s.sync(&shipped, true, tall, false);
         assert_eq!(on(&s), (true, false));
         // A short screen places no hardware element: the network reads, the
         // hardware rests.
-        s.sync(&shipped, false, tall - 1.0);
+        s.sync(&shipped, false, tall - 1.0, false);
         assert_eq!(on(&s), (true, false));
         assert_eq!((nets.get(), hws.get()), (1, 1));
+    }
+
+    #[test]
+    fn the_probe_sampler_starts_only_when_wanted() {
+        use std::cell::Cell;
+        let started = Rc::new(Cell::new(0));
+        let n = started.clone();
+        let mut s = Samplers::new(
+            Box::new(|_| Arc::default()),
+            Box::new(|_| Arc::default()),
+            Box::new(|_| Arc::default()),
+        )
+        .with_probe(Box::new(move |_| {
+            n.set(n.get() + 1);
+            Arc::default()
+        }));
+        let tall = ui::SHORT_SCREEN_H;
+        let want = |s: &Samplers| *s.probe_want.lock().unwrap();
+        let shipped = crate::status::Area::shipped();
+        s.sync(&shipped, false, tall, false);
+        assert_eq!(started.get(), 0, "the default layout asks for nothing");
+        assert!(want(&s).is_none());
+        // The Network tab asks for the VPN readings.
+        s.sync(&shipped, false, tall, true);
+        assert_eq!(started.get(), 1);
+        assert_eq!(want(&s), crate::probe::Want { vpn: true, all: false });
+        // Closed again: the thread rests (no want), and is not started anew.
+        s.sync(&shipped, false, tall, false);
+        assert!(want(&s).is_none());
+        // A covering window does not stop it.
+        s.sync(&shipped, true, tall, true);
+        assert_eq!(want(&s), crate::probe::Want { vpn: true, all: false });
+        assert_eq!(started.get(), 1);
     }
 
     #[test]
@@ -2498,7 +2610,7 @@ esac"#;
         };
         let want = |s: &Samplers| s.public_want.lock().unwrap().clone();
         for _ in 0..3 {
-            s.sync(&shipped, false, tall);
+            s.sync(&shipped, false, tall, false);
             s.sync_public(&shipped, &off, tall, None);
         }
         assert_eq!(spawned.get(), 0, "with the switch off no lookup thread is spawned");
@@ -2517,10 +2629,10 @@ esac"#;
         assert_eq!(spawned.get(), 1);
         // Covered: the network sampler reads on, but the lookup rests. On a
         // short screen the connection element has no cells.
-        s.sync(&shipped, true, tall);
+        s.sync(&shipped, true, tall, false);
         s.sync_public(&shipped, &on, tall, None);
         assert!(!want(&s).sampling && !want(&s).active());
-        s.sync(&shipped, false, tall - 1.0);
+        s.sync(&shipped, false, tall - 1.0, false);
         s.sync_public(&shipped, &on, tall - 1.0, None);
         assert!(!want(&s).placed && !want(&s).active());
         *answer.lock().unwrap() = Some(Answer::Failed);
@@ -2539,14 +2651,14 @@ esac"#;
             Box::new(move |_| h.clone()),
             Box::new(|_| Arc::default()),
         );
-        s.sync(&crate::status::Area::shipped(), false, ui::SHORT_SCREEN_H);
-        let (network, hardware) = s.copies();
+        s.sync(&crate::status::Area::shipped(), false, ui::SHORT_SCREEN_H, false);
+        let (network, hardware, _) = s.copies();
         assert!(network.is_none() && hardware.is_none(), "{network:?} {hardware:?}");
         net.lock()
             .unwrap()
             .push(Instant::now(), crate::netstat::Reading::default());
         *hw.lock().unwrap() = Some(crate::hardware::Snapshot::default());
-        let (network, hardware) = s.copies();
+        let (network, hardware, _) = s.copies();
         assert!(network.is_some(), "a reading, if empty, is a copy");
         assert_eq!(hardware, Some(crate::hardware::Snapshot::default()));
     }
@@ -2570,7 +2682,7 @@ esac"#;
             b"-battery 1x1\n-network 2x2\n-connection 1x2\n-temperatures 1x1\n\
               cpu 1x1\n-memory 1x1\n-clock 1x1\n",
         );
-        s.sync(&cpu_only, false, ui::SHORT_SCREEN_H - 1.0);
+        s.sync(&cpu_only, false, ui::SHORT_SCREEN_H - 1.0, false);
         assert_eq!(hws.get(), 1);
         assert!(!s.hardware_on.load(Ordering::Relaxed));
     }
