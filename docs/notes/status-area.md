@@ -65,6 +65,7 @@ Shipped elements:
 | `temperatures` | Temperatures and fans | 1x1, 1x2 | none | Hardware | 5 s |
 | `cpu` | CPU | 1x1 | none | Hardware | 5 s |
 | `memory` | Memory | 1x1 | none | Hardware | 5 s |
+| `vpn` | VPN | 1x2, 2x1 | none | Probe | 1 s |
 
 The traffic graph's short size is 2x1, so the short screen's one row of
 four cells holds the battery 1x1 and the graph and still has room.

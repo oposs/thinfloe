@@ -338,6 +338,8 @@ opens and on each of its refreshes; it reads `/sys` and `/proc`, bounded,
 and starts no subprocess. A failed status call keeps the last list and the
 details read with it.
 
+**Network tab, "WireGuard VPN".** A band with the tunnel switch, the editor for `wg0.conf` (keys shown as dots) and the tunnel's state, endpoint, handshake and traffic. Saved at once, outside the Apply group. Details: [vpn-latency.md](vpn-latency.md).
+
 **Network tab, "Time".** A band after DNS, before Public IP address
 (`timeband.rs` the state, `time()` in `network_ui.rs` the drawing). Like
 the public IP band it is outside the Apply group and saved at once.

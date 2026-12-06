@@ -1,0 +1,1 @@
+- The Network tab has a WireGuard VPN band: paste or edit the WireGuard configuration, turn the tunnel on and off, and see its state, endpoint, last handshake and traffic. Keys show as dots once saved. A new VPN element for the status area, off until added in Settings → Status, shows the same.
