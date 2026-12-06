@@ -42,7 +42,7 @@ exit 0, 1 on a failure, 2 on misuse).
 
 - `wg-check <path>`: accepts only the check file above. It copies it to a
   private directory under `/run/thinfloe/network-tmp/`, named `wg0.conf`,
-  and runs `wg-quick strip` on the copy (20 s limit). The reason of a
+  and runs `wg-quick strip` on the copy (10 s limit). The reason of a
   rejection is the first lines of `wg-quick`'s message, cut at 300
   characters.
 - `wg-apply on|off`: under the tool's lock, installs the home's `wg0.conf`
