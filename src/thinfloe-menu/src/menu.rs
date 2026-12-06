@@ -655,6 +655,17 @@ impl Menu {
             .any(|j| self.tiles.get(j.tile).is_some_and(|t| addon_id(t) == "10-thinlinc"))
     }
 
+    /// The ThinLinc and OxuLnk jobs whose process group is known.
+    pub fn remote_sessions(&self) -> Vec<crate::remote::Session> {
+        self.jobs
+            .iter()
+            .filter_map(|j| {
+                let client = crate::remote::client_of_tile(addon_id(self.tiles.get(j.tile)?))?;
+                Some(crate::remote::Session { client, pgid: j.pgid? })
+            })
+            .collect()
+    }
+
     /// A ThinLinc or OxuLnk session runs: an Apply may cut it off.
     fn remote_running(&self) -> bool {
         self.jobs.iter().any(|j| {
@@ -2361,6 +2372,23 @@ mod tests {
             now,
         );
         id
+    }
+
+    #[test]
+    fn remote_sessions_are_the_thinlinc_and_oxulnk_jobs() {
+        use crate::remote::{Client, Session};
+        let now = Instant::now();
+        let mut m = Menu::new(grid(), false);
+        assert!(m.remote_sessions().is_empty());
+        let tl = started(&mut m, 0, now);
+        started(&mut m, 1, now);
+        assert_eq!(
+            m.remote_sessions(),
+            vec![Session {
+                client: Client::ThinLinc,
+                pgid: 1000 + tl as i32
+            }]
+        );
     }
 
     fn ran(m: &mut Menu, id: JobId, code: i32, now: Instant) -> Option<Effect> {

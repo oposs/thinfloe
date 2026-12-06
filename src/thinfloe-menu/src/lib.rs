@@ -66,6 +66,7 @@ pub mod publicip;
 pub mod quiet;
 pub mod raster;
 pub mod release;
+pub mod remote;
 pub mod removable;
 pub mod screentab;
 pub mod settings;
