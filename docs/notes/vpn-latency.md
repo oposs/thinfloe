@@ -1,4 +1,4 @@
-This note covers the WireGuard VPN band on the Network tab, the VPN status element, the root helper commands behind them and the probe service that measures the tunnel. Latency and remote-desktop readings are not part of it yet.
+This note covers the WireGuard VPN band on the Network tab, the VPN status element, the root helper commands behind them and the probe service that measures the tunnel, its pings and the Latency element. Remote-desktop readings are not part of it yet.
 
 ## One tunnel
 
@@ -92,14 +92,59 @@ Lines, tab-separated:
 time<TAB>epoch_s
 wg<TAB>up|down|absent<TAB>fwmark or -<TAB>rx_err<TAB>tx_err<TAB>rx_drop<TAB>tx_drop
 peer<TAB>pubkey<TAB>endpoint or -<TAB>handshake_epoch or 0<TAB>rx_bytes<TAB>tx_bytes
+ping<TAB>gateway|vpn-endpoint|vpn-dns<TAB>address<TAB>rtt_us or -<TAB>sent<TAB>answered<TAB>answered_ever 0|1
 ```
 
-One `peer` line per peer. The menu also reads `ping` lines, which the
-service does not write yet. Readers ignore unknown trailing fields and line
+`ping` lines name a target and carry its counters; see Pings below. One `peer`
+line per peer. Readers ignore unknown trailing fields and line
 kinds and drop a malformed line. The menu reads at most 16 KiB, 64 peers,
 and cuts text at 64 characters. `up` and `down` come from the interface
 flags in `/sys/class/net/wg0` (a WireGuard link has no carrier); `absent`
 means no such interface, and then there is no `peer` line.
+
+### Pings
+
+The service pings only what the want file asks for. `vpn` gives the VPN
+endpoint of each peer and the VPN DNS server; `all` adds the default
+gateway. The VPN DNS server is the first `DNS =` entry of
+`/etc/wireguard/wg0.conf` that is an address inside a peer's
+`AllowedIPs`. Each second one echo goes to every target over a raw socket,
+and the round waits at most 1 s for the answers. The endpoint ping carries
+`SO_MARK` set to the interface's fwmark, so it leaves outside the tunnel
+even with `AllowedIPs = 0.0.0.0/0`.
+
+A `ping` line holds the round trip in microseconds (`-` when the echo was not
+answered), the echoes sent and answered since the target appeared, and
+`answered_ever` (1 once it has answered). A target missing from a round is
+forgotten, and its counters start again when it returns.
+
+How the menu words a target (`probe::ping_text`):
+
+| shown | when |
+|---|---|
+| `4.2 ms`, `41 ms`, `41 ms 2 %` | it answers; the loss over the last five minutes only above 0 |
+| `waiting` (muted) | it has not answered yet and has had fewer than 10 sends |
+| `no answer` (muted) | it never answered in 10 or more sends |
+| `no data` (muted) | the newest reading does not list it |
+| `lost` (warning) | it has answered before and the last second went unanswered |
+
+Loss is never shown for a target that never answered: a server that drops
+ping is not a lossy link. The menu keeps 300 samples a second per target
+(`WINDOW`).
+
+## The Latency status element
+
+`status/latency.rs`, id `latency`, sizes 2x2, 3x1 and 2x1, source Probe,
+hidden until added in Settings, Status. It draws a line per target over the
+last five minutes (gateway, VPN server, VPN DNS) with a time axis and a
+millisecond axis up to the largest round trip. A lost ping is a gap with a
+short mark at the top edge; a target that never answered has no line. The
+legend carries each target's colour and its `ping_text`; it stands below the
+graph in 2x2 and beside it in 3x1, and 2x1 shows only the newest values. While
+the element is shown the menu asks the probe for `all`; the VPN element and
+the Network tab ask for `vpn`. The VPN element and the WireGuard band show
+the same readings as the rows Inside (the VPN DNS server) and Outside (the VPN
+endpoint).
 
 ## Tunnel states
 
@@ -131,7 +176,7 @@ the status area: [status-area.md](status-area.md).
   (`wg-check`, `wg-apply`), `test/integration/test-probe-image.sh` (the unit
   is enabled and idle), `test-initramfs-home.sh` (the boot switch),
   `cargo test` in `src/thinfloe-menu` (`wgconf`, `wgband`, `probe`,
-  `status/vpn`).
+  `status/vpn`, `status/latency`).
 - Owner checks on hardware: save a configuration from a real provider, switch
   on, see *connected* within a few seconds and traffic grow; switch off and
   see the interface gone; reboot with the switch off and see it stay off;

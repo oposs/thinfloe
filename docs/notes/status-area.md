@@ -66,6 +66,13 @@ Shipped elements:
 | `cpu` | CPU | 1x1 | none | Hardware | 5 s |
 | `memory` | Memory | 1x1 | none | Hardware | 5 s |
 | `vpn` | VPN | 1x2, 2x1 | none | Probe | 1 s |
+| `latency` | Latency | 2x2, 3x1, 2x1 | none | Probe | 1 s |
+
+The Status tab of Settings lays its element rows out in two columns when
+the page is wide enough (twice the row minimum plus the gap): down the left
+column, then down the right. A note that is cut shows its full text on hover.
+Below that width the rows stay in one column. The Latency element is described
+in [vpn-latency.md](vpn-latency.md).
 
 The traffic graph's short size is 2x1, so the short screen's one row of
 four cells holds the battery 1x1 and the graph and still has room.

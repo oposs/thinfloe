@@ -164,7 +164,7 @@ Not standing constraints, but each has broken something or is guarded by a test.
 
 ### VPN and probe
 
-- The probe file `/run/thinfloe/probe` (`time`, `wg`, `peer`, `ping` lines as in [docs/notes/vpn-latency.md](docs/notes/vpn-latency.md)) is a contract between `thinfloe-probe`, its only writer, and the menu; readers ignore unknown trailing fields and line kinds; no private or preshared key ever goes into it. The want file `$XDG_RUNTIME_DIR/thinfloe-probe.want` (`vpn`/`all`) is written only by the menu, rewritten every 10 s and removed at its end; the service ignores one older than 30 s. `wg0.conf` reaches `/etc/wireguard` through `install_local_network` and `thinfloe-network wg-apply` only.
+- The probe file `/run/thinfloe/probe` (`time`, `wg`, `peer` and `ping` lines, the latter `ping<TAB>gateway|vpn-endpoint|vpn-dns<TAB>address<TAB>rtt_us or -<TAB>sent<TAB>answered<TAB>answered_ever`, as in [docs/notes/vpn-latency.md](docs/notes/vpn-latency.md)) is a contract between `thinfloe-probe`, its only writer, and the menu; readers ignore unknown trailing fields and line kinds; no private or preshared key ever goes into it. The want file `$XDG_RUNTIME_DIR/thinfloe-probe.want` (`vpn`/`all`) is written only by the menu, rewritten every 10 s and removed at its end; the service ignores one older than 30 s. `wg0.conf` reaches `/etc/wireguard` through `install_local_network` and `thinfloe-network wg-apply` only.
 
 ### Upgrade and netboot
 
