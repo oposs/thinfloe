@@ -508,6 +508,35 @@ impl Series {
             .retain(|_, t| r.time.saturating_sub(t.last_seen) <= WINDOW as u64);
     }
 
+    /// Time passes without a new reading: once the last one is older than
+    /// `STALE_S`, the targets are not present and every second since adds a
+    /// gap to their history. Returns whether anything changed.
+    pub fn tick(&mut self, now_epoch: u64) -> bool {
+        let Some(time) = self.last.reading.as_ref().map(|r| r.time) else {
+            return false;
+        };
+        if now_epoch.saturating_sub(time) <= STALE_S {
+            return false;
+        }
+        let from = self.last_time.unwrap_or(time);
+        let dt = now_epoch.saturating_sub(from);
+        if dt > 0 {
+            for t in self.targets.values_mut() {
+                t.gaps(dt);
+            }
+            self.last_time = Some(now_epoch);
+        }
+        self.targets
+            .retain(|_, t| now_epoch.saturating_sub(t.last_seen) <= WINDOW as u64);
+        let was = self.last.targets.iter().any(|t| t.present) || dt > 0;
+        self.last.targets = self
+            .targets
+            .iter()
+            .map(|((k, a), t)| t.stat(*k, a, now_epoch))
+            .collect();
+        was
+    }
+
     /// How many targets have state (tests).
     #[cfg(test)]
     fn tracked(&self) -> usize {
@@ -604,11 +633,21 @@ pub fn spawn(
                         Err(e) => eprintln!("thinfloe-menu: cannot write {}: {e}", p.display()),
                     }
                 }
-                if let Some(r) = read(&file)
-                    && shown.as_ref() != Some(&r)
-                {
-                    shown = Some(r.clone());
-                    shared.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+                let changed = match read(&file) {
+                    Some(r) if shown.as_ref() != Some(&r) => {
+                        shown = Some(r.clone());
+                        shared.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+                        true
+                    }
+                    // Nothing new: a probe that stopped writing shows as no data.
+                    _ => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs());
+                        shared.lock().unwrap_or_else(|e| e.into_inner()).tick(now)
+                    }
+                };
+                if changed {
                     wake();
                 }
             }
@@ -661,6 +700,47 @@ mod tests {
         conf: true,
         enabled: true,
     };
+
+    fn pinged(time: u64, sent: u64) -> Reading {
+        let mut r = reading(time, time, 0, 0);
+        r.pings = vec![PingLine {
+            target: "vpn-endpoint".into(),
+            address: "192.0.2.1".into(),
+            rtt_us: Some(20_000),
+            sent,
+            answered: sent,
+            answered_ever: true,
+        }];
+        r
+    }
+
+    #[test]
+    fn a_probe_that_stopped_writing_shows_gaps_and_no_data() {
+        let mut s = Series::default();
+        for i in 0..3 {
+            s.push(pinged(100 + i, 1 + i));
+        }
+        assert!(!s.tick(102 + STALE_S), "a reading of STALE_S seconds ago still counts");
+        let t = &s.snapshot().targets[0];
+        assert!(t.present);
+        let n = t.samples.len();
+        assert!(s.tick(102 + STALE_S + 5));
+        let t = s.snapshot().targets[0].clone();
+        assert!(!t.present);
+        assert_eq!(ping_text(&t), ("no data".into(), Tone::Muted));
+        assert_eq!(t.samples.len(), n + 5 + STALE_S as usize);
+        assert!(t.samples[n..].iter().all(|x| *x == Sample::Gap));
+        // One more second is one more gap; a repeat of the same second is none.
+        assert!(s.tick(102 + STALE_S + 6));
+        assert!(!s.tick(102 + STALE_S + 6));
+        assert_eq!(s.snapshot().targets[0].samples.len(), n + 6 + STALE_S as usize);
+        // The probe comes back: the gap is not counted twice.
+        s.push(pinged(102 + STALE_S + 8, 9));
+        let t = &s.snapshot().targets[0];
+        assert!(t.present);
+        assert_eq!(t.samples.len(), n + 8 + STALE_S as usize);
+        assert!(matches!(t.samples.last(), Some(Sample::Rtt(_))));
+    }
 
     #[test]
     fn parse_reads_the_contract() {
