@@ -4,7 +4,8 @@
 //! element, and is hidden until the user turns it on. With no `wg0.conf` it
 //! shows the one muted line `No VPN set up`; a fact that is not known has no
 //! row. When the rows do not fit they are left out in the order traffic,
-//! endpoint, handshake; the state stays.
+//! endpoint, handshake; the state stays. `Inside` (the tunnel's DNS server)
+//! and `Outside` (the peer's endpoint) show the ping times.
 
 use super::connection::{Row, Run, Tone, label, paint_rows, value};
 use super::{Data, Element, Size, Source, background};
@@ -58,6 +59,16 @@ pub fn rows(snap: Option<&probe::Snapshot>, setup: VpnSetup, now_epoch: u64) -> 
             4,
             true,
         ));
+    }
+    let targets = snap.map_or(&[][..], |s| &s.targets[..]);
+    for (kind, name, drop) in [
+        (probe::TargetKind::VpnDns, "Inside", 1),
+        (probe::TargetKind::VpnEndpoint, "Outside", 3),
+    ] {
+        if let Some(t) = targets.iter().find(|t| t.kind == kind) {
+            let (text, tone) = probe::ping_text(t);
+            out.push(row(name, vec![value(text, tone)], drop, true));
+        }
     }
     out
 }
@@ -147,6 +158,7 @@ mod tests {
                 pings: vec![],
             }),
             sent_unanswered: unanswered,
+            targets: vec![],
         }
     }
 
@@ -212,6 +224,44 @@ mod tests {
         let r = rows(None, setup(), NOW);
         assert_eq!(labels(&r), ["VPN"]);
         assert_eq!(r[0].runs[0].text, "no data");
+    }
+
+    #[test]
+    fn inside_and_outside_rows() {
+        let mut s = snap(NOW - 30, false);
+        let mut series = probe::Series::default();
+        let mut r = s.reading.take().unwrap();
+        let ping = |target: &str, addr: &str, rtt, sent, answered, ever| probe::PingLine {
+            target: target.into(),
+            address: addr.into(),
+            rtt_us: rtt,
+            sent,
+            answered,
+            answered_ever: ever,
+        };
+        r.pings = vec![
+            ping("vpn-dns", "10.8.0.1", Some(41_000), 5, 5, true),
+            ping("vpn-endpoint", "203.0.113.9", None, 12, 0, false),
+        ];
+        series.push(r);
+        let s = series.snapshot();
+        let rows = rows(Some(&s), setup(), NOW);
+        assert_eq!(
+            labels(&rows),
+            ["VPN", "Endpoint", "Handshake", "Traffic", "Inside", "Outside"]
+        );
+        let inside = &rows[4];
+        assert_eq!(
+            (text_of(inside).as_str(), inside.drop, inside.right),
+            ("41 ms", 1, true)
+        );
+        assert_eq!(inside.runs[0].tone, Tone::Normal);
+        let outside = &rows[5];
+        assert_eq!(
+            (text_of(outside).as_str(), outside.drop, outside.right),
+            ("no answer", 3, true)
+        );
+        assert_eq!(outside.runs[0].tone, Tone::Muted);
     }
 
     #[test]

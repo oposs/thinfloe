@@ -267,6 +267,16 @@ impl WgBand {
             format!("↓ {} ↑ {}", crate::netstat::bytes(rx), crate::netstat::bytes(tx)),
             Tone::Normal,
         ));
+        let targets = snap.map_or(&[][..], |s| &s.targets[..]);
+        for (kind, name) in [
+            (probe::TargetKind::VpnDns, "Inside"),
+            (probe::TargetKind::VpnEndpoint, "Outside"),
+        ] {
+            if let Some(t) = targets.iter().find(|t| t.kind == kind) {
+                let (text, tone) = probe::ping_text(t);
+                rows.push((name, text, tone));
+            }
+        }
         if let Some(wg) = &r.wg {
             const NAMES: [&str; 4] = ["rx errors", "tx errors", "rx dropped", "tx dropped"];
             let errors: Vec<String> = wg
@@ -518,6 +528,43 @@ mod tests {
             none.rows(None, 1000),
             vec![("State", "No VPN set up".to_string(), Tone::Muted)]
         );
+    }
+
+    #[test]
+    fn rows_with_pings() {
+        let b = band(true, Some(true));
+        let mut s = Series::default();
+        let ping = |target: &str, rtt, sent, answered, ever| probe::PingLine {
+            target: target.into(),
+            address: "192.0.2.5".into(),
+            rtt_us: rtt,
+            sent,
+            answered,
+            answered_ever: ever,
+        };
+        s.push(Reading {
+            time: 1000,
+            wg: Some(WgLine {
+                link: WgLink::Up,
+                fwmark: None,
+                errors: [0; 4],
+            }),
+            peers: vec![],
+            pings: vec![
+                ping("vpn-dns", Some(4200), 3, 3, true),
+                ping("vpn-endpoint", None, 11, 0, false),
+            ],
+        });
+        let snap = s.snapshot();
+        let rows = b.rows(Some(&snap), 1000);
+        assert_eq!(row(&rows, "Inside"), Some("4.2 ms"));
+        assert_eq!(row(&rows, "Outside"), Some("no answer"));
+        let tone = |l: &str| rows.iter().find(|r| r.0 == l).map(|r| r.2);
+        assert_eq!(tone("Outside"), Some(Tone::Muted));
+        // None without a ping target.
+        let none = snapshot(1000, 950, "203.0.113.7:51820", [0; 4]);
+        let rows = b.rows(Some(&none), 1000);
+        assert_eq!((row(&rows, "Inside"), row(&rows, "Outside")), (None, None));
     }
 
     #[test]

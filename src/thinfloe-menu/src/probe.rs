@@ -9,7 +9,7 @@
 
 use crate::nettab::HANDSHAKE_FRESH_S;
 use crate::status::connection::Tone;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,6 +29,10 @@ const MAX_PEERS: usize = 64;
 const MAX_PINGS: usize = 64;
 const MAX_TEXT: usize = 64;
 const SAMPLE_EVERY: Duration = Duration::from_secs(1);
+/// Samples kept per target, one a second.
+pub const WINDOW: usize = 300;
+/// A target that was sent this many pings and never answered has "no answer".
+pub const NO_ANSWER_AFTER: u64 = 10;
 
 /// The want file's path: `$XDG_RUNTIME_DIR/thinfloe-probe.want`; `None` without
 /// the variable.
@@ -67,8 +71,7 @@ impl Want {
 pub fn want_for(area: &crate::status::Area, network_tab_open: bool) -> Want {
     Want {
         vpn: area.shows("vpn") || network_tab_open,
-        // The latency element asks for every target (wired later).
-        all: false,
+        all: area.shows("latency"),
     }
 }
 
@@ -259,6 +262,166 @@ pub struct Snapshot {
     /// Some peer's `tx` grew and its `rx` did not since its handshake was
     /// first seen: packets went out and nothing came back.
     pub sent_unanswered: bool,
+    /// The ping targets with their history, sorted by kind, then address.
+    pub targets: Vec<TargetStat>,
+}
+
+/// What a ping target is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TargetKind {
+    Gateway,
+    VpnEndpoint,
+    VpnDns,
+    Remote,
+}
+
+impl TargetKind {
+    /// The probe file's target id; unknown ids give `None`.
+    pub fn from_id(id: &str) -> Option<TargetKind> {
+        match id {
+            "gateway" => Some(TargetKind::Gateway),
+            "vpn-endpoint" => Some(TargetKind::VpnEndpoint),
+            "vpn-dns" => Some(TargetKind::VpnDns),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TargetKind::Gateway => "Gateway",
+            TargetKind::VpnEndpoint => "VPN endpoint",
+            TargetKind::VpnDns => "VPN DNS",
+            TargetKind::Remote => "Remote desktop",
+        }
+    }
+}
+
+/// One second of a target's history.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Sample {
+    /// Answered; the round trip in microseconds.
+    Rtt(u32),
+    Lost,
+    /// Nothing was sent, or no reading came that second.
+    Gap,
+}
+
+#[derive(Debug, Clone)]
+pub struct TargetStat {
+    pub kind: TargetKind,
+    pub address: String,
+    /// Oldest first, at most `WINDOW`.
+    pub samples: Vec<Sample>,
+    pub last_rtt_us: Option<u32>,
+    /// Over the window; `None` without sends.
+    pub loss_pct: Option<f32>,
+    /// Never answered although `NO_ANSWER_AFTER` pings went out.
+    pub no_answer: bool,
+}
+
+/// What `Series` keeps per target.
+#[derive(Debug, Default)]
+struct TargetState {
+    /// The sample with the sends and answers it stands for.
+    window: VecDeque<(Sample, u32, u32)>,
+    /// The counters of the last reading.
+    prev: Option<(u64, u64)>,
+    last_rtt: Option<u32>,
+    answered_ever: bool,
+    sent: u64,
+    last_seen: u64,
+}
+
+impl TargetState {
+    fn push(&mut self, s: (Sample, u32, u32)) {
+        self.window.push_back(s);
+        while self.window.len() > WINDOW {
+            self.window.pop_front();
+        }
+    }
+
+    fn gaps(&mut self, n: u64) {
+        for _ in 0..n.min(WINDOW as u64) {
+            self.push((Sample::Gap, 0, 0));
+        }
+    }
+
+    fn read(&mut self, p: &PingLine, time: u64) {
+        let rtt = p.rtt_us.map(|r| u32::try_from(r).unwrap_or(u32::MAX));
+        let fresh = |rtt: Option<u32>| match (p.sent, rtt) {
+            (0, _) => (Sample::Gap, 0, 0),
+            (_, Some(r)) => (Sample::Rtt(r), 1, 1),
+            (_, None) => (Sample::Lost, 1, 0),
+        };
+        let sample = match self.prev.filter(|&(s, a)| p.sent >= s && p.answered >= a) {
+            None => fresh(rtt),
+            Some((s, a)) => {
+                let sent = p.sent - s;
+                let answered = (p.answered - a).min(sent);
+                let (sent, answered) = (u32::try_from(sent).unwrap_or(u32::MAX), answered as u32);
+                if sent == 0 {
+                    (Sample::Gap, 0, 0)
+                } else if answered > 0 {
+                    (Sample::Rtt(rtt.or(self.last_rtt).unwrap_or(0)), sent, answered)
+                } else {
+                    (Sample::Lost, sent, 0)
+                }
+            }
+        };
+        self.push(sample);
+        self.prev = Some((p.sent, p.answered));
+        if rtt.is_some() {
+            self.last_rtt = rtt;
+        }
+        self.answered_ever |= p.answered_ever;
+        self.sent = p.sent;
+        self.last_seen = time;
+    }
+
+    fn stat(&self, kind: TargetKind, address: &str) -> TargetStat {
+        let (sent, answered) = self
+            .window
+            .iter()
+            .fold((0u64, 0u64), |(s, a), x| (s + u64::from(x.1), a + u64::from(x.2)));
+        TargetStat {
+            kind,
+            address: address.to_string(),
+            samples: self.window.iter().map(|x| x.0).collect(),
+            last_rtt_us: self.last_rtt,
+            loss_pct: (sent > 0).then(|| (1.0 - answered as f32 / sent as f32) * 100.0),
+            no_answer: !self.answered_ever && self.sent >= NO_ANSWER_AFTER,
+        }
+    }
+}
+
+/// `4.2 ms` below 10 ms, else `41 ms`.
+pub fn ms_text(us: u32) -> String {
+    let tenths = (u64::from(us) + 50) / 100;
+    if tenths < 100 {
+        format!("{}.{} ms", tenths / 10, tenths % 10)
+    } else {
+        format!("{} ms", (u64::from(us) + 500) / 1000)
+    }
+}
+
+/// A target's line: `41 ms`, `41 ms 2 %` (loss shown above 0 only), `no answer`
+/// (muted) for one that never answered, `lost` while the last second went
+/// unanswered.
+pub fn ping_text(s: &TargetStat) -> (String, Tone) {
+    if s.no_answer {
+        return ("no answer".into(), Tone::Muted);
+    }
+    if s.samples.last() == Some(&Sample::Lost) {
+        return ("lost".into(), Tone::Warn);
+    }
+    let Some(rtt) = s.last_rtt_us else {
+        return ("no data".into(), Tone::Muted);
+    };
+    let mut text = ms_text(rtt);
+    if let Some(loss) = s.loss_pct.filter(|l| *l > 0.0) {
+        text.push_str(&format!(" {} %", loss.round().max(1.0)));
+    }
+    (text, Tone::Normal)
 }
 
 /// The readings so far, as far as `Tunnel` needs them.
@@ -266,6 +429,9 @@ pub struct Snapshot {
 pub struct Series {
     /// Per peer: the (handshake, rx, tx) first seen with that handshake.
     base: HashMap<String, (u64, u64, u64)>,
+    targets: BTreeMap<(TargetKind, String), TargetState>,
+    /// The time of the last reading that was sampled.
+    last_time: Option<u64>,
     last: Snapshot,
 }
 
@@ -284,10 +450,54 @@ impl Series {
                 .or_insert((p.handshake, p.rx, p.tx));
             unanswered |= p.tx > base.2 && p.rx <= base.1;
         }
+        self.sample(&r);
         self.last = Snapshot {
+            targets: self.targets.iter().map(|((k, a), t)| t.stat(*k, a)).collect(),
             reading: Some(r),
             sent_unanswered: unanswered,
         };
+    }
+
+    /// One sample per reading second for every target; seconds skipped
+    /// between two readings are gaps. A target unseen for more than
+    /// `WINDOW` seconds is forgotten.
+    fn sample(&mut self, r: &Reading) {
+        let dt = match self.last_time {
+            None => 1,
+            Some(t) if r.time > t => r.time - t,
+            Some(t) if r.time == t => return,
+            Some(_) => 1,
+        };
+        self.last_time = Some(r.time);
+        let mut seen = BTreeSet::new();
+        for p in &r.pings {
+            let Some(kind) = TargetKind::from_id(&p.target) else {
+                continue;
+            };
+            let key = (kind, p.address.clone());
+            let t = match self.targets.get_mut(&key) {
+                Some(t) => {
+                    t.gaps(dt - 1);
+                    t
+                }
+                None => self.targets.entry(key.clone()).or_default(),
+            };
+            t.read(p, r.time);
+            seen.insert(key);
+        }
+        for (key, t) in self.targets.iter_mut() {
+            if !seen.contains(key) {
+                t.gaps(dt);
+            }
+        }
+        self.targets
+            .retain(|_, t| r.time.saturating_sub(t.last_seen) <= WINDOW as u64);
+    }
+
+    /// How many targets have state (tests).
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.targets.len()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -628,6 +838,165 @@ mod tests {
         series.push(reading(now, now - 5, 1100, 950));
         assert!(series.snapshot().sent_unanswered);
         assert_eq!(tunnel(Some(&series.snapshot()), SET, now), Tunnel::Connected);
+    }
+
+    fn pl(target: &str, sent: u64, answered: u64, rtt: Option<u64>, ever: bool) -> PingLine {
+        PingLine {
+            target: target.into(),
+            address: "10.0.0.53".into(),
+            rtt_us: rtt,
+            sent,
+            answered,
+            answered_ever: ever,
+        }
+    }
+
+    fn with_pings(time: u64, pings: Vec<PingLine>) -> Reading {
+        Reading {
+            time,
+            pings,
+            ..Reading::default()
+        }
+    }
+
+    #[test]
+    fn samples_follow_sent_and_answered() {
+        let mut s = Series::default();
+        s.push(with_pings(100, vec![pl("vpn-dns", 1, 1, Some(4200), true)]));
+        s.push(with_pings(101, vec![pl("vpn-dns", 2, 2, Some(5000), true)]));
+        s.push(with_pings(102, vec![pl("vpn-dns", 2, 2, Some(5000), true)]));
+        s.push(with_pings(103, vec![pl("vpn-dns", 3, 2, None, true)]));
+        let t = &s.snapshot().targets;
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].kind, TargetKind::VpnDns);
+        assert_eq!(
+            t[0].samples,
+            [Sample::Rtt(4200), Sample::Rtt(5000), Sample::Gap, Sample::Lost]
+        );
+        assert_eq!(t[0].last_rtt_us, Some(5000));
+        assert!(!t[0].no_answer);
+        assert_eq!(ping_text(&t[0]), ("lost".to_string(), Tone::Warn));
+    }
+
+    #[test]
+    fn skipped_seconds_are_gaps() {
+        let mut s = Series::default();
+        s.push(with_pings(100, vec![pl("gateway", 1, 1, Some(900), true)]));
+        s.push(with_pings(104, vec![pl("gateway", 2, 2, Some(900), true)]));
+        let t = &s.snapshot().targets;
+        assert_eq!(
+            t[0].samples,
+            [
+                Sample::Rtt(900),
+                Sample::Gap,
+                Sample::Gap,
+                Sample::Gap,
+                Sample::Rtt(900)
+            ]
+        );
+    }
+
+    #[test]
+    fn loss_is_over_the_window() {
+        let mut s = Series::default();
+        s.push(with_pings(0, vec![pl("gateway", 1, 0, None, true)]));
+        assert_eq!(s.snapshot().targets[0].loss_pct, Some(100.0));
+        for i in 1..=300u64 {
+            s.push(with_pings(i, vec![pl("gateway", i + 1, i, Some(1000), true)]));
+        }
+        let t = &s.snapshot().targets[0];
+        assert_eq!(t.samples.len(), WINDOW);
+        assert_eq!(t.loss_pct, Some(0.0), "the lost first sample left the window");
+        assert_eq!(ping_text(t), ("1.0 ms".to_string(), Tone::Normal));
+        // Without any send there is no loss figure.
+        let mut s = Series::default();
+        s.push(with_pings(0, vec![pl("gateway", 0, 0, None, false)]));
+        assert_eq!(s.snapshot().targets[0].loss_pct, None);
+    }
+
+    #[test]
+    fn loss_shows_in_the_text() {
+        let mut s = Series::default();
+        s.push(with_pings(0, vec![pl("gateway", 1, 1, Some(41_000), true)]));
+        for i in 1..50u64 {
+            s.push(with_pings(i, vec![pl("gateway", i + 1, i, Some(41_000), true)]));
+        }
+        s.push(with_pings(50, vec![pl("gateway", 51, 50, Some(41_000), true)]));
+        let t = &s.snapshot().targets[0];
+        assert_eq!(ping_text(t), ("41 ms 2 %".to_string(), Tone::Normal));
+    }
+
+    #[test]
+    fn a_target_that_never_answers_is_no_answer_not_loss() {
+        let mut s = Series::default();
+        for i in 0..NO_ANSWER_AFTER {
+            s.push(with_pings(i, vec![pl("vpn-endpoint", i + 1, 0, None, false)]));
+            let t = &s.snapshot().targets[0];
+            assert_eq!(t.no_answer, i + 1 >= NO_ANSWER_AFTER, "after {} sends", i + 1);
+        }
+        let t = &s.snapshot().targets[0];
+        assert_eq!(ping_text(t), ("no answer".to_string(), Tone::Muted));
+    }
+
+    #[test]
+    fn a_gone_target_is_dropped_after_the_window() {
+        let mut s = Series::default();
+        s.push(with_pings(
+            0,
+            vec![pl("gateway", 1, 1, Some(1), true), pl("vpn-dns", 1, 1, Some(1), true)],
+        ));
+        s.push(with_pings(1, vec![pl("gateway", 2, 2, Some(1), true)]));
+        assert_eq!(s.snapshot().targets.len(), 2);
+        s.push(with_pings(WINDOW as u64 + 1, vec![pl("gateway", 3, 3, Some(1), true)]));
+        let t = &s.snapshot().targets;
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].kind, TargetKind::Gateway);
+        assert_eq!(s.tracked(), 1, "its state is gone too");
+        // Sorted by kind, then address; unknown ids are ignored.
+        let mut s = Series::default();
+        s.push(with_pings(
+            0,
+            vec![
+                pl("vpn-dns", 1, 1, Some(1), true),
+                pl("gateway", 1, 1, Some(1), true),
+                pl("dns", 1, 1, Some(1), true),
+            ],
+        ));
+        let kinds: Vec<_> = s.snapshot().targets.iter().map(|t| t.kind).collect();
+        assert_eq!(kinds, [TargetKind::Gateway, TargetKind::VpnDns]);
+    }
+
+    #[test]
+    fn target_kinds_and_ms_texts() {
+        assert_eq!(TargetKind::from_id("gateway"), Some(TargetKind::Gateway));
+        assert_eq!(TargetKind::from_id("vpn-endpoint"), Some(TargetKind::VpnEndpoint));
+        assert_eq!(TargetKind::from_id("vpn-dns"), Some(TargetKind::VpnDns));
+        assert_eq!(TargetKind::from_id("remote"), None);
+        let names: Vec<_> = [
+            TargetKind::Gateway,
+            TargetKind::VpnEndpoint,
+            TargetKind::VpnDns,
+            TargetKind::Remote,
+        ]
+        .map(TargetKind::name)
+        .to_vec();
+        assert_eq!(names, ["Gateway", "VPN endpoint", "VPN DNS", "Remote desktop"]);
+    }
+
+    #[test]
+    fn ms_texts() {
+        assert_eq!(ms_text(4200), "4.2 ms");
+        assert_eq!(ms_text(9_949), "9.9 ms");
+        assert_eq!(ms_text(10_000), "10 ms");
+        assert_eq!(ms_text(41_400), "41 ms");
+        assert_eq!(ms_text(0), "0.0 ms");
+    }
+
+    #[test]
+    fn the_latency_tile_wants_all() {
+        let w = want_for(&area_with(b"latency 1x2\n"), false);
+        assert_eq!(w, Want { vpn: false, all: true });
+        assert!(want_for(&area_with(b"-latency 1x2\n"), false).is_none());
     }
 
     #[test]
