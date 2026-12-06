@@ -14,6 +14,14 @@ Commands:
             ethernet.yaml in ~/.config/thinfloe/generated of the user,
             installs them into /etc/netplan and runs netplan apply;
             without a generated wifi.yaml the installed one is removed
+  wg-check <path>
+            {"result": "ok", "reason": ""}: runs wg-quick strip on a copy of
+            the menu's check file (<runtime dir>/thinfloe-wg-check.conf, the
+            only path accepted)
+  wg-apply on|off
+            installs ~/.config/thinfloe/wg0.conf (when present) as
+            /etc/wireguard/wg0.conf and restarts (on) or stops (off)
+            wg-quick@wg0
 
 Exit 0 on success, 1 on a failure, 2 on misuse. A failure prints
 {"result": "failed", "reason": "..."}. Log lines go to stderr and the journal.
@@ -39,6 +47,12 @@ from typing import List, Optional, Tuple
 IP = os.environ.get("TF_NETWORK_IP", "ip")
 IW = os.environ.get("TF_NETWORK_IW", "iw")
 WG = os.environ.get("TF_NETWORK_WG", "wg")
+WG_QUICK = os.environ.get("TF_NETWORK_WG_QUICK", "wg-quick")
+SYSTEMCTL = os.environ.get("TF_NETWORK_SYSTEMCTL", "systemctl")
+JOURNALCTL = os.environ.get("TF_NETWORK_JOURNALCTL", "journalctl")
+ETC_WIREGUARD = os.environ.get("TF_NETWORK_ETC_WG", "/etc/wireguard")
+# None: /run/user/<uid of tfuser>, the directory of the menu's check file.
+RUNTIME_DIR = os.environ.get("TF_NETWORK_RUNTIME")
 SYS_NET = os.environ.get("TF_NETWORK_SYS", "/sys/class/net")
 
 DEFAULT_SCAN_TIMEOUT = 20
@@ -65,14 +79,20 @@ MAX_FILE = 64 * 1024
 LOCK_WAIT = 30
 GENERATE_TIMEOUT = 30
 APPLY_TIMEOUT = 120
+WG_APPLY_TIMEOUT = 60
+WG_CHECK_NAME = "thinfloe-wg-check.conf"
 TEMPLATE_MARKER = "device name of your wifi card"
 INSTALLED = ("wifi.yaml", "ethernet.yaml")
 
-USAGE = "usage: thinfloe-network status | scan | apply"
+USAGE = "usage: thinfloe-network status | scan | apply | wg-check <path> | wg-apply on|off"
 
 
 class NetworkError(Exception):
     """A failure. The text is the reason the menu shows."""
+
+
+class MisuseError(NetworkError):
+    """A call the menu never makes; exit 2."""
 
 
 # ============ Log ============
@@ -609,9 +629,116 @@ def apply_command() -> dict:
     return {"result": "ok", "reason": ""}
 
 
+# ============ WireGuard ============
+
+def runtime_dir() -> str:
+    if RUNTIME_DIR:
+        return RUNTIME_DIR
+    try:
+        return "/run/user/%d" % pwd.getpwnam("tfuser").pw_uid
+    except KeyError:
+        raise NetworkError("user tfuser does not exist")
+
+
+def _reason(text: str, fallback: str) -> str:
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    return " ".join(lines)[:300] or fallback
+
+
+def wg_check(path: str) -> dict:
+    """wg-quick strip on a copy of the menu's check file, named wg0.conf in a
+    private directory of root. Only that one path is read: the menu runs this
+    through sudo, and the path comes from the home of tfuser."""
+    if path != os.path.join(runtime_dir(), WG_CHECK_NAME):
+        raise MisuseError("wg-check takes only the menu's check file")
+    data = read_home_file(path)
+    if data is None:
+        raise NetworkError("The check file is missing")
+    os.makedirs(WORK_DIR, mode=0o700, exist_ok=True)
+    root = tempfile.mkdtemp(dir=WORK_DIR)
+    try:
+        copy = os.path.join(root, "wg0.conf")
+        write_file(copy, data)
+        try:
+            rc, out, err = run([WG_QUICK, "strip", copy], TOOL_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise NetworkError("wg-quick took too long")
+        if rc != 0:
+            raise NetworkError(_reason(err, "wg-quick rejected the configuration"))
+    except OSError as e:
+        raise NetworkError("cannot check the configuration: %s" % (e.strerror or e))
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    return {"result": "ok", "reason": ""}
+
+
+def install_wg_conf(data: bytes) -> None:
+    """Put data at /etc/wireguard/wg0.conf, mode 600, through a temp file."""
+    if os.path.islink(ETC_WIREGUARD):
+        raise NetworkError("/etc/wireguard is a link")
+    os.makedirs(ETC_WIREGUARD, mode=0o700, exist_ok=True)
+    os.chmod(ETC_WIREGUARD, 0o700)
+    dest = os.path.join(ETC_WIREGUARD, "wg0.conf")
+    if os.path.islink(dest):
+        raise NetworkError("wg0.conf in /etc/wireguard is a link")
+    tmp = os.path.join(ETC_WIREGUARD, ".wg0.conf.%d.tmp" % os.getpid())
+    try:
+        write_file(tmp, data)
+        os.rename(tmp, dest)
+    except OSError as e:
+        raise NetworkError("cannot install wg0.conf: %s" % (e.strerror or e))
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    log("installed wg0.conf")
+
+
+def wg_apply(state: str) -> dict:
+    """Install the saved wg0.conf when there is one, then restart (on) or
+    stop (off) wg-quick@wg0."""
+    if state not in ("on", "off"):
+        raise MisuseError(USAGE)
+    try:
+        fd = lock_file()
+    except OSError as e:
+        raise NetworkError("cannot take the lock: %s" % (e.strerror or e))
+    try:
+        path = home_dir()
+        for part in (".config", "thinfloe"):
+            path = os.path.join(path, part)
+            if os.path.islink(path):
+                raise NetworkError("%s is a link" % part)
+        conf = read_home_file(os.path.join(path, "wg0.conf"))
+        if conf is None and state == "on":
+            raise NetworkError("No WireGuard configuration saved")
+        if conf is not None:
+            install_wg_conf(conf)
+        verb = "restart" if state == "on" else "stop"
+        try:
+            rc, _, err = run([SYSTEMCTL, verb, "wg-quick@wg0"], WG_APPLY_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise NetworkError("systemctl %s wg-quick@wg0 took too long" % verb)
+        if rc != 0:
+            fallback = "systemctl %s wg-quick@wg0 failed (exit %d)" % (verb, rc)
+            try:
+                _, out, _ = run([JOURNALCTL, "-u", "wg-quick@wg0", "-n", "5",
+                                 "--no-pager", "-o", "cat"], TOOL_TIMEOUT)
+            except (NetworkError, subprocess.TimeoutExpired):
+                out = ""
+            raise NetworkError(_reason(out, fallback))
+        log("wg-quick@wg0 %s" % verb)
+        return {"result": "ok", "reason": ""}
+    finally:
+        os.close(fd)
+
+
 # ============ Entry point ============
 
-COMMANDS = {"status": status, "scan": scan, "apply": apply_command}
+# name: (function, number of arguments)
+COMMANDS = {"status": (status, 0), "scan": (scan, 0), "apply": (apply_command, 0),
+            "wg-check": (wg_check, 1), "wg-apply": (wg_apply, 1)}
 
 
 def fail(reason: str) -> None:
@@ -624,7 +751,7 @@ def is_root() -> bool:
 
 def main(argv: List[str]) -> int:
     """Exit 0 on success, 1 on a failure, 2 on misuse."""
-    if len(argv) != 1 or argv[0] not in COMMANDS:
+    if not argv or argv[0] not in COMMANDS or len(argv) - 1 != COMMANDS[argv[0]][1]:
         print(USAGE, file=sys.stderr)
         fail(USAGE)
         return 2
@@ -633,7 +760,11 @@ def main(argv: List[str]) -> int:
         fail("needs root")
         return 2
     try:
-        result = COMMANDS[argv[0]]()
+        result = COMMANDS[argv[0]][0](*argv[1:])
+    except MisuseError as e:
+        log("%s refused: %s" % (argv[0], e))
+        fail(str(e))
+        return 2
     except NetworkError as e:
         log("%s failed: %s" % (argv[0], e))
         fail(str(e))
