@@ -121,8 +121,13 @@ Errors        (only when a counter is above 0)
     replaces it. A masked key whose peer has no saved key is an error.
   - Save checks the text: one `[Interface]` with a `PrivateKey`, at
     least one `[Peer]` with `PublicKey` and `AllowedIPs`; keys are
-    44-character base64 of 32 bytes; `wg-quick strip` on a temporary
-    copy succeeds. Hook lines are allowed. An error is shown in the
+    44-character base64 of 32 bytes (checked in the menu); then the
+    menu writes the text to `$XDG_RUNTIME_DIR/thinfloe-wg-check.conf`
+    (0600) and runs `sudo -n thinfloe-network wg-check <path>`, which
+    copies it as root to `/run/thinfloe/network-tmp/<random>/wg0.conf`
+    (wg-quick accepts only a file named `<iface>.conf` and re-runs itself
+    through sudo when not root) and runs `wg-quick strip` on it. Hook lines
+    are allowed. An error is shown in the
     popup and nothing is written.
   - Save writes `~/.config/thinfloe/wg0.conf` atomically, mode 0600, and,
     when the switch is on, applies it (below).
@@ -144,7 +149,10 @@ Errors        (only when a counter is above 0)
 - **Stats** come from `/run/thinfloe/probe` (Part 2's file, whose WireGuard
   lines part 1 already writes). State: `off` (switch off), `starting`
   (on, no handshake yet), `connected` (handshake not older than
-  `HANDSHAKE_FRESH_S`), `no handshake for N min` (warning).
+  `HANDSHAKE_FRESH_S`), `idle` (muted: an older handshake, but nothing
+  was sent since; WireGuard does a handshake only on traffic, so a quiet
+  split tunnel is healthy), `no answer for N min` (warning: bytes were
+  sent since the last handshake and nothing came back).
 - The "Connections now" WireGuard row stays as it is.
 - `config.toml` gets `[wireguard] enabled`; an old config without it
   reads as "on when `wg0.conf` exists", and the first write stores that.
@@ -157,7 +165,7 @@ in the same style (label left, value right, drop order):
 
 | Label | Value | Drop |
 |---|---|---|
-| `VPN` | `connected` (good), `off` (muted), `no handshake 4 min` (warn) | 0 |
+| `VPN` | `connected` (good), `idle`, `off` (muted), `no answer 4 min` (warn) | 0 |
 | `Endpoint` | `198.51.100.7:51820` | 2 |
 | `Handshake` | `42 s ago` | 1 |
 | `Inside` | `41 ms 2 %` (VPN DNS RTT and loss; part 2) | 1 |
@@ -187,15 +195,24 @@ second it:
     that lies inside a peer's `AllowedIPs`; when there is none, no target
     (the owner chose the DNS server; no fallback guessing);
 - pings only targets whose results are used (owner, 2026-12-05). The
-  menu writes `$XDG_RUNTIME_DIR/thinfloe-probe.want` (atomically; one
-  word per line, `vpn` and/or `all`) and rewrites it every 10 s while it
-  holds: `all` while the Latency tile is in the status layout, `vpn`
-  while the VPN tile is in the layout or the Network tab is open. The menu
+  menu writes `/run/user/<uid of tfuser>/thinfloe-probe.want`
+  (atomically; one word per line, `vpn` and/or `all`) and rewrites it
+  every 10 s while it holds: `all` while the Latency tile is *shown* in
+  the status layout, `vpn` while the VPN tile is shown or the Network
+  tab is open. A hidden element is still a line of the layout (`-<id>`),
+  so "in the layout" is not enough; a test checks that the default layout
+  writes no want file. The service finds the uid with `getent passwd
+  tfuser`, opens the file with `O_NOFOLLOW|O_NONBLOCK`, accepts a
+  regular file only and reads at most 256 bytes. The menu
   removes the file when it ends; the service ignores a file older than
   30 s, so a crashed menu stops the pings. Without a fresh file the
-  service only reads `wg show` and the counters, which sends nothing;
+  service does nothing but look at the want file every 10 s: no `wg`
+  call, no ping. With `vpn` or `all` it reads `wg show` and the
+  counters once a second; the WireGuard lines of the band and the VPN
+  tile therefore exist only while one of them is shown;
 - sends one ICMP echo to each wanted target, waits at most 1 s for the answers
-  together (one raw socket per mark, ident per target), and writes the
+  together (one raw socket per address family and mark, IPv4 and IPv6
+  alike, ident per target), and writes the
   file atomically.
 
 `/run/thinfloe/probe` (mode 0644) is a contract between the service, its
@@ -247,10 +264,12 @@ default: no).
   OxuLnk's client speaks OxuVNC over one WebSocket (`wss:`) to its
   master (OxuLnk spec 2026-05-19, multiplexed transport). So `tcp_info`
   covers both; no UDP source is needed.
-- **Which programs:** a process whose executable (`/proc/<pid>/exe`) is
-  the ThinLinc client or the OxuLnk client, or a child of one (ThinLinc
-  runs `ssh` under `tlclient`). Loopback connections are left out. The
-  executable paths come from the add-on descriptions.
+- **Which programs:** the processes the menu itself started from the
+  ThinLinc and OxuLnk tiles (the menu knows their pids and which tile),
+  and all their descendants (ThinLinc runs `ssh` under `tlclient`),
+  found through `/proc/<pid>/stat` parent links. Not by
+  `/proc/<pid>/exe`: `Exec=oxulnk-desktop` has no path, and a wrapper
+  script shows as its interpreter. Loopback connections are left out.
 - **Rows** for the connection with the most bytes received (others as
   `+N`):
 
@@ -262,7 +281,7 @@ default: no).
 | `Down` | `4.2 MB/s` now, `peak 11 MB/s` |
 | `Up` | `120 kB/s` |
 | `Retrans` | `3/s` (warn above 0 over the last 10 s), from `tcpi_total_retrans` |
-| `Via` | `VPN` when the route to the server goes through `wg0` |
+| `Via` | `VPN` when the socket's local address is one of `wg0`'s addresses (the main table misses wg-quick's table 51820 for a full tunnel) |
 
 - **Capacity:** the client cannot measure the line's spare capacity (the
   sender knows its congestion window; for screen data that is the
@@ -313,4 +332,5 @@ default: no).
   `resolvectl` and `Provides: resolvconf` (checked on 24.04's package).
   Confirm the link survives `slim-rootfs.sh` and that a conf with
   `DNS =` comes up; `DNS =` is accepted as written, never rewritten.
-- `wg-quick strip` accepts a path to a conf outside `/etc/wireguard`.
+- `wg-quick strip` accepts a path outside `/etc/wireguard` only when the
+  file is named `<iface>.conf` (checked in the image's wg-quick).
