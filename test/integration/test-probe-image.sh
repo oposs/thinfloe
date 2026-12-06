@@ -40,8 +40,13 @@ unsquashfs -d "$ROOT" -f "$SQSH" "${FILES[@]}" >/dev/null 2>&1
 
 [[ -x "$ROOT/usr/libexec/thinfloe/thinfloe-probe" ]] \
     || fail "/usr/libexec/thinfloe/thinfloe-probe is missing or not executable"
-[[ -e "$ROOT/etc/systemd/system/multi-user.target.wants/thinfloe-probe.service" ]] \
-    || fail "thinfloe-probe.service is not enabled (multi-user.target.wants)"
+# systemctl enable makes an absolute link; do not follow it onto the host.
+L="$ROOT/etc/systemd/system/multi-user.target.wants/thinfloe-probe.service"
+if [[ ! -L "$L" ]]; then
+    fail "thinfloe-probe.service is not enabled (multi-user.target.wants link missing)"
+elif [[ "$(readlink "$L")" != /etc/systemd/system/thinfloe-probe.service ]]; then
+    fail "multi-user.target.wants link target is $(readlink "$L")"
+fi
 for f in usr/bin/wg usr/bin/wg-quick usr/sbin/resolvconf; do
     # A link may point into the image; test it there, not on this host.
     if ! { [[ -e "$ROOT/$f" ]] || [[ -L "$ROOT/$f" ]]; }; then
