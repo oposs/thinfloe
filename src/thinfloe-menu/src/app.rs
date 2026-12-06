@@ -317,9 +317,12 @@ impl Samplers {
         self
     }
 
-    /// Stop asking the probe service and take the want file away.
+    /// Stop asking the probe service and take the want file away, under the
+    /// want's lock: the sampler writes the file under it too, so it cannot
+    /// write it again after the removal.
     fn stop_probe(&self, want_file: Option<&std::path::Path>) {
-        *self.probe_want.lock().unwrap_or_else(|e| e.into_inner()) = crate::probe::Want::default();
+        let mut want = self.probe_want.lock().unwrap_or_else(|e| e.into_inner());
+        *want = crate::probe::Want::default();
         if let Some(p) = want_file {
             crate::probe::remove_want(p);
         }

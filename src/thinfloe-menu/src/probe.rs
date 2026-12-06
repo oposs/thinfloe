@@ -120,9 +120,13 @@ pub struct Reading {
     pub pings: Vec<PingLine>,
 }
 
-/// Printable text of at most `MAX_TEXT` characters.
+/// Printable text of at most `MAX_TEXT` characters, without the bidi
+/// overrides and isolates (U+202A-E, U+2066-9) that would reorder it.
 fn clean(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).take(MAX_TEXT).collect()
+    s.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(MAX_TEXT)
+        .collect()
 }
 
 fn num(s: &str) -> Option<u64> {
@@ -367,7 +371,9 @@ impl TargetState {
                 if sent == 0 {
                     (Sample::Gap, 0, 0)
                 } else if answered > 0 {
-                    (Sample::Rtt(rtt.or(self.last_rtt).unwrap_or(0)), sent, answered)
+                    // Answered, but no round trip known yet: no time to plot.
+                    let sample = rtt.or(self.last_rtt).map_or(Sample::Gap, Sample::Rtt);
+                    (sample, sent, answered)
                 } else {
                     (Sample::Lost, sent, 0)
                 }
@@ -452,6 +458,8 @@ pub struct Series {
 impl Series {
     pub fn push(&mut self, r: Reading) {
         let mut unanswered = false;
+        // A peer the reading does not list is forgotten.
+        self.base.retain(|k, _| r.peers.iter().any(|p| p.public_key == *k));
         for p in &r.peers {
             let base = *self
                 .base
@@ -474,7 +482,8 @@ impl Series {
 
     /// One sample per reading second for every target; seconds skipped
     /// between two readings are gaps. A target unseen for more than
-    /// `WINDOW` seconds is forgotten.
+    /// `WINDOW` seconds is forgotten, a repeated line of one target is
+    /// ignored, and no new target is taken on beyond `MAX_PINGS`.
     fn sample(&mut self, r: &Reading) {
         let dt = match self.last_time {
             None => 1,
@@ -489,6 +498,12 @@ impl Series {
                 continue;
             };
             let key = (kind, p.address.clone());
+            if seen.contains(&key) {
+                continue;
+            }
+            if !self.targets.contains_key(&key) && self.targets.len() >= MAX_PINGS {
+                continue;
+            }
             let t = match self.targets.get_mut(&key) {
                 Some(t) => {
                     t.gaps(dt - 1);
@@ -509,8 +524,9 @@ impl Series {
     }
 
     /// Time passes without a new reading: once the last one is older than
-    /// `STALE_S`, the targets are not present and every second since adds a
-    /// gap to their history. Returns whether anything changed.
+    /// `STALE_S`, the targets are not present and every second since that
+    /// is over adds a gap to their history (the current one is left to a
+    /// reading that may still come). Returns whether anything changed.
     pub fn tick(&mut self, now_epoch: u64) -> bool {
         let Some(time) = self.last.reading.as_ref().map(|r| r.time) else {
             return false;
@@ -519,12 +535,13 @@ impl Series {
             return false;
         }
         let from = self.last_time.unwrap_or(time);
-        let dt = now_epoch.saturating_sub(from);
+        let over = now_epoch - 1;
+        let dt = over.saturating_sub(from);
         if dt > 0 {
             for t in self.targets.values_mut() {
                 t.gaps(dt);
             }
-            self.last_time = Some(now_epoch);
+            self.last_time = Some(over);
         }
         self.targets
             .retain(|_, t| now_epoch.saturating_sub(t.last_seen) <= WINDOW as u64);
@@ -601,13 +618,26 @@ pub fn remove_want(path: &Path) {
 /// Start the sampler thread. Each second it looks at `want`: nothing wanted
 /// removes the want file it wrote (once) and reads nothing; otherwise it
 /// writes the want file when the want changed or `WANT_EVERY` passed, reads
-/// `file` and calls `wake` when the snapshot changed. The thread ends when
-/// the caller drops `want`.
+/// `file` and calls `wake` when the snapshot changed. The want file is
+/// written under `want`'s lock, so a caller that clears `want` and removes
+/// the file under that lock (`App`'s `stop_probe`) cannot have it written
+/// again behind its back. The thread ends when the caller drops `want`.
 pub fn spawn(
     file: PathBuf,
     want_file: Option<PathBuf>,
     want: Arc<Mutex<Want>>,
     wake: impl Fn() + Send + 'static,
+) -> Arc<Mutex<Series>> {
+    spawn_every(file, want_file, want, wake, SAMPLE_EVERY)
+}
+
+/// `spawn`, looking every `every` (tests).
+fn spawn_every(
+    file: PathBuf,
+    want_file: Option<PathBuf>,
+    want: Arc<Mutex<Want>>,
+    wake: impl Fn() + Send + 'static,
+    every: Duration,
 ) -> Arc<Mutex<Series>> {
     let series: Arc<Mutex<Series>> = Arc::default();
     let shared = series.clone();
@@ -616,8 +646,10 @@ pub fn spawn(
         let mut shown: Option<Reading> = None;
         // The caller's copy is the other holder.
         while Arc::strong_count(&want) > 1 {
-            let w = *want.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = want.lock().unwrap_or_else(|e| e.into_inner());
+            let w = *guard;
             if w.is_none() {
+                drop(guard);
                 if written.take().is_some()
                     && let Some(p) = &want_file
                 {
@@ -633,6 +665,7 @@ pub fn spawn(
                         Err(e) => eprintln!("thinfloe-menu: cannot write {}: {e}", p.display()),
                     }
                 }
+                drop(guard);
                 let changed = match read(&file) {
                     Some(r) if shown.as_ref() != Some(&r) => {
                         shown = Some(r.clone());
@@ -651,7 +684,7 @@ pub fn spawn(
                     wake();
                 }
             }
-            std::thread::sleep(SAMPLE_EVERY);
+            std::thread::sleep(every);
         }
         if written.is_some()
             && let Some(p) = &want_file
@@ -724,22 +757,85 @@ mod tests {
         let t = &s.snapshot().targets[0];
         assert!(t.present);
         let n = t.samples.len();
+        // The seconds that are over are gaps; the current one is not yet.
         assert!(s.tick(102 + STALE_S + 5));
         let t = s.snapshot().targets[0].clone();
         assert!(!t.present);
         assert_eq!(ping_text(&t), ("no data".into(), Tone::Muted));
-        assert_eq!(t.samples.len(), n + 5 + STALE_S as usize);
+        assert_eq!(t.samples.len(), n + 4 + STALE_S as usize);
         assert!(t.samples[n..].iter().all(|x| *x == Sample::Gap));
         // One more second is one more gap; a repeat of the same second is none.
         assert!(s.tick(102 + STALE_S + 6));
         assert!(!s.tick(102 + STALE_S + 6));
-        assert_eq!(s.snapshot().targets[0].samples.len(), n + 6 + STALE_S as usize);
+        assert_eq!(s.snapshot().targets[0].samples.len(), n + 5 + STALE_S as usize);
         // The probe comes back: the gap is not counted twice.
         s.push(pinged(102 + STALE_S + 8, 9));
         let t = &s.snapshot().targets[0];
         assert!(t.present);
         assert_eq!(t.samples.len(), n + 8 + STALE_S as usize);
         assert!(matches!(t.samples.last(), Some(Sample::Rtt(_))));
+    }
+
+    #[test]
+    fn a_reading_in_the_second_of_a_tick_is_sampled() {
+        let mut s = Series::default();
+        for i in 0..3 {
+            s.push(pinged(100 + i, 1 + i));
+        }
+        assert!(s.tick(112));
+        assert!(!s.snapshot().targets[0].present);
+        s.push(pinged(112, 4));
+        let t = &s.snapshot().targets[0];
+        assert!(t.present, "the reading of second 112 is shown at once");
+        assert_eq!(ping_text(t), ("20 ms".into(), Tone::Normal));
+        assert_eq!(t.samples.len(), 13);
+        assert_eq!(t.samples.last(), Some(&Sample::Rtt(20_000)));
+    }
+
+    #[test]
+    fn a_gone_peer_is_forgotten() {
+        let mut s = Series::default();
+        s.push(reading(100, 90, 10, 10));
+        let mut other = reading(101, 90, 10, 10);
+        other.peers[0].public_key = "OTHER".into();
+        s.push(other);
+        assert_eq!(s.base.keys().collect::<Vec<_>>(), ["OTHER"]);
+    }
+
+    #[test]
+    fn an_answer_without_any_round_trip_is_a_gap() {
+        let mut s = Series::default();
+        s.push(with_pings(100, vec![pl("gateway", 0, 0, None, false)]));
+        s.push(with_pings(101, vec![pl("gateway", 1, 1, None, true)]));
+        let t = &s.snapshot().targets[0];
+        assert_eq!(t.samples, [Sample::Gap, Sample::Gap]);
+        assert_eq!(t.loss_pct, Some(0.0), "the answer still counts");
+    }
+
+    #[test]
+    fn a_repeated_ping_line_is_one_sample() {
+        let mut s = Series::default();
+        let line = pl("gateway", 1, 1, Some(900), true);
+        s.push(with_pings(100, vec![line.clone(), line]));
+        assert_eq!(s.snapshot().targets[0].samples, [Sample::Rtt(900)]);
+    }
+
+    #[test]
+    fn targets_are_bounded() {
+        let mut s = Series::default();
+        let many = |time: u64, from: usize| {
+            let pings = (from..from + MAX_PINGS)
+                .map(|i| PingLine {
+                    address: format!("10.0.{}.{}", i / 256, i % 256),
+                    ..pl("gateway", 1, 1, Some(1), true)
+                })
+                .collect();
+            with_pings(time, pings)
+        };
+        s.push(many(100, 0));
+        s.push(many(101, MAX_PINGS));
+        s.push(many(102, 2 * MAX_PINGS));
+        assert!(s.tracked() <= MAX_PINGS, "{} targets kept", s.tracked());
     }
 
     #[test]
@@ -799,6 +895,9 @@ mod tests {
         let r = parse(&format!("peer\ta\u{1b}[31mb\t{long}\t0\t0\t0\n"));
         assert_eq!(r.peers[0].public_key, "a[31mb");
         assert_eq!(r.peers[0].endpoint.as_ref().unwrap().chars().count(), 64);
+        // Bidi overrides and isolates would reorder the text around them.
+        let r = parse("peer\ta\u{202e}b\u{2066}c\u{202a}d\u{2069}e\t-\t0\t0\t0\n");
+        assert_eq!(r.peers[0].public_key, "abcde");
     }
 
     #[test]
@@ -871,6 +970,9 @@ mod tests {
         assert_eq!(t(reading(now, now - 179, 0, 0), SET), Tunnel::Connected);
         assert_eq!(t(reading(now, now - 180, 0, 0), SET), Tunnel::Connected);
         assert_eq!(t(reading(now, now - 181, 0, 0), SET), Tunnel::Idle);
+        let mut unanswered = snap(reading(now, now - 400, 0, 0));
+        unanswered.sent_unanswered = true;
+        assert_eq!(tunnel(Some(&unanswered), SET, now), Tunnel::NoAnswer { minutes: 6 });
         assert_eq!(Tunnel::NoConf.word(), "No VPN set up");
         assert_eq!(Tunnel::Off.word(), "off");
         assert_eq!(Tunnel::NoData.word(), "no data");
@@ -1133,7 +1235,8 @@ mod tests {
         let (file, want_file) = (d.join("probe"), d.join("want"));
         std::fs::write(&file, "time\t1\nwg\tup\t-\t0\t0\t0\t0\n").unwrap();
         let want = Arc::new(Mutex::new(Want { vpn: true, all: false }));
-        let series = spawn(file, Some(want_file.clone()), want.clone(), || {});
+        let every = Duration::from_millis(50);
+        let series = spawn_every(file, Some(want_file.clone()), want.clone(), || {}, every);
         wait_for("the want file", || {
             std::fs::read_to_string(&want_file).is_ok_and(|t| t == "vpn\n")
         });
@@ -1142,7 +1245,7 @@ mod tests {
         wait_for("the want file gone", || !want_file.exists());
         // Not ours: a file that appears while nothing is wanted stays.
         std::fs::write(&want_file, "mine\n").unwrap();
-        std::thread::sleep(Duration::from_millis(2500));
+        std::thread::sleep(every * 5);
         assert_eq!(std::fs::read_to_string(&want_file).unwrap(), "mine\n");
     }
 
