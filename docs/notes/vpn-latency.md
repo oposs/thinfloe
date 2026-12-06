@@ -70,8 +70,10 @@ that file every 10 s and makes no `wg` call. While a fresh want file holds
 `vpn` or `all` it reads `wg show wg0 dump` and the interface counters once a
 second and writes the probe file. A round whose `wg show` and route read left
 less than 0.2 s of its second to wait for answers is not counted (no false
-loss). A round that fails (a `wg` error, say) is logged and tried again
-within the second while the want stays. Without a want it removes the probe
+loss). A round that fails (a `wg` error, say) is tried again within the second
+while the want stays; the log gets the first failure, then the same one at
+most once a minute, a changed one at once, and one line when rounds work
+again. Without a want it removes the probe
 file. `thinfloe-probe --once`, which the image test runs, makes one round
 without pings: its probe file has no `ping` lines.
 The private key and the preshared keys of the dump are dropped in the

@@ -40,6 +40,7 @@ WORDS = ("vpn", "all")
 IFACE = "wg0"
 IFF_UP = 0x1
 ROUND_S = 1.0
+LOG_AGAIN_S = 60  # a repeating fault is logged again after this long
 MIN_COLLECT_S = 0.2  # less left after the send: the round is not counted
 SO_MARK = 36
 RTF_GATEWAY = 0x2
@@ -339,12 +340,37 @@ def ping_lines(ts, rtts, counts):
     return out
 
 
+class FaultLog:
+    """Rate limit for the log of failed rounds: a fault is logged the first
+    time, again when its message changes or LOG_AGAIN_S has passed, and the
+    recovery once. A wg that fails for good writes one line a minute, not
+    one a second."""
+
+    def __init__(self):
+        self.msg = None
+        self.logged = 0.0
+
+    def fail(self, msg, now):
+        """Whether to log `msg` at monotonic `now`."""
+        if msg == self.msg and now - self.logged < LOG_AGAIN_S:
+            return False
+        self.msg, self.logged = msg, now
+        return True
+
+    def ok(self):
+        """Whether to log a recovery (once after a fault)."""
+        was, self.msg = self.msg, None
+        return was is not None
+
+
 class Prober:
-    """The state that lives across rounds: the pinger and the counts."""
+    """The state that lives across rounds: the pinger, the counts and the
+    fault log."""
 
     def __init__(self, pinger=None):
         self.pinger = pinger or Pinger()
         self.counts = Counts()
+        self.faults = FaultLog()
 
     def reset(self):
         self.pinger.close()
@@ -473,8 +499,11 @@ def run_round(prober):
     started = time.monotonic()
     try:
         wanted = step(time.time(), prober, started + ROUND_S)
+        if prober.faults.ok():
+            print("thinfloe-probe: rounds work again", file=sys.stderr, flush=True)
     except Exception as e:  # one bad round must not end the service
-        print(f"thinfloe-probe: {e}", file=sys.stderr, flush=True)
+        if prober.faults.fail(str(e), started):
+            print(f"thinfloe-probe: {e}", file=sys.stderr, flush=True)
         # A failed round the menu still wants is tried again within the second.
         wanted = wanted_now()
     # One sample a second: the answers' wait counts against the second.

@@ -7,6 +7,7 @@ a directory built here.
 """
 
 import importlib.machinery
+import io
 import importlib.util
 import os
 import socket
@@ -473,6 +474,41 @@ class LoopTests(Base):
             self.assertLessEqual(pr.run_round(prober), pr.ROUND_S)
             want.unlink()
             self.assertEqual(pr.run_round(prober), pr.IDLE_EVERY)
+
+
+class FaultLogTests(unittest.TestCase):
+    def test_a_repeating_fault_is_logged_once_a_minute(self):
+        log = pr.FaultLog()
+        self.assertTrue(log.fail("wg: exit 1", 100.0))
+        self.assertFalse(log.fail("wg: exit 1", 101.0))
+        self.assertFalse(log.fail("wg: exit 1", 159.0))
+        self.assertTrue(log.fail("wg: exit 1", 160.0), "again after 60 s")
+        self.assertTrue(log.fail("wg: exit 2", 161.0), "a new message at once")
+        self.assertTrue(log.ok(), "the recovery once")
+        self.assertFalse(log.ok())
+        self.assertTrue(log.fail("wg: exit 2", 162.0), "a fault after recovery")
+
+    def test_run_round_logs_a_failing_wg_once(self):
+        d = tempfile.TemporaryDirectory(prefix="tf-probe-")
+        self.addCleanup(d.cleanup)
+        d = Path(d.name)
+        script = d / "wg"
+        script.write_text("#!/bin/sh\nexit 1\n")
+        script.chmod(0o755)
+        sys_net = d / "sys" / "wg0"
+        sys_net.mkdir(parents=True)
+        (sys_net / "flags").write_text("0x91\n")
+        want = d / "want"
+        want.write_text("vpn\n")
+        prober = pr.Prober(pr.Pinger(lambda f: FakeSock(f, []),
+                                     select_fn=lambda r, w, x, t: ([], [], [])))
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"TF_PROBE_WANT": str(want), "TF_PROBE_SYS": str(d / "sys"),
+                                          "TF_PROBE_WG": str(script), "TF_PROBE_OUT": str(d / "probe")}), \
+                mock.patch("sys.stderr", err):
+            for _ in range(3):
+                pr.run_round(prober)
+        self.assertEqual(len(err.getvalue().splitlines()), 1, err.getvalue())
 
 
 class SlowRoundTests(unittest.TestCase):
