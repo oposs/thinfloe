@@ -88,5 +88,6 @@ pub mod ui;
 pub mod upgrade;
 pub mod upgrade_proto;
 pub mod upgrade_ui;
+pub mod wgband;
 pub mod wgconf;
 pub mod windows;

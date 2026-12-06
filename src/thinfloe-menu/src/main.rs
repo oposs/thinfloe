@@ -250,6 +250,7 @@ fn build_menu(marker: settings::RetryMarker, mode: OpenMode) -> Built {
     let keyboard_cfg = opened.store.cfg.keyboard.clone();
     let time_cfg = opened.store.cfg.time.clone();
     let share_cfg = opened.store.cfg.share.clone();
+    let wireguard_cfg = opened.store.cfg.wireguard.clone();
     let public_ip = thinfloe_menu::publicip::PublicIpPrefs {
         on: opened.store.cfg.network.public_ip,
         url: opened.store.cfg.network.public_ip_url.clone(),
@@ -277,6 +278,7 @@ fn build_menu(marker: settings::RetryMarker, mode: OpenMode) -> Built {
         eject_cmd: jobs::default_eject_cmd(),
         hardware_roots: thinfloe_menu::hardware::Roots::system(),
         time: thinfloe_menu::timetab::TimePaths::system(),
+        wg_check: jobs::wg_check_path(),
     };
     let mut grid = tiles::load(&shipped, &user_dir());
     let path = program_path();
@@ -306,6 +308,9 @@ fn build_menu(marker: settings::RetryMarker, mode: OpenMode) -> Built {
     menu.network.time_mut().set_zones(thinfloe_menu::timecfg::read_zones());
     menu.network.time_mut().set_cfg(time_cfg);
     menu.network.share_mut().set_cfg(share_cfg);
+    menu.network
+        .wireguard_mut()
+        .set_loaded(jobs::wg_load(&paths).ok().flatten(), wireguard_cfg);
     menu.network.share_mut().set_host(thinfloe_menu::header::host_name());
     menu.keyboard = keyboard::KeyboardTab::new(keyboard_cfg, registry);
     menu.config_notes = config_notes;

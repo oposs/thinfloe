@@ -214,6 +214,14 @@ pub enum Job {
     PublicIpSave(crate::publicip::PublicIpPrefs),
     /// Write `[time]` and install it as root.
     TimeSave(crate::config::TimeCfg),
+    /// Check, keep and install the VPN configuration.
+    WgSave {
+        text: String,
+        store_enabled: Option<bool>,
+        apply: bool,
+    },
+    /// Write the VPN switch and start or stop the tunnel.
+    WgSwitch(bool),
     /// Write the keyboard choice and tell the compositor.
     KeyboardApply(crate::config::Keyboard),
     /// Remove the migration report from `[notice]`.
@@ -381,6 +389,8 @@ pub struct Menu {
     /// The time save that runs, and the one waiting for it.
     time_running: Option<crate::config::TimeCfg>,
     time_next: Option<crate::config::TimeCfg>,
+    /// A WireGuard save or switch runs (the band lets one at a time).
+    wg_running: bool,
     /// A Save-On-Exit program ended while the end-of-session question
     /// waited for an add-on job: the save is done only if the person stays.
     deferred_save: bool,
@@ -475,6 +485,7 @@ impl Menu {
             public_ip_next: None,
             time_running: None,
             time_next: None,
+            wg_running: false,
             deferred_save: false,
             last_check: None,
             retry_marker: RetryMarker::memory(),
@@ -508,10 +519,12 @@ impl Menu {
         let public_ip = self.network.public_ip().clone();
         let time = std::mem::take(self.network.time_mut());
         let share = std::mem::take(self.network.share_mut());
+        let wireguard = std::mem::take(self.network.wireguard_mut());
         self.network = NetTab::new(!usb);
         self.network.set_public_ip(public_ip);
         *self.network.time_mut() = time;
         *self.network.share_mut() = share;
+        *self.network.wireguard_mut() = wireguard;
     }
 
     /// Show `tab` of the Settings screen. Leaving the Network tab is leaving
@@ -541,6 +554,14 @@ impl Menu {
             .into_iter()
             .find_map(|e| self.network.event(e, false))?;
         self.net_request(r)
+    }
+
+    /// A WireGuard job ended: a logout that waited for it goes on.
+    fn after_wg(&mut self, now: Instant) -> Option<Effect> {
+        match self.logout {
+            Some(Logout::WaitSave) if !self.save.running => self.logout_after_jobs(now),
+            _ => None,
+        }
     }
 
     /// Start a time save, or keep it for when the running one ends; a
@@ -577,6 +598,21 @@ impl Menu {
             NetRequest::SavePublicIp(prefs) => return self.write_public_ip(prefs),
             NetRequest::SaveTime(cfg) => return self.write_time(cfg),
             NetRequest::SaveShare(cfg) => return Some(Effect::Share(cfg)),
+            NetRequest::Wireguard(r) => {
+                self.wg_running = true;
+                match r {
+                    crate::wgband::WgRequest::Save {
+                        text,
+                        store_enabled,
+                        apply,
+                    } => Job::WgSave {
+                        text,
+                        store_enabled,
+                        apply,
+                    },
+                    crate::wgband::WgRequest::Switch(on) => Job::WgSwitch(on),
+                }
+            }
         };
         Some(Effect::Start(job))
     }
@@ -1652,7 +1688,12 @@ impl Menu {
             self.logout = Some(Logout::Failed { message });
             return None;
         }
-        if self.save.running || self.status_writing || self.public_ip_running.is_some() || self.time_running.is_some() {
+        if self.save.running
+            || self.status_writing
+            || self.public_ip_running.is_some()
+            || self.time_running.is_some()
+            || self.wg_running
+        {
             // The logout save follows; a queued one would only repeat it.
             // A status layout or public IP write still running (or queued
             // behind one) ends first: the save started beside it and the
@@ -1963,6 +2004,40 @@ impl Menu {
                     Some(Logout::WaitSave) if !self.save.running => self.logout_after_jobs(now),
                     _ => None,
                 }
+            }
+            JobResult::WgSaved { text, result } => {
+                use crate::jobs::WgFail;
+                match &result {
+                    Err(WgFail::Refused(e)) => self
+                        .log
+                        .note(Kind::Warn, format!("The VPN configuration was refused: {e}.")),
+                    Err(WgFail::NotSaved(e)) => self
+                        .log
+                        .note(Kind::Warn, format!("The VPN configuration could not be saved: {e}.")),
+                    Err(WgFail::NotApplied(e)) => self.log.note(
+                        Kind::Warn,
+                        format!("The VPN configuration was saved but not applied: {e}."),
+                    ),
+                    Ok(()) => {}
+                }
+                self.wg_running = false;
+                self.network.wireguard_mut().saved(&text, result);
+                self.after_wg(now)
+            }
+            JobResult::WgSwitched { on, result } => {
+                use crate::jobs::WgFail;
+                match &result {
+                    Err(WgFail::Refused(e) | WgFail::NotSaved(e)) => self
+                        .log
+                        .note(Kind::Warn, format!("The VPN switch could not be saved: {e}.")),
+                    Err(WgFail::NotApplied(e)) => self
+                        .log
+                        .note(Kind::Warn, format!("The VPN switch was saved but not applied: {e}.")),
+                    Ok(()) => {}
+                }
+                self.wg_running = false;
+                self.network.wireguard_mut().switched(on, result);
+                self.after_wg(now)
             }
             JobResult::MonTakenOver(r) => {
                 let ok = r.is_ok();
@@ -2628,6 +2703,80 @@ mod tests {
             Some(Effect::Start(Job::Save))
         );
         assert_eq!(m.network.error(), Some("disk full"));
+    }
+
+    #[test]
+    fn wireguard_requests_become_jobs() {
+        use crate::jobs::WgFail;
+        use crate::wgband::WgEvent;
+        const K1: &str = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+        const K2: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+        let text = format!(
+            "[Interface]\nPrivateKey = {K1}\nAddress = 10.8.0.2/24\n\n\
+             [Peer]\nPublicKey = {K2}\nEndpoint = vpn.example:51820\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        let now = Instant::now();
+        let mut m = net_menu(false);
+        let wg = |m: &mut Menu, e: WgEvent| net(m, NetEvent::Wireguard(e));
+        // The editor's first save stores what was shown.
+        assert_eq!(wg(&mut m, WgEvent::OpenEdit), None);
+        assert_eq!(wg(&mut m, WgEvent::EditText(text.clone())), None);
+        assert_eq!(
+            wg(&mut m, WgEvent::Save),
+            Some(Effect::Start(Job::WgSave {
+                text: text.clone(),
+                store_enabled: Some(false),
+                apply: false,
+            }))
+        );
+        // A refused one keeps the editor; the note is in the log.
+        assert_eq!(
+            m.finished(
+                JobResult::WgSaved {
+                    text: text.clone(),
+                    result: Err(WgFail::Refused("bad endpoint".into())),
+                },
+                now
+            ),
+            None
+        );
+        assert_eq!(
+            m.network.wireguard().editor().and_then(|e| e.error.as_deref()),
+            Some("bad endpoint")
+        );
+        assert!(wg(&mut m, WgEvent::Save).is_some());
+        assert_eq!(
+            m.finished(
+                JobResult::WgSaved {
+                    text: text.clone(),
+                    result: Ok(()),
+                },
+                now
+            ),
+            None
+        );
+        assert!(m.network.wireguard().has_conf());
+        // The switch.
+        assert_eq!(
+            wg(&mut m, WgEvent::Switch(true)),
+            Some(Effect::Start(Job::WgSwitch(true)))
+        );
+        assert!(m.network.wireguard().enabled());
+        // A restart while it runs saves the home once it has ended.
+        m.screen = Screen::Grid;
+        assert_eq!(m.activate(4, now), None);
+        assert_eq!(
+            m.finished(
+                JobResult::WgSwitched {
+                    on: true,
+                    result: Err(WgFail::NotSaved("disk full".into())),
+                },
+                now
+            ),
+            Some(Effect::Start(Job::Save))
+        );
+        assert!(!m.network.wireguard().enabled(), "the switch goes back");
+        assert_eq!(m.network.wireguard().error(), Some("disk full"));
     }
 
     #[test]

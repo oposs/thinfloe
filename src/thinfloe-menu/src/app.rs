@@ -763,6 +763,14 @@ fn panic_result(job: &Job) -> JobResult {
         Job::StatusSave(_) => JobResult::StatusSaved(Err(e)),
         Job::PublicIpSave(_) => JobResult::PublicIpSaved(Err(e)),
         Job::TimeSave(_) => JobResult::TimeSaved(Err(jobs::TimeSaveFail::NotApplied(e))),
+        Job::WgSave { text, .. } => JobResult::WgSaved {
+            text: text.clone(),
+            result: Err(jobs::WgFail::NotSaved(e)),
+        },
+        Job::WgSwitch(on) => JobResult::WgSwitched {
+            on: *on,
+            result: Err(jobs::WgFail::NotSaved(e)),
+        },
         Job::KeyboardApply(kb) => JobResult::KeyboardApplied {
             kb: kb.clone(),
             result: Err(e),
@@ -913,6 +921,18 @@ fn job_result(
         Job::StatusSave(text) => JobResult::StatusSaved(jobs::status_save(&paths.config, text.as_deref())),
         Job::PublicIpSave(prefs) => JobResult::PublicIpSaved(jobs::public_ip_save(paths, &prefs)),
         Job::TimeSave(cfg) => JobResult::TimeSaved(jobs::time_save(paths, &cfg, feed)),
+        Job::WgSave {
+            text,
+            store_enabled,
+            apply,
+        } => {
+            let result = jobs::wg_save(paths, &text, store_enabled, apply, feed);
+            JobResult::WgSaved { text, result }
+        }
+        Job::WgSwitch(on) => JobResult::WgSwitched {
+            on,
+            result: jobs::wg_switch(paths, on, feed),
+        },
         Job::KeyboardApply(kb) => {
             let result = jobs::keyboard_apply(paths, &kb, feed);
             JobResult::KeyboardApplied { kb, result }
@@ -1079,17 +1099,6 @@ fn probe_view(
 ) -> (Option<crate::probe::Snapshot>, crate::probe::VpnSetup) {
     let setup = if want.vpn { setup() } else { Default::default() };
     (snap.filter(|_| !want.is_none()), setup)
-}
-
-/// Whether a VPN is set up and switched on: `wg0.conf` exists, and the
-/// `[wireguard]` switch, else that file, says on.
-fn vpn_setup(store: &Mutex<crate::store::ConfigStore>) -> crate::probe::VpnSetup {
-    let store = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let conf = store.dir.wg0().exists();
-    crate::probe::VpnSetup {
-        conf,
-        enabled: store.cfg.wireguard.effective(conf),
-    }
 }
 
 /// Whether the hardware sampler reads: not while a window covers the menu,
@@ -1313,6 +1322,7 @@ impl App {
             eject_cmd: self.cfg.paths.eject_cmd.clone(),
             hardware_roots: self.cfg.paths.hardware_roots.clone(),
             time: self.cfg.paths.time.clone(),
+            wg_check: self.cfg.paths.wg_check.clone(),
         };
         std::thread::spawn(move || {
             // The loop is gone only when the menu is exiting; nothing to tell.
@@ -1406,7 +1416,7 @@ impl App {
         let (network, hardware, probe) = self.samplers.copies();
         // The want of this frame, not the sampler's from the last one.
         let want = crate::probe::want_for(&self.cfg.menu.status, self.cfg.menu.network_tab_open());
-        let (probe, setup) = probe_view(probe, want, || vpn_setup(&self.cfg.paths.config));
+        let (probe, setup) = probe_view(probe, want, || self.cfg.menu.network.wireguard().setup());
         self.cfg.menu.set_probe(probe, setup);
         if let Some(snap) = network {
             self.cfg.menu.set_network(snap);
@@ -2136,6 +2146,7 @@ mod tests {
             eject_cmd: jobs::default_eject_cmd(),
             hardware_roots: crate::hardware::Roots::under(Path::new("/nonexistent/hw")),
             time: crate::timetab::TimePaths::under(Path::new("/nonexistent/time")),
+            wg_check: PathBuf::from("/nonexistent/wg-check.conf"),
         }
     }
 

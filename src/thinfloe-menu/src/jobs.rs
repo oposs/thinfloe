@@ -184,6 +184,16 @@ pub enum JobResult {
     PublicIpSaved(Result<(), String>),
     /// The time setting was written and handed to `thinfloe-time apply`.
     TimeSaved(Result<(), TimeSaveFail>),
+    /// The WireGuard editor's save ended; `text` is what it saved.
+    WgSaved {
+        text: String,
+        result: Result<(), WgFail>,
+    },
+    /// The VPN switch's write and apply ended.
+    WgSwitched {
+        on: bool,
+        result: Result<(), WgFail>,
+    },
     /// An apply of the Keyboard tab ended; `kb` is what it applied.
     KeyboardApplied {
         kb: crate::config::Keyboard,
@@ -264,6 +274,20 @@ pub struct Paths {
     pub hardware_roots: crate::hardware::Roots,
     /// The time tool, chronyc and the time files, for the Time band.
     pub time: crate::timetab::TimePaths,
+    /// The copy of `wg0.conf` the root tool checks before it is saved.
+    pub wg_check: PathBuf,
+}
+
+/// `$XDG_RUNTIME_DIR/thinfloe-wg-check.conf`, the one path `thinfloe-network
+/// wg-check` reads. Without the variable the path cannot be written, and a
+/// save is refused with that reason.
+pub fn wg_check_path() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|d| !d.is_empty())
+        .map_or_else(
+            || PathBuf::from("/nonexistent/thinfloe-wg-check.conf"),
+            |d| PathBuf::from(d).join("thinfloe-wg-check.conf"),
+        )
 }
 
 /// How a keyboard change reaches the running compositor.
@@ -1479,6 +1503,88 @@ fn lock(store: &crate::store::Shared) -> std::sync::MutexGuard<'_, crate::store:
     store.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// How a WireGuard save or switch went wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WgFail {
+    /// The check refused the text: nothing was written.
+    Refused(String),
+    /// Nothing was written (`wg0.conf` or `config.toml` refused the write).
+    NotSaved(String),
+    /// Written, but the root tool failed: the initramfs installs it at the
+    /// next start.
+    NotApplied(String),
+}
+
+/// `wg-apply`: the lock wait (30 s), `systemctl` (60 s) and the journal
+/// call (20 s) of the tool, with a margin.
+pub const WG_APPLY_TIMEOUT: Duration = Duration::from_secs(100);
+/// `wg-check`: one `wg-quick strip` of 20 s, with a margin.
+pub const WG_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `wg0.conf` of the home as text: `None` when there is none. A link, a
+/// file that is not text or larger than `wgconf::MAX_BYTES` is an error.
+pub fn wg_load(paths: &Paths) -> Result<Option<String>, String> {
+    let path = lock(&paths.config).dir.wg0();
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        _ => {}
+    }
+    let bytes = crate::bounded::read_bounded(&path, crate::wgconf::MAX_BYTES as u64, false)
+        .map_err(|e| format!("wg0.conf cannot be read: {e}"))?;
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| "wg0.conf is not text".to_string())
+}
+
+/// Check `text` as root, then keep it as `wg0.conf` (mode 0600), store the
+/// first-shown switch when `store_enabled` is given and, when `apply`,
+/// install it and restart the tunnel.
+pub fn wg_save(
+    paths: &Paths,
+    text: &str,
+    store_enabled: Option<bool>,
+    apply: bool,
+    feed: &Arc<Feed>,
+) -> Result<(), WgFail> {
+    let check = &paths.wg_check;
+    crate::atomic::write(check, text.as_bytes(), 0o600)
+        .map_err(|e| WgFail::Refused(format!("The check copy cannot be written: {e}")))?;
+    let checked = network_json(
+        paths,
+        &["wg-check", &check.to_string_lossy()],
+        WG_CHECK_TIMEOUT,
+        feed,
+        |_| {},
+    );
+    // The root tool has read it by now; nothing else may.
+    let _ = std::fs::remove_file(check);
+    checked.map_err(WgFail::Refused)?;
+    let wg0 = lock(&paths.config).dir.wg0();
+    crate::atomic::write(&wg0, text.as_bytes(), 0o600)
+        .map_err(|e| WgFail::NotSaved(format!("wg0.conf cannot be written: {e}")))?;
+    if let Some(on) = store_enabled {
+        lock(&paths.config)
+            .update(crate::generated::Table::Wireguard, |c| c.wireguard.enabled = Some(on))
+            .map_err(|e| WgFail::NotApplied(format!("The VPN switch cannot be saved: {e}")))?;
+    }
+    if apply {
+        network_json(paths, &["wg-apply", "on"], WG_APPLY_TIMEOUT, feed, |_| {}).map_err(WgFail::NotApplied)?;
+    }
+    Ok(())
+}
+
+/// Keep the VPN switch in `[wireguard]` (and `generated/wireguard`), then
+/// start or stop the tunnel as root.
+pub fn wg_switch(paths: &Paths, on: bool, feed: &Arc<Feed>) -> Result<(), WgFail> {
+    lock(&paths.config)
+        .update(crate::generated::Table::Wireguard, |c| c.wireguard.enabled = Some(on))
+        .map_err(WgFail::NotSaved)?;
+    let arg = if on { "on" } else { "off" };
+    network_json(paths, &["wg-apply", arg], WG_APPLY_TIMEOUT, feed, |_| {})
+        .map(|_| ())
+        .map_err(WgFail::NotApplied)
+}
+
 /// Write the new layout and let kanshi apply it. First the old
 /// `generated/kanshi` goes to `kanshi.prev`, and the marker `prev` says so,
 /// so a crash at any later point is undone by the next session. Without a
@@ -1953,6 +2059,7 @@ mod tests {
             eject_cmd: default_eject_cmd(),
             hardware_roots: crate::hardware::Roots::under(Path::new("/nonexistent/hw")),
             time: crate::timetab::TimePaths::under(std::path::Path::new("/nonexistent")),
+            wg_check: PathBuf::from("/nonexistent/wg-check.conf"),
         };
         assert_eq!(save(&ok, &Arc::new(Feed::default())), SaveOutcome::Saved);
         let one = Paths {
@@ -1973,6 +2080,7 @@ mod tests {
             eject_cmd: default_eject_cmd(),
             hardware_roots: crate::hardware::Roots::under(Path::new("/nonexistent/hw")),
             time: crate::timetab::TimePaths::under(std::path::Path::new("/nonexistent")),
+            wg_check: PathBuf::from("/nonexistent/wg-check.conf"),
         };
         assert_eq!(save(&one, &Arc::new(Feed::default())), SaveOutcome::HomeMissing);
         let missing = Paths {
@@ -1993,6 +2101,7 @@ mod tests {
             eject_cmd: default_eject_cmd(),
             hardware_roots: crate::hardware::Roots::under(Path::new("/nonexistent/hw")),
             time: crate::timetab::TimePaths::under(std::path::Path::new("/nonexistent")),
+            wg_check: PathBuf::from("/nonexistent/wg-check.conf"),
         };
         assert!(matches!(
             save(&missing, &Arc::new(Feed::default())),
@@ -2291,6 +2400,7 @@ mod tests {
                 eject_cmd: default_eject_cmd(),
                 hardware_roots: crate::hardware::Roots::under(Path::new("/nonexistent/hw")),
                 time: crate::timetab::TimePaths::under(std::path::Path::new("/nonexistent")),
+                wg_check: PathBuf::from("/nonexistent/wg-check.conf"),
             };
             assert_eq!(
                 save(&p, &feed),
@@ -2322,6 +2432,7 @@ mod tests {
             eject_cmd: default_eject_cmd(),
             hardware_roots: crate::hardware::Roots::under(Path::new("/nonexistent/hw")),
             time: crate::timetab::TimePaths::under(std::path::Path::new("/nonexistent")),
+            wg_check: PathBuf::from("/nonexistent/wg-check.conf"),
         };
         // /bin/sh with no arguments reads stdin, which is /dev/null: exit 0.
         assert_eq!(save(&p, &feed), SaveOutcome::Saved);
@@ -2343,6 +2454,7 @@ mod tests {
             eject_cmd: default_eject_cmd(),
             hardware_roots: crate::hardware::Roots::under(Path::new("/nonexistent/hw")),
             time: crate::timetab::TimePaths::under(std::path::Path::new("/nonexistent")),
+            wg_check: PathBuf::from("/nonexistent/wg-check.conf"),
         };
         let _ = save(&p, &feed);
         let got = feed.drain();
@@ -2686,6 +2798,7 @@ mod tests {
             eject_cmd: default_eject_cmd(),
             hardware_roots: crate::hardware::Roots::under(Path::new("/nonexistent/hw")),
             time: crate::timetab::TimePaths::under(std::path::Path::new("/nonexistent")),
+            wg_check: PathBuf::from("/nonexistent/wg-check.conf"),
         };
         p.homes = netfiles::Homes {
             home: d.join("home"),
@@ -2910,6 +3023,129 @@ mod tests {
         // Saved all the same: the next start installs it.
         assert_eq!(lock(&p.config).cfg.time, crate::config::TimeCfg::default());
         assert!(!time_file.exists());
+    }
+
+    const WG_K1: &str = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+    const WG_K2: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+
+    fn wg_text() -> String {
+        format!(
+            "[Interface]\nPrivateKey = {WG_K1}\nAddress = 10.8.0.2/24\n\n\
+             [Peer]\nPublicKey = {WG_K2}\nEndpoint = vpn.example:51820\nAllowedIPs = 0.0.0.0/0\n"
+        )
+    }
+
+    /// A paths value whose network tool is the shell script `tool`, with
+    /// the check copy in `d`; the tool logs its arguments to `d/log`.
+    fn wg_paths(d: &Path, tool: &str) -> Paths {
+        let log = d.join("log");
+        let script = format!("echo \"$@\" >> '{}'; {tool}", log.display());
+        let mut p = net_home(d, &script, home_net());
+        p.wg_check = d.join("thinfloe-wg-check.conf");
+        p
+    }
+
+    #[test]
+    fn wg_save_writes_nothing_when_the_check_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("wg-check-fails");
+        let tool = r#"test "$(stat -c %a "$2")" = 600 || exit 3
+echo '{"result":"failed","reason":"Endpoint is not usable"}'; exit 1"#;
+        let p = wg_paths(&d, tool);
+        let feed = Arc::new(Feed::default());
+        let wg0 = lock(&p.config).dir.wg0();
+        let before = config_bytes(&p);
+        assert_eq!(
+            wg_save(&p, &wg_text(), Some(true), true, &feed),
+            Err(WgFail::Refused("Endpoint is not usable".into()))
+        );
+        assert!(!wg0.exists(), "nothing written");
+        assert!(!p.wg_check.exists(), "the check copy is removed");
+        assert_eq!(config_bytes(&p), before, "nothing stored");
+        let log = fs::read_to_string(d.join("log")).unwrap();
+        assert_eq!(log.lines().count(), 1, "no apply: {log}");
+        assert!(log.starts_with("wg-check "));
+        // The copy the tool read was private: the tool exits 3 otherwise.
+        assert!(fs::metadata(d.join("log")).unwrap().permissions().mode() != 0);
+    }
+
+    #[test]
+    fn wg_save_writes_0600_and_applies_when_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("wg-save");
+        let tool = r#"echo '{"result":"ok","reason":""}'"#;
+        let p = wg_paths(&d, tool);
+        let feed = Arc::new(Feed::default());
+        let wg0 = lock(&p.config).dir.wg0();
+        assert_eq!(wg_save(&p, &wg_text(), Some(true), true, &feed), Ok(()));
+        assert_eq!(fs::read_to_string(&wg0).unwrap(), wg_text());
+        assert_eq!(fs::metadata(&wg0).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!p.wg_check.exists());
+        assert_eq!(lock(&p.config).cfg.wireguard.enabled, Some(true));
+        let log = fs::read_to_string(d.join("log")).unwrap();
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert_eq!(lines[0], format!("wg-check {}", p.wg_check.display()));
+        assert_eq!(lines[1], "wg-apply on");
+        // Switched off: written and checked, not applied, switch untouched.
+        fs::remove_file(d.join("log")).unwrap();
+        assert_eq!(wg_save(&p, &wg_text(), None, false, &feed), Ok(()));
+        assert_eq!(fs::read_to_string(d.join("log")).unwrap().lines().count(), 1);
+        assert_eq!(lock(&p.config).cfg.wireguard.enabled, Some(true));
+    }
+
+    #[test]
+    fn wg_save_that_is_not_applied_still_keeps_the_file() {
+        let d = dir("wg-save-not-applied");
+        let tool = r#"if [ "$1" = wg-apply ]; then echo '{"result":"failed","reason":"wg-quick failed"}'; exit 1; fi
+echo '{"result":"ok","reason":""}'"#;
+        let p = wg_paths(&d, tool);
+        let feed = Arc::new(Feed::default());
+        assert_eq!(
+            wg_save(&p, &wg_text(), None, true, &feed),
+            Err(WgFail::NotApplied("wg-quick failed".into()))
+        );
+        assert!(lock(&p.config).dir.wg0().exists());
+    }
+
+    #[test]
+    fn wg_switch_stores_then_applies() {
+        let d = dir("wg-switch");
+        let ok = wg_paths(&d, r#"echo '{"result":"ok","reason":""}'"#);
+        let feed = Arc::new(Feed::default());
+        let gen_file = lock(&ok.config).dir.generated_file("wireguard");
+        assert_eq!(wg_switch(&ok, true, &feed), Ok(()));
+        assert_eq!(lock(&ok.config).cfg.wireguard.enabled, Some(true));
+        assert!(fs::read_to_string(&gen_file).unwrap().ends_with("on\n"));
+        assert_eq!(wg_switch(&ok, false, &feed), Ok(()));
+        assert!(fs::read_to_string(&gen_file).unwrap().ends_with("off\n"));
+        assert_eq!(
+            fs::read_to_string(d.join("log")).unwrap(),
+            "wg-apply on\nwg-apply off\n"
+        );
+        // A tool that fails leaves the switch stored.
+        let bad = wg_paths(
+            &dir("wg-switch-bad"),
+            r#"echo '{"result":"failed","reason":"no unit"}'; exit 1"#,
+        );
+        assert_eq!(wg_switch(&bad, true, &feed), Err(WgFail::NotApplied("no unit".into())));
+        assert_eq!(lock(&bad.config).cfg.wireguard.enabled, Some(true));
+    }
+
+    #[test]
+    fn wg_load_reads_a_bounded_regular_file() {
+        let d = dir("wg-load");
+        let p = wg_paths(&d, "true");
+        let wg0 = lock(&p.config).dir.wg0();
+        assert_eq!(wg_load(&p), Ok(None));
+        fs::create_dir_all(wg0.parent().unwrap()).unwrap();
+        fs::write(&wg0, wg_text()).unwrap();
+        assert_eq!(wg_load(&p), Ok(Some(wg_text())));
+        fs::write(&wg0, vec![b'#'; crate::wgconf::MAX_BYTES + 1]).unwrap();
+        assert!(wg_load(&p).is_err());
+        fs::remove_file(&wg0).unwrap();
+        std::os::unix::fs::symlink(d.join("elsewhere"), &wg0).unwrap();
+        assert!(wg_load(&p).is_err(), "a link is not followed");
     }
 
     /// `net_paths` with a shipped wired default and the settings `net`.
