@@ -4814,7 +4814,7 @@ mod tests {
             size,
             &[
                 &|t| in_row(t, "Network traffic", "Up"),
-                &|t| in_row(t, "VPN", "Down"),
+                &|t| in_row(t, "Latency", "Down"),
                 &|t| tick_of(t, "Clock"),
                 // The select shows the size; its list offers the others.
                 &|t| in_row(t, "Keyboard and mouse batteries", "1x1"),

@@ -20,6 +20,7 @@ pub mod battery;
 pub mod clock;
 pub mod connection;
 pub mod hardware;
+pub mod latency;
 pub mod layout;
 pub mod network;
 pub mod vpn;
@@ -233,6 +234,7 @@ pub static ELEMENTS: &[&dyn Element] = &[
     &hardware::Cpu,
     &hardware::Memory,
     &vpn::Vpn,
+    &latency::Latency,
 ];
 
 pub fn element(id: &str) -> Option<&'static dyn Element> {
@@ -617,7 +619,8 @@ mod tests {
                 "temperatures",
                 "cpu",
                 "memory",
-                "vpn"
+                "vpn",
+                "latency"
             ]
         );
     }

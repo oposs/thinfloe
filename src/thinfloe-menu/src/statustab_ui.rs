@@ -16,7 +16,7 @@ use shadcn_egui::components::select::{Select, SelectSize};
 use std::time::Instant;
 
 /// Above and below the content of a row.
-const ROW_PAD: i8 = 2;
+const ROW_PAD: i8 = 0;
 
 /// Where the main screen puts the status area, for the preview.
 #[derive(Debug, Clone, Copy)]
