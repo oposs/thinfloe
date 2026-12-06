@@ -1,0 +1,185 @@
+#!/usr/bin/python3 -I
+"""thinfloe-probe: measure the WireGuard tunnel for the menu.
+
+Runs as root (thinfloe-probe.service). The menu writes a want file; without a
+fresh one this service only looks at that file every IDLE_EVERY seconds and
+makes no wg call. With the word vpn or all it reads `wg show wg0 dump` and the
+interface counters once a second and writes /run/thinfloe/probe (0644,
+atomically). The private and preshared keys of the dump are never kept.
+
+Output lines, tab-separated (readers ignore unknown trailing fields and lines):
+  time<TAB>epoch_s
+  wg<TAB>up|down|absent<TAB>fwmark or -<TAB>rx_err<TAB>tx_err<TAB>rx_drop<TAB>tx_drop
+  peer<TAB>pubkey<TAB>endpoint or -<TAB>handshake_epoch or 0<TAB>rx_bytes<TAB>tx_bytes
+
+Environment overrides (tests): TF_PROBE_OUT, TF_PROBE_WANT, TF_PROBE_WG,
+TF_PROBE_SYS. Notes: docs/notes/vpn-latency.md.
+"""
+
+import os
+import pwd
+import stat
+import subprocess
+import sys
+import time
+
+WANT_MAX_AGE = 30
+WANT_MAX_BYTES = 256
+IDLE_EVERY = 10
+WG_TIMEOUT = 2
+WORDS = ("vpn", "all")
+IFACE = "wg0"
+IFF_UP = 0x1
+
+
+def out_path():
+    return os.environ.get("TF_PROBE_OUT", "/run/thinfloe/probe")
+
+
+def want_path():
+    override = os.environ.get("TF_PROBE_WANT")
+    if override:
+        return override
+    uid = pwd.getpwnam("tfuser").pw_uid
+    return f"/run/user/{uid}/thinfloe-probe.want"
+
+
+def read_want(path, now):
+    """The words the menu wants measured; empty for anything but a fresh,
+    regular file (a link, a FIFO or a stale file counts as no want)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return set()
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or now - st.st_mtime > WANT_MAX_AGE:
+            return set()
+        data = os.read(fd, WANT_MAX_BYTES)
+    except OSError:
+        return set()
+    finally:
+        os.close(fd)
+    words = data.decode("ascii", "replace").split()
+    return {w for w in words if w in WORDS}
+
+
+def parse_dump(text):
+    """(fwmark or None, peers) of `wg show wg0 dump`. The interface line's
+    private key and each peer's preshared key are dropped here."""
+    lines = [l for l in text.splitlines() if l]
+    fwmark = None
+    peers = []
+    if lines:
+        f = lines[0].split("\t")
+        if len(f) >= 4 and f[3] != "off":
+            fwmark = int(f[3], 0)
+    for line in lines[1:]:
+        f = line.split("\t")
+        if len(f) < 7:
+            continue
+        peers.append({
+            "public_key": f[0],
+            "endpoint": "-" if f[2] == "(none)" else f[2],
+            "allowed_ips": f[3],
+            "handshake": int(f[4]),
+            "rx": int(f[5]),
+            "tx": int(f[6]),
+        })
+    return fwmark, peers
+
+
+def wg_link(sys_net):
+    """up, down or absent, from /sys/class/net/wg0 (a wg link has no carrier)."""
+    base = os.path.join(sys_net, IFACE)
+    if not os.path.isdir(base):
+        return "absent"
+    try:
+        with open(os.path.join(base, "flags"), encoding="ascii") as f:
+            flags = int(f.read().strip(), 0)
+    except (OSError, ValueError):
+        return "down"
+    return "up" if flags & IFF_UP else "down"
+
+
+def wg_counters(sys_net):
+    """(rx_errors, tx_errors, rx_dropped, tx_dropped); 0 for an unreadable one."""
+    values = []
+    for name in ("rx_errors", "tx_errors", "rx_dropped", "tx_dropped"):
+        try:
+            with open(os.path.join(sys_net, IFACE, "statistics", name), encoding="ascii") as f:
+                values.append(int(f.read().strip()))
+        except (OSError, ValueError):
+            values.append(0)
+    return tuple(values)
+
+
+def render(now, link, fwmark, counters, peers, pings):
+    mark = "-" if fwmark is None else str(fwmark)
+    lines = [f"time\t{int(now)}",
+             "wg\t" + "\t".join([link, mark] + [str(c) for c in counters])]
+    for p in peers:
+        lines.append(f"peer\t{p['public_key']}\t{p['endpoint']}\t{p['handshake']}\t{p['rx']}\t{p['tx']}")
+    for ping in pings:
+        lines.append("ping\t" + "\t".join(str(x) for x in ping))
+    return "\n".join(lines) + "\n"
+
+
+def write_atomic(path, text):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def remove_quietly(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def step(now):
+    """One round. False when nothing is wanted (the probe file is removed)."""
+    out = out_path()
+    if not read_want(want_path(), now):
+        remove_quietly(out)
+        return False
+    sys_net = os.environ.get("TF_PROBE_SYS", "/sys/class/net")
+    link = wg_link(sys_net)
+    fwmark, peers = None, []
+    if link != "absent":
+        wg = os.environ.get("TF_PROBE_WG", "wg")
+        res = subprocess.run([wg, "show", IFACE, "dump"], capture_output=True, text=True,
+                             timeout=WG_TIMEOUT, check=True)
+        fwmark, peers = parse_dump(res.stdout)
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+    write_atomic(out, render(int(now), link, fwmark, wg_counters(sys_net), peers, []))
+    return True
+
+
+def main(argv):
+    if "--once" in argv[1:]:
+        step(time.time())
+        return 0
+    while True:
+        wanted = False
+        try:
+            wanted = step(time.time())
+        except Exception as e:  # one bad round must not end the service
+            print(f"thinfloe-probe: {e}", file=sys.stderr, flush=True)
+        time.sleep(1 if wanted else IDLE_EVERY)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

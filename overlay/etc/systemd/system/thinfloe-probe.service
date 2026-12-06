@@ -1,0 +1,14 @@
+[Unit]
+Description=Measure the WireGuard tunnel and ping latency for the menu
+# Idle unless the menu's want file asks: see docs/notes/vpn-latency.md.
+# No Before= on anything: a multi-user.target unit must never declare
+# Before= on a sysinit.target unit.
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/thinfloe/thinfloe-probe
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
