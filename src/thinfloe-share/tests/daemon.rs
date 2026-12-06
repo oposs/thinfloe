@@ -1,6 +1,8 @@
 //! The daemon as a process: config, the root helper's lines and signals.
 //! A fake helper script stands in for `sudo -n thinfloe-share --radio`.
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
@@ -33,7 +35,7 @@ impl Env {
         let p = self.dir.join("helper.sh");
         let script = format!("#!/bin/sh\nD='{}'\n{body}\n", self.dir.display());
         std::fs::write(&p, script).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::settle_executable(&p);
     }
 
     fn spawn(&self) -> Child {

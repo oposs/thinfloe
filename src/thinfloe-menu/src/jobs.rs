@@ -3016,6 +3016,8 @@ mod tests {
             "#!/bin/sh\necho '{\"result\": \"failed\", \"reason\": \"The time service did not take the servers.\"}'\nexit 1\n",
         )
         .unwrap();
+        // Rewritten in place: settled again before it runs.
+        crate::testdir::settle_executable(&tool);
         assert_eq!(
             time_save(&p, &crate::config::TimeCfg::default(), &feed),
             Err(TimeSaveFail::NotApplied(

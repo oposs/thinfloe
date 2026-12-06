@@ -4,7 +4,6 @@
 //! never waits.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -31,7 +30,7 @@ impl Dir {
         let p = self.0.join(name);
         let log = self.0.join("log");
         fs::write(&p, format!("#!/bin/sh\necho \"$*\" >>'{}'\n{body}\n", log.display())).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        testdir::settle_executable(&p);
         p
     }
 
