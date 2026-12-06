@@ -22,6 +22,7 @@ pub mod connection;
 pub mod hardware;
 pub mod layout;
 pub mod network;
+pub mod vpn;
 
 use crate::brand::{self, StatusSizes};
 use egui::{Pos2, Rect, Vec2, pos2, vec2};
@@ -231,6 +232,7 @@ pub static ELEMENTS: &[&dyn Element] = &[
     &hardware::Temperatures,
     &hardware::Cpu,
     &hardware::Memory,
+    &vpn::Vpn,
 ];
 
 pub fn element(id: &str) -> Option<&'static dyn Element> {
@@ -614,7 +616,8 @@ mod tests {
                 "clock",
                 "temperatures",
                 "cpu",
-                "memory"
+                "memory",
+                "vpn"
             ]
         );
     }
@@ -774,7 +777,8 @@ mod tests {
 
     #[test]
     fn the_default_list_packs_to_the_redesign_layout() {
-        let ids: Vec<&str> = ELEMENTS.iter().map(|e| e.id()).collect();
+        let shown: Vec<&&dyn Element> = ELEMENTS.iter().filter(|e| e.shown_by_default()).collect();
+        let ids: Vec<&str> = shown.iter().map(|e| e.id()).collect();
         assert_eq!(
             ids,
             [
@@ -787,8 +791,8 @@ mod tests {
                 "memory"
             ]
         );
-        let sizes: Vec<Size> = ELEMENTS.iter().filter_map(|e| e.sizes().first().copied()).collect();
-        let shorts: Vec<Option<Size>> = ELEMENTS.iter().map(|e| e.short_size()).collect();
+        let sizes: Vec<Size> = shown.iter().filter_map(|e| e.sizes().first().copied()).collect();
+        let shorts: Vec<Option<Size>> = shown.iter().map(|e| e.short_size()).collect();
         let got: Vec<(u8, u8, u8, u8)> = layout::pack(&sizes, false, &shorts, ROWS as usize)
             .iter()
             .map(|c| {

@@ -4643,7 +4643,12 @@ mod tests {
 
     /// The centre of `label` in the row whose element is named `name`.
     fn in_row(texts: &[(String, Rect)], name: &str, label: &str) -> Option<egui::Pos2> {
-        let row = texts.iter().find(|(t, _)| t == name)?.1;
+        // The topmost: the preview below may draw the same word (the VPN row).
+        let row = texts
+            .iter()
+            .filter(|(t, _)| t == name)
+            .map(|(_, r)| *r)
+            .min_by(|a, b| a.top().total_cmp(&b.top()))?;
         texts
             .iter()
             .filter(|(t, r)| t == label && (r.center().y - row.center().y).abs() < 20.0)
@@ -4809,7 +4814,7 @@ mod tests {
             size,
             &[
                 &|t| in_row(t, "Network traffic", "Up"),
-                &|t| in_row(t, "Memory", "Down"),
+                &|t| in_row(t, "VPN", "Down"),
                 &|t| tick_of(t, "Clock"),
                 // The select shows the size; its list offers the others.
                 &|t| in_row(t, "Keyboard and mouse batteries", "1x1"),

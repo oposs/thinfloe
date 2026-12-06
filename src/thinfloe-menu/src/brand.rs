@@ -472,6 +472,7 @@ mod tests {
             ("status/hardware.rs", include_str!("status/hardware.rs")),
             ("status/network.rs", include_str!("status/network.rs")),
             ("status/connection.rs", include_str!("status/connection.rs")),
+            ("status/vpn.rs", include_str!("status/vpn.rs")),
             ("status/layout.rs", include_str!("status/layout.rs")),
             ("osd/mod.rs", include_str!("osd/mod.rs")),
             ("osd/draw.rs", include_str!("osd/draw.rs")),

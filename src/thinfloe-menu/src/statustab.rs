@@ -202,7 +202,7 @@ mod tests {
         let rows = rows(&a, &Data::EMPTY, false);
         let mut want = vec!["clock", "battery"];
         // The elements the file does not name follow, in their default order.
-        want.extend(["network", "connection", "temperatures", "cpu", "memory"]);
+        want.extend(["network", "connection", "temperatures", "cpu", "memory", "vpn"]);
         assert_eq!(row_ids(&rows), want);
         assert_eq!(rows.len(), status::ELEMENTS.len());
         let battery = &rows[1];
@@ -249,7 +249,7 @@ mod tests {
         let mut l = area("").layout;
         let before = ids(&l);
         assert!(!apply(&mut l, &StatusEvent::Up("battery".into())));
-        assert!(!apply(&mut l, &StatusEvent::Down("memory".into())));
+        assert!(!apply(&mut l, &StatusEvent::Down("vpn".into())));
         assert_eq!(ids(&l), before);
         assert!(apply(&mut l, &StatusEvent::Down("battery".into())));
         assert_eq!(l.choices[0].id, "network");
