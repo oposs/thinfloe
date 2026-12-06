@@ -368,6 +368,9 @@ pub struct Menu {
     probe: Option<crate::probe::Snapshot>,
     /// Whether a VPN is set up and switched on, set with `probe`.
     vpn_setup: crate::probe::VpnSetup,
+    /// The remote desktop tracker's last copy, set by the app before each
+    /// frame; `None` while no element wants it.
+    remote: Option<crate::remote::Snapshot>,
     /// The frame's time on the wall clock and the machine's zone, set by the
     /// app before each frame, for the clock element.
     wall: Option<std::time::SystemTime>,
@@ -476,6 +479,7 @@ impl Menu {
             public_ip: None,
             probe: None,
             vpn_setup: crate::probe::VpnSetup::default(),
+            remote: None,
             wall: None,
             zone: jiff::tz::TimeZone::UTC,
             status_error: None,
@@ -1016,6 +1020,7 @@ impl Menu {
             public_ip: self.public_ip.as_ref().filter(|_| self.network.public_ip().on),
             probe: self.probe.as_ref(),
             vpn_setup: self.vpn_setup,
+            remote: self.remote.as_ref(),
         }
     }
 
@@ -1028,6 +1033,11 @@ impl Menu {
     pub fn set_probe(&mut self, snap: Option<crate::probe::Snapshot>, setup: crate::probe::VpnSetup) {
         self.probe = snap;
         self.vpn_setup = setup;
+    }
+
+    /// Take the remote desktop tracker's copy.
+    pub fn set_remote(&mut self, snap: Option<crate::remote::Snapshot>) {
+        self.remote = snap;
     }
 
     /// The VPN probe's last copy.

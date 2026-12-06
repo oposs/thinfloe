@@ -5,7 +5,9 @@
 //! top edge, a second without a ping is a gap; a target that never answered
 //! has no line. The legend (colour, name, last value as `probe::ping_text`
 //! says it) is below the graph in `2x2`, beside it in `3x1`; in `2x1` only
-//! the newest values stand in the plot, as many as fit.
+//! the newest values stand in the plot, as many as fit. The fourth line, the
+//! remote desktop, is the TCP round trip of the session the menu started
+//! (`Data.remote`), with the same legend and no jitter figure.
 
 use super::connection::colour as tone_colour;
 use super::network::{Frame, axis_colour, frame, grid_colour, minute_ticks};
@@ -15,6 +17,7 @@ use crate::probe::{self, Sample, TargetKind, TargetStat};
 use egui::epaint::Galley;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Shape, Stroke, pos2, vec2};
 use shadcn_egui::Theme;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -86,6 +89,35 @@ fn tick_gap(m: &StatusSizes) -> f32 {
 /// inside `lo..=hi`.
 fn crisp(v: f32, lo: f32, hi: f32) -> f32 {
     (v.floor() + 0.5).clamp(lo + 0.5, (hi - 0.5).max(lo + 0.5))
+}
+
+/// The targets of the probe and, when a remote session has round trips, the
+/// remote desktop after them.
+fn targets_of<'a>(data: &'a Data) -> Cow<'a, [TargetStat]> {
+    let probe = data.probe.map_or(&[][..], |s| &s.targets[..]);
+    let Some(r) = data
+        .remote
+        .filter(|r| r.rtt.iter().any(|s| matches!(s, Sample::Rtt(_))))
+    else {
+        return Cow::Borrowed(probe);
+    };
+    let last = r
+        .rtt
+        .iter()
+        .rev()
+        .find_map(|s| if let Sample::Rtt(us) = s { Some(*us) } else { None });
+    let mut all = probe.to_vec();
+    all.push(TargetStat {
+        kind: TargetKind::Remote,
+        address: String::new(),
+        samples: r.rtt.clone(),
+        last_rtt_us: last,
+        loss_pct: None,
+        no_answer: false,
+        answered_ever: true,
+        present: true,
+    });
+    Cow::Owned(all)
 }
 
 /// The targets with a line to draw: one that never answered has none.
@@ -370,18 +402,17 @@ impl Element for Latency {
     }
 
     fn sources(&self) -> &'static [Source] {
-        &[Source::Probe]
+        &[Source::Probe, Source::Remote]
     }
 
     fn has_content(&self, data: &Data) -> bool {
-        data.probe.is_some_and(|s| !s.targets.is_empty())
+        !targets_of(data).is_empty()
     }
 
     fn draw(&self, ui: &mut egui::Ui, rect: Rect, size: Size, data: &Data, _now: Instant) {
         ui.set_clip_rect(rect.intersect(ui.clip_rect()));
         background(ui, rect);
-        let targets = data.probe.map_or(&[][..], |s| &s.targets[..]);
-        paint(ui, rect, size, targets);
+        paint(ui, rect, size, &targets_of(data));
     }
 
     fn next_change(&self, _data: &Data, _rect: Rect, _now: Instant) -> Option<Duration> {
@@ -453,6 +484,56 @@ mod tests {
 
     fn draw(s: &Snapshot, size: Size, h: f32) -> Vec<egui::Shape> {
         shapes(&Latency, rect_of(size, h), size, &data(s), Instant::now())
+    }
+
+    #[test]
+    fn the_remote_line_comes_from_tcp_rtt() {
+        let s = snap(vec![
+            stat(TargetKind::Gateway, rtts(60, 1000)),
+            stat(TargetKind::VpnEndpoint, rtts(60, 20_000)),
+            stat(TargetKind::VpnDns, rtts(60, 40_000)),
+        ]);
+        let r = crate::remote::Snapshot {
+            sessions: vec![crate::remote::Client::ThinLinc],
+            conns: vec![],
+            rtt: rtts(60, 8000),
+        };
+        let d = Data {
+            probe: Some(&s),
+            remote: Some(&r),
+            ..Data::EMPTY
+        };
+        let c = {
+            let ctx = egui::Context::default();
+            crate::brand::apply(&ctx);
+            colour(&Theme::current(&ctx), TargetKind::Remote)
+        };
+        let out = shapes(
+            &Latency,
+            rect_of(TWO_BY_TWO, CELL_HEIGHTS[0]),
+            TWO_BY_TWO,
+            &d,
+            Instant::now(),
+        );
+        assert_eq!(
+            paths(&out).into_iter().filter(|p| p.2 == c).count(),
+            1,
+            " a fourth line"
+        );
+        let texts = text_boxes(&out);
+        assert!(texts.iter().any(|t| t.0 == "Remote desktop"), "{texts:?}");
+        // The last value: 8000 + 59 * 100 us = 13.9 ms, without a jitter figure.
+        assert!(texts.iter().any(|t| t.0 == "14 ms"), "{texts:?}");
+        assert!(texts.iter().all(|t| !t.0.contains('±')));
+        // The remote line alone is enough content; none without both.
+        let only = Data {
+            remote: Some(&r),
+            ..Data::EMPTY
+        };
+        assert!(Latency.has_content(&only));
+        assert!(!Latency.has_content(&Data::EMPTY));
+        assert!(Latency.sources().contains(&Source::Remote));
+        testing::assert_inside(&Latency, &d, Instant::now());
     }
 
     #[test]
@@ -615,7 +696,7 @@ mod tests {
         assert_eq!(Latency.name(), "Latency");
         assert_eq!(Latency.sizes(), [TWO_BY_TWO, Size { w: 3, h: 1 }, Size { w: 2, h: 1 }]);
         assert_eq!(Latency.short_size(), None);
-        assert_eq!(Latency.sources(), [Source::Probe]);
+        assert_eq!(Latency.sources(), [Source::Probe, Source::Remote]);
         assert!(!Latency.has_content(&Data::EMPTY));
         assert!(!Latency.has_content(&data(&snap(vec![]))));
         assert!(Latency.has_content(&data(&all_four())));

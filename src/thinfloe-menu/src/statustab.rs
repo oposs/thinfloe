@@ -210,6 +210,7 @@ mod tests {
             "memory",
             "vpn",
             "latency",
+            "remote",
         ]);
         assert_eq!(row_ids(&rows), want);
         assert_eq!(rows.len(), status::ELEMENTS.len());
@@ -257,7 +258,7 @@ mod tests {
         let mut l = area("").layout;
         let before = ids(&l);
         assert!(!apply(&mut l, &StatusEvent::Up("battery".into())));
-        assert!(!apply(&mut l, &StatusEvent::Down("latency".into())));
+        assert!(!apply(&mut l, &StatusEvent::Down("remote".into())));
         assert_eq!(ids(&l), before);
         assert!(apply(&mut l, &StatusEvent::Down("battery".into())));
         assert_eq!(l.choices[0].id, "network");

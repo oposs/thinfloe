@@ -69,6 +69,8 @@ pub enum Wake {
     PublicIp,
     /// The VPN probe has a new reading.
     Probe,
+    /// The remote desktop sessions or their connections changed.
+    Remote,
     /// The status layout file changed.
     Status,
     /// The Deskflow daemon ended.
@@ -211,6 +213,10 @@ pub struct App {
 type Spawn<T> = Box<dyn FnMut(Arc<AtomicBool>) -> Arc<Mutex<T>>>;
 /// Starts the VPN probe sampler with what is wanted of it and returns its
 /// readings.
+/// Starts the remote desktop sampler with the sessions to look at and its
+/// `on` flag and returns its tracker.
+type SpawnRemote =
+    Box<dyn FnMut(Arc<Mutex<Vec<crate::remote::Session>>>, Arc<AtomicBool>) -> Arc<Mutex<crate::remote::Tracker>>>;
 type SpawnProbe = Box<dyn FnMut(Arc<Mutex<crate::probe::Want>>) -> Arc<Mutex<crate::probe::Series>>>;
 /// Starts the public IP lookup with what is wanted of it and returns its
 /// last answer.
@@ -245,6 +251,14 @@ struct Samplers {
     probe: Option<Arc<Mutex<crate::probe::Series>>>,
     probe_want: Arc<Mutex<crate::probe::Want>>,
     spawn_probe: SpawnProbe,
+    /// The remote desktop tracker: started the first time a remote or
+    /// latency element is shown, never again; `remote_on` says whether it
+    /// reads.
+    remote: Option<Arc<Mutex<crate::remote::Tracker>>>,
+    remote_on: Arc<AtomicBool>,
+    /// The ThinLinc and OxuLnk sessions the menu started, set each frame.
+    remote_sessions: Arc<Mutex<Vec<crate::remote::Session>>>,
+    spawn_remote: SpawnRemote,
 }
 
 impl Samplers {
@@ -267,7 +281,34 @@ impl Samplers {
             probe: None,
             probe_want: Arc::default(),
             spawn_probe: Box::new(|_| Arc::default()),
+            remote: None,
+            remote_on: Arc::new(AtomicBool::new(false)),
+            remote_sessions: Arc::default(),
+            spawn_remote: Box::new(|_, _| Arc::default()),
         }
+    }
+
+    /// The same, with the sampler `spawn` for the remote desktop tracker.
+    fn with_remote(mut self, spawn: SpawnRemote) -> Samplers {
+        self.spawn_remote = spawn;
+        self
+    }
+
+    /// The sessions the tracker looks at; the lock is taken only on a change.
+    fn set_remote_sessions(&self, sessions: Vec<crate::remote::Session>) {
+        let mut now = self.remote_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if *now != sessions {
+            *now = sessions;
+        }
+    }
+
+    /// The tracker's last copy, taken under its lock for the clone alone;
+    /// `None` while it rests or has not started.
+    fn remote_copy(&self) -> Option<crate::remote::Snapshot> {
+        if !self.remote_on.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.remote.as_ref().and_then(|r| r.lock().ok().map(|t| t.snapshot()))
     }
 
     /// The same, with the sampler `spawn` for the VPN probe.
@@ -358,6 +399,14 @@ impl Samplers {
         if area.needs(Source::Hardware) && self.hardware.is_none() {
             self.hardware = Some((self.spawn_hardware)(self.hardware_on.clone()));
         }
+        let remote = area.needs(Source::Remote);
+        self.remote_on.store(remote, Ordering::Relaxed);
+        if remote && self.remote.is_none() {
+            self.remote = Some((self.spawn_remote)(
+                self.remote_sessions.clone(),
+                self.remote_on.clone(),
+            ));
+        }
         let want = crate::probe::want_for(area, net_open);
         *self.probe_want.lock().unwrap_or_else(|e| e.into_inner()) = want;
         if !want.is_none() && self.probe.is_none() {
@@ -442,6 +491,7 @@ pub fn run(mut cfg: Config) -> Result<i32, String> {
         let (net_waker, hw_waker) = (event_loop.create_proxy(), event_loop.create_proxy());
         let (net_roots, hw_roots) = (cfg.network_roots.clone(), cfg.hardware_roots.clone());
         let probe_waker = event_loop.create_proxy();
+        let remote_waker = event_loop.create_proxy();
         let (public_waker, curl, public_feed) = (event_loop.create_proxy(), cfg.curl_cmd.clone(), feed.clone());
         Samplers::new(
             Box::new(move |on| {
@@ -468,6 +518,12 @@ pub fn run(mut cfg: Config) -> Result<i32, String> {
             let waker = probe_waker.clone();
             crate::probe::spawn(crate::probe::FILE.into(), crate::probe::want_path(), want, move || {
                 let _ = waker.send_event(Wake::Probe);
+            })
+        }))
+        .with_remote(Box::new(move |sessions, on| {
+            let waker = remote_waker.clone();
+            crate::remote::spawn("/proc".into(), sessions, on, move || {
+                let _ = waker.send_event(Wake::Remote);
             })
         }))
     };
@@ -1418,6 +1474,8 @@ impl App {
         let want = crate::probe::want_for(&self.cfg.menu.status, self.cfg.menu.network_tab_open());
         let (probe, setup) = probe_view(probe, want, || self.cfg.menu.network.wireguard().setup());
         self.cfg.menu.set_probe(probe, setup);
+        self.samplers.set_remote_sessions(self.cfg.menu.remote_sessions());
+        self.cfg.menu.set_remote(self.samplers.remote_copy());
         if let Some(snap) = network {
             self.cfg.menu.set_network(snap);
         }
@@ -1930,7 +1988,7 @@ impl ApplicationHandler<Wake> for App {
             Wake::DeskflowState => self.refresh_deskflow_state(),
             Wake::Share => {}
             Wake::ShareState => self.refresh_share_state(),
-            Wake::Output | Wake::Network | Wake::Hardware | Wake::PublicIp | Wake::Probe => {}
+            Wake::Output | Wake::Network | Wake::Hardware | Wake::PublicIp | Wake::Probe | Wake::Remote => {}
         }
         if let Some(live) = self.live.as_ref() {
             live.window.request_redraw();
@@ -2621,6 +2679,47 @@ esac"#;
         s.sync(&shipped, true, tall, true);
         assert_eq!(want(&s), crate::probe::Want { vpn: true, all: false });
         assert_eq!(started.get(), 1);
+    }
+
+    #[test]
+    fn the_remote_sampler_runs_for_the_latency_tile_too() {
+        use crate::status::{Area, descriptors, layout, offered};
+        use std::cell::Cell;
+        let started = Rc::new(Cell::new(0));
+        let n = started.clone();
+        let mut s = Samplers::new(
+            Box::new(|_| Arc::default()),
+            Box::new(|_| Arc::default()),
+            Box::new(|_| Arc::default()),
+        )
+        .with_remote(Box::new(move |_, _| {
+            n.set(n.get() + 1);
+            Arc::default()
+        }));
+        let area = |text: &str| {
+            let mut l = layout::parse(text.as_bytes(), &offered);
+            layout::complete(&mut l, &descriptors());
+            Area { layout: l }
+        };
+        let tall = ui::SHORT_SCREEN_H;
+        s.sync(&Area::shipped(), false, tall, false);
+        assert_eq!(started.get(), 0, "the default layout has no remote element");
+        assert!(!s.remote_on.load(Ordering::Relaxed));
+        s.sync(&area("-battery 1x1\nlatency 2x2\n"), false, tall, false);
+        assert_eq!(started.get(), 1, "the latency tile needs it");
+        assert!(s.remote_on.load(Ordering::Relaxed));
+        s.sync(&area("remote 1x2\n"), false, tall, false);
+        assert_eq!(started.get(), 1, "never started twice");
+        assert!(s.remote_on.load(Ordering::Relaxed));
+        s.sync(&Area::shipped(), false, tall, false);
+        assert!(!s.remote_on.load(Ordering::Relaxed), "it rests when nothing is shown");
+        // The sessions follow the menu; a stale copy is not handed out.
+        s.set_remote_sessions(vec![crate::remote::Session {
+            client: crate::remote::Client::OxuLnk,
+            pgid: 7,
+        }]);
+        assert_eq!(s.remote_sessions.lock().unwrap().len(), 1);
+        assert!(s.remote_copy().is_none());
     }
 
     #[test]

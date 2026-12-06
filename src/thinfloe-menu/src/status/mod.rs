@@ -23,6 +23,7 @@ pub mod hardware;
 pub mod latency;
 pub mod layout;
 pub mod network;
+pub mod remote;
 pub mod vpn;
 
 use crate::brand::{self, StatusSizes};
@@ -138,6 +139,8 @@ pub enum Source {
     Hardware,
     /// The VPN probe: the root service's readings of the tunnel.
     Probe,
+    /// The remote desktop tracker: the sockets of ThinLinc and OxuLnk.
+    Remote,
 }
 
 /// What the elements draw from: the menu's data sources, read by the app.
@@ -165,6 +168,9 @@ pub struct Data<'a> {
     pub probe: Option<&'a crate::probe::Snapshot>,
     /// What the menu knows of the VPN's set-up.
     pub vpn_setup: crate::probe::VpnSetup,
+    /// The remote desktop tracker's last copy; `None` while no remote or
+    /// latency element is shown.
+    pub remote: Option<&'a crate::remote::Snapshot>,
 }
 
 impl Data<'_> {
@@ -177,6 +183,7 @@ impl Data<'_> {
             Source::Network => self.network.is_some(),
             Source::Hardware => self.hardware.is_some(),
             Source::Probe => self.probe.is_some(),
+            Source::Remote => self.remote.is_some(),
         }
     }
 
@@ -194,6 +201,7 @@ impl Data<'_> {
             conf: false,
             enabled: false,
         },
+        remote: None,
     };
 }
 
@@ -235,6 +243,7 @@ pub static ELEMENTS: &[&dyn Element] = &[
     &hardware::Memory,
     &vpn::Vpn,
     &latency::Latency,
+    &remote::Remote,
 ];
 
 pub fn element(id: &str) -> Option<&'static dyn Element> {
@@ -620,7 +629,8 @@ mod tests {
                 "cpu",
                 "memory",
                 "vpn",
-                "latency"
+                "latency",
+                "remote"
             ]
         );
     }
