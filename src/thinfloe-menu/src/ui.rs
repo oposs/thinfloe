@@ -1129,7 +1129,7 @@ fn show_settings(
     let body = match menu.settings_tab {
         SettingsTab::Screen => screen_tab(&mut s_ui, menu, width, now),
         SettingsTab::Network => {
-            crate::network_ui::network_tab(&mut s_ui, &menu.network, width).map(SettingsEvent::Network)
+            crate::network_ui::network_tab(&mut s_ui, &menu.network, menu.probe(), width).map(SettingsEvent::Network)
         }
         SettingsTab::Keyboard => {
             crate::keyboardtab_ui::keyboard_tab(&mut s_ui, &menu.keyboard, width).map(SettingsEvent::Keyboard)
@@ -6058,6 +6058,41 @@ mod tests {
         assert!(has(&texts, PUBLIC_IP_NOTE), "{texts:?}");
         let texts = net_texts(&network_settings(crate::network::NetTab::new(false)));
         assert!(has(&texts, "Show the public IP address"), "{texts:?}");
+    }
+
+    const WG_KEY: &str = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+    const WG_PEER: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+
+    fn wg_net(conf: Option<String>) -> crate::network::NetTab {
+        let mut net = crate::network::NetTab::new(false);
+        net.wireguard_mut()
+            .set_loaded(conf, crate::config::WireguardCfg { enabled: None });
+        net
+    }
+
+    #[test]
+    fn the_wireguard_band_shows_add_without_conf() {
+        let texts = net_texts(&network_settings(wg_net(None)));
+        assert!(has(&texts, "WireGuard VPN"), "{texts:?}");
+        assert!(has(&texts, "Tunnel"), "{texts:?}");
+        assert!(has(&texts, "Add…"), "{texts:?}");
+        assert!(has(&texts, "No configuration"), "{texts:?}");
+        assert!(!has(&texts, "Edit…"), "{texts:?}");
+    }
+
+    #[test]
+    fn the_editor_never_shows_a_key() {
+        use crate::network::NetEvent;
+        use crate::wgband::WgEvent;
+        let conf = format!(
+            "[Interface]\nPrivateKey = {WG_KEY}\nAddress = 10.8.0.2/24\n\n[Peer]\nPublicKey = {WG_PEER}\nEndpoint = vpn.example:51820\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        let mut net = wg_net(Some(conf));
+        net.event(NetEvent::Wireguard(WgEvent::OpenEdit), false);
+        let all = net_texts(&network_settings(net)).join("\n");
+        assert!(all.contains("••••••"), "{all}");
+        assert!(all.contains("Save") && all.contains("Cancel"), "{all}");
+        assert!(!all.contains(&WG_KEY[..12]), "{all}");
     }
 
     /// WiFi with other servers than the wired setting: the DNS band says

@@ -181,6 +181,12 @@ pub const INFO_TWO_COLUMNS_W: f32 = 720.0;
 /// The space above a dialog's row of buttons (points).
 pub const DIALOG_BUTTONS_GAP: f32 = 8.0;
 
+/// The width of the WireGuard configuration dialog (points).
+pub const WG_DIALOG_W: f32 = 640.0;
+
+/// The height of the WireGuard editor's text field (points); longer text scrolls.
+pub const WG_EDITOR_H: f32 = 320.0;
+
 /// The widest an address field on the Network tab gets (points).
 pub const NET_FIELD_W: f32 = 320.0;
 

@@ -1019,6 +1019,11 @@ impl Menu {
         self.vpn_setup = setup;
     }
 
+    /// The VPN probe's last copy.
+    pub fn probe(&self) -> Option<&crate::probe::Snapshot> {
+        self.probe.as_ref()
+    }
+
     /// The Settings screen shows the Network tab (its VPN band wants the
     /// probe).
     pub fn network_tab_open(&self) -> bool {

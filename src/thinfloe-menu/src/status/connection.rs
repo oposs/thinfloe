@@ -87,7 +87,7 @@ fn clean(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
 }
 
-fn colour(t: &Theme, tone: Tone) -> Color32 {
+pub(crate) fn colour(t: &Theme, tone: Tone) -> Color32 {
     match tone {
         Tone::Normal => t.palette().foreground,
         Tone::Muted => t.palette().muted_foreground,
