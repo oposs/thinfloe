@@ -11,14 +11,20 @@ Output lines, tab-separated (readers ignore unknown trailing fields and lines):
   time<TAB>epoch_s
   wg<TAB>up|down|absent<TAB>fwmark or -<TAB>rx_err<TAB>tx_err<TAB>rx_drop<TAB>tx_drop
   peer<TAB>pubkey<TAB>endpoint or -<TAB>handshake_epoch or 0<TAB>rx_bytes<TAB>tx_bytes
+  ping<TAB>gateway|vpn-endpoint|vpn-dns<TAB>address<TAB>rtt_us or -<TAB>sent<TAB>answered<TAB>answered_ever 0|1
 
 Environment overrides (tests): TF_PROBE_OUT, TF_PROBE_WANT, TF_PROBE_WG,
-TF_PROBE_SYS. Notes: docs/notes/vpn-latency.md.
+TF_PROBE_SYS, TF_PROBE_ROUTE, TF_PROBE_CONF. Notes: docs/notes/vpn-latency.md.
 """
 
+import collections
+import ipaddress
 import os
 import pwd
+import select
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -30,6 +36,11 @@ WG_TIMEOUT = 2
 WORDS = ("vpn", "all")
 IFACE = "wg0"
 IFF_UP = 0x1
+ROUND_S = 1.0
+SO_MARK = 36
+RTF_GATEWAY = 0x2
+ICMP_ECHO, ICMP_ECHO_REPLY = 8, 0
+ICMP6_ECHO, ICMP6_ECHO_REPLY = 128, 129
 
 
 def out_path():
@@ -87,6 +98,241 @@ def parse_dump(text):
             "tx": int(f[6]),
         })
     return fwmark, peers
+
+
+def default_gateway(route_text):
+    """The IPv4 gateway of the lowest-metric default route that has a gateway
+    and is not on wg0 (text of /proc/net/route); None when there is none."""
+    best = None
+    for line in route_text.splitlines()[1:]:
+        f = line.split()
+        if len(f) < 8 or f[0] == IFACE:
+            continue
+        try:
+            dest, gw, flags, metric, mask = int(f[1], 16), int(f[2], 16), int(f[3], 16), int(f[6]), int(f[7], 16)
+        except ValueError:
+            continue
+        if dest != 0 or mask != 0 or not flags & RTF_GATEWAY:
+            continue
+        if best is None or metric < best[0]:
+            best = (metric, socket.inet_ntoa(struct.pack("<I", gw)))
+    return best[1] if best else None
+
+
+def vpn_dns(conf_text, allowed):
+    """The first DNS entry of the wg-quick conf that is an IP address inside
+    one of the peers' allowed networks; None when there is none."""
+    nets = []
+    for a in allowed:
+        try:
+            nets.append(ipaddress.ip_network(a.strip(), strict=False))
+        except ValueError:
+            pass
+    for line in conf_text.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or key.strip().lower() != "dns":
+            continue
+        for item in value.split(","):
+            try:
+                ip = ipaddress.ip_address(item.strip())
+            except ValueError:
+                continue
+            if any(ip.version == n.version and ip in n for n in nets):
+                return str(ip)
+    return None
+
+
+Target = collections.namedtuple("Target", "id address mark")
+
+
+def endpoint_host(endpoint):
+    """The IP of a wg endpoint ("1.2.3.4:51820" or "[::1]:51820"); None for - or junk."""
+    if not endpoint or endpoint == "-":
+        return None
+    host = endpoint.rpartition(":")[0]
+    host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return None
+
+
+def targets(want, gateway, peers, dns, fwmark):
+    """What to ping: all = gateway, endpoints, DNS; vpn = endpoints and DNS."""
+    out = []
+    if "all" in want and gateway:
+        out.append(Target("gateway", gateway, None))
+    if want & {"vpn", "all"}:
+        for p in peers:
+            host = endpoint_host(p.get("endpoint"))
+            if host:
+                out.append(Target("vpn-endpoint", host, fwmark))
+        if dns:
+            out.append(Target("vpn-dns", dns, None))
+    return out
+
+
+def new_socket(family):
+    if family == 4:
+        return socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+    return socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6)
+
+
+def checksum(data):
+    if len(data) % 2:
+        data += b"\0"
+    total = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return ~total & 0xFFFF
+
+
+class Pinger:
+    """One echo per target and round over raw sockets, one socket per
+    (family, mark). Tests give a socket factory and a select function."""
+
+    def __init__(self, factory=new_socket, select_fn=select.select):
+        self.factory = factory
+        self.select = select_fn
+        self.socks = {}
+        self.idents = {}
+        self.seq = 0
+        self.pending = {}  # (ident, seq) -> (key, family, sent_at)
+
+    def _sock(self, family, mark):
+        key = (family, mark)
+        if key not in self.socks:
+            s = self.factory(family)
+            if mark is not None:
+                s.setsockopt(socket.SOL_SOCKET, SO_MARK, mark)
+            s.setblocking(False)
+            self.socks[key] = s
+        return self.socks[key]
+
+    def send_all(self, ts):
+        self.seq = (self.seq + 1) & 0xFFFF
+        self.pending = {}
+        for t in ts:
+            family = ipaddress.ip_address(t.address).version
+            ident = self.idents.setdefault((t.id, t.address), len(self.idents) + 1 & 0xFFFF)
+            kind = ICMP_ECHO if family == 4 else ICMP6_ECHO
+            body = struct.pack("!BBHHH", kind, 0, 0, ident, self.seq) + b"thinfloe-probe"
+            if family == 4:  # the kernel fills in the ICMPv6 checksum
+                body = body[:2] + struct.pack("!H", checksum(body)) + body[4:]
+            addr = (t.address, 0)
+            try:
+                self._sock(family, t.mark).sendto(body, addr)
+            except OSError:
+                continue  # unreachable now: counts as sent, not answered
+            self.pending[(ident, self.seq)] = ((t.id, t.address), family, time.monotonic())
+
+    def collect(self, deadline):
+        """{(id, address): rtt_us} of the answers that arrive before the
+        monotonic deadline; stops early when every target answered."""
+        rtts = {}
+        while len(rtts) < len(self.pending):
+            wait = deadline - time.monotonic()
+            if wait <= 0:
+                break
+            ready, _, _ = self.select(list(self.socks.values()), [], [], wait)
+            if not ready:
+                break
+            for s in ready:
+                while True:
+                    try:
+                        data, addr = s.recvfrom(2048)
+                    except (OSError, IndexError):  # drained (a fake raises IndexError)
+                        break
+                    self._take(data, addr, rtts)
+        return rtts
+
+    def _take(self, data, addr, rtts):
+        now = time.monotonic()
+        if not data:
+            return
+        family = 4 if (data[0] >> 4) == 4 and len(addr) == 2 else 6
+        if family == 4:
+            data = data[(data[0] & 0xF) * 4:]
+        if len(data) < 8:
+            return
+        kind, _, _, ident, seq = struct.unpack("!BBHHH", data[:8])
+        if kind != (ICMP_ECHO_REPLY if family == 4 else ICMP6_ECHO_REPLY):
+            return
+        hit = self.pending.get((ident, seq))
+        if not hit:
+            return
+        key, fam, sent_at = hit
+        try:
+            same = ipaddress.ip_address(addr[0]) == ipaddress.ip_address(key[1])
+        except ValueError:
+            return
+        if fam == family and same and key not in rtts:
+            rtts[key] = max(0, int((now - sent_at) * 1_000_000))
+
+    def close(self):
+        for s in self.socks.values():
+            try:
+                s.close()
+            except OSError:
+                pass
+        self.socks = {}
+
+
+class Counts:
+    """sent, answered, answered_ever per (id, address) since the target
+    appeared; a target missing from a round is forgotten."""
+
+    def __init__(self):
+        self.data = {}
+
+    def update(self, ts, rtts):
+        keys = {(t.id, t.address) for t in ts}
+        self.data = {k: v for k, v in self.data.items() if k in keys}
+        for k in keys:
+            c = self.data.setdefault(k, [0, 0, 0])
+            c[0] += 1
+            if k in rtts:
+                c[1] += 1
+                c[2] = 1
+
+    def get(self, t):
+        return tuple(self.data[(t.id, t.address)])
+
+
+def ping_lines(ts, rtts, counts):
+    """Tuples for render(): id, address, rtt_us or -, sent, answered, answered_ever."""
+    out = []
+    for t in ts:
+        sent, answered, ever = counts.get(t)
+        rtt = rtts.get((t.id, t.address))
+        out.append((t.id, t.address, "-" if rtt is None else rtt, sent, answered, ever))
+    return out
+
+
+class Prober:
+    """The state that lives across rounds: the pinger and the counts."""
+
+    def __init__(self, pinger=None):
+        self.pinger = pinger or Pinger()
+        self.counts = Counts()
+
+    def reset(self):
+        self.pinger.close()
+        self.counts = Counts()
+
+    def round(self, ts, deadline):
+        self.pinger.send_all(ts)
+        rtts = self.pinger.collect(deadline)
+        self.counts.update(ts, rtts)
+        return ping_lines(ts, rtts, self.counts)
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(65536)
+    except OSError:
+        return ""
 
 
 def wg_link(sys_net):
@@ -149,12 +395,19 @@ def remove_quietly(path):
         pass
 
 
-def step(now):
-    """One round. False when nothing is wanted (the probe file is removed)."""
+def step(now, prober=None, deadline=None):
+    """One round. False when nothing is wanted (the probe file is removed).
+    With a prober the round also pings and waits for answers until the
+    monotonic deadline (default: one second from now)."""
     out = out_path()
-    if not read_want(want_path(), now):
+    want = read_want(want_path(), now)
+    if not want:
         remove_quietly(out)
+        if prober:
+            prober.reset()
         return False
+    if deadline is None:
+        deadline = time.monotonic() + ROUND_S
     sys_net = os.environ.get("TF_PROBE_SYS", "/sys/class/net")
     link = wg_link(sys_net)
     fwmark, peers = None, []
@@ -163,8 +416,16 @@ def step(now):
         res = subprocess.run([wg, "show", IFACE, "dump"], capture_output=True, text=True,
                              timeout=WG_TIMEOUT, check=True)
         fwmark, peers = parse_dump(res.stdout)
+    pings = []
+    if prober:
+        gateway = default_gateway(read_text(os.environ.get("TF_PROBE_ROUTE", "/proc/net/route"))) \
+            if "all" in want else None
+        allowed = [a for p in peers for a in p["allowed_ips"].split(",")]
+        dns = vpn_dns(read_text(os.environ.get("TF_PROBE_CONF", "/etc/wireguard/wg0.conf")), allowed) \
+            if peers else None
+        pings = prober.round(targets(want, gateway, peers, dns, fwmark), deadline)
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-    write_atomic(out, render(int(now), link, fwmark, wg_counters(sys_net), peers, []))
+    write_atomic(out, render(int(now), link, fwmark, wg_counters(sys_net), peers, pings))
     return True
 
 
@@ -172,13 +433,16 @@ def main(argv):
     if "--once" in argv[1:]:
         step(time.time())
         return 0
+    prober = Prober()
     while True:
         wanted = False
+        started = time.monotonic()
         try:
-            wanted = step(time.time())
+            wanted = step(time.time(), prober, started + ROUND_S)
         except Exception as e:  # one bad round must not end the service
             print(f"thinfloe-probe: {e}", file=sys.stderr, flush=True)
-        time.sleep(1 if wanted else IDLE_EVERY)
+        # One sample a second: the answers' wait counts against the second.
+        time.sleep(max(0.0, started + ROUND_S - time.monotonic()) if wanted else IDLE_EVERY)
 
 
 if __name__ == "__main__":

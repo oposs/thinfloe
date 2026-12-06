@@ -9,9 +9,11 @@ a directory built here.
 import importlib.machinery
 import importlib.util
 import os
+import socket
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -43,7 +45,6 @@ def load_tool():
 
 
 pr = load_tool()
-
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -200,6 +201,177 @@ class StepTests(Base):
             with self.assertRaises(Exception):
                 pr.step(1_000_000.0)
         self.assertFalse(out.exists())
+
+
+ROUTE = (
+    "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+    "wg0\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
+    "eth0\t00000000\t0102A8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0\n"
+    "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+    "eth0\t0002A8C0\t00000000\t0001\t0\t0\t200\t00FFFFFF\t0\t0\t0\n"
+)
+
+
+class FakeSock:
+    def __init__(self, family, log):
+        self.family = family
+        self.opts = []
+        self.sent = []
+        self.queue = []
+        log.append(self)
+
+    def setsockopt(self, level, opt, value):
+        self.opts.append((level, opt, value))
+
+    def setblocking(self, flag):
+        pass
+
+    def sendto(self, data, addr):
+        self.sent.append((data, addr))
+        return len(data)
+
+    def recvfrom(self, n):
+        return self.queue.pop(0)
+
+    def fileno(self):
+        return id(self) & 0xFFFF
+
+    def close(self):
+        pass
+
+
+def echo_reply(sent_packet, family, src):
+    """The answer to an echo request packet, as a raw socket delivers it."""
+    import struct
+    ident, seq = struct.unpack("!HH", sent_packet[4:8])
+    if family == 4:
+        ip = bytes([0x45]) + bytes(19)
+        return ip + struct.pack("!BBHHH", 0, 0, 0, ident, seq), (src, 0)
+    return struct.pack("!BBHHH", 129, 0, 0, ident, seq), (src, 0, 0, 0)
+
+
+class RouteDnsTargetTests(unittest.TestCase):
+    def test_default_gateway(self):
+        self.assertEqual(pr.default_gateway(ROUTE), "192.168.1.1")
+
+    def test_default_gateway_none(self):
+        only_wg = ROUTE.splitlines()[0] + "\n" + ROUTE.splitlines()[1] + "\n"
+        self.assertIsNone(pr.default_gateway(only_wg))
+        self.assertIsNone(pr.default_gateway(""))
+
+    def test_vpn_dns_inside_allowed_ips(self):
+        conf = "[Interface]\nAddress = 10.8.0.5/24\nDNS = 1.1.1.1, 10.8.0.1, corp\n"
+        self.assertEqual(pr.vpn_dns(conf, ["10.8.0.0/24"]), "10.8.0.1")
+        self.assertIsNone(pr.vpn_dns(conf, ["172.16.0.0/12"]))
+        self.assertIsNone(pr.vpn_dns("[Interface]\n", ["0.0.0.0/0"]))
+        v6 = "[Interface]\nDNS = 9.9.9.9, fd00::53\n"
+        self.assertEqual(pr.vpn_dns(v6, ["fd00::/8"]), "fd00::53")
+
+    def test_targets_by_want(self):
+        peers = [{"endpoint": "192.0.2.1:51820"}, {"endpoint": "[2001:db8::1]:51820"},
+                 {"endpoint": "-"}]
+        allw = pr.targets({"all"}, "192.168.1.1", peers, "10.8.0.1", 0xCA6C)
+        self.assertEqual([(t.id, t.address, t.mark) for t in allw], [
+            ("gateway", "192.168.1.1", None),
+            ("vpn-endpoint", "192.0.2.1", 0xCA6C),
+            ("vpn-endpoint", "2001:db8::1", 0xCA6C),
+            ("vpn-dns", "10.8.0.1", None)])
+        vpn = pr.targets({"vpn"}, "192.168.1.1", peers, None, None)
+        self.assertEqual([(t.id, t.address, t.mark) for t in vpn], [
+            ("vpn-endpoint", "192.0.2.1", None), ("vpn-endpoint", "2001:db8::1", None)])
+        self.assertEqual(pr.targets(set(), "192.168.1.1", peers, "10.8.0.1", None), [])
+
+
+class PingerTests(unittest.TestCase):
+    def make(self):
+        log = []
+        pinger = pr.Pinger(lambda family: FakeSock(family, log),
+                           select_fn=lambda r, w, x, t: (
+                               [s for s in r if s.queue], [], []))
+        return pinger, log
+
+    def test_endpoint_socket_carries_the_mark(self):
+        pinger, log = self.make()
+        ts = [pr.Target("gateway", "192.168.1.1", None),
+              pr.Target("vpn-endpoint", "192.0.2.1", 0xCA6C),
+              pr.Target("vpn-dns", "10.8.0.1", None)]
+        pinger.send_all(ts)
+        marked = [s for s in log if (socket.SOL_SOCKET, 36, 0xCA6C) in s.opts]
+        self.assertEqual(len(log), 2)
+        self.assertEqual(len(marked), 1)
+        self.assertEqual([a for _, a in marked[0].sent], [("192.0.2.1", 0)])
+        unmarked = [s for s in log if s not in marked][0]
+        self.assertEqual(unmarked.opts, [])
+        self.assertEqual(len(unmarked.sent), 2)
+
+    def test_collect_matches_ident_seq_and_source(self):
+        pinger, log = self.make()
+        a = pr.Target("gateway", "192.168.1.1", None)
+        b = pr.Target("vpn-dns", "10.8.0.1", None)
+        pinger.send_all([a, b])
+        sock = log[0]
+        pkt_a, pkt_b = sock.sent[0][0], sock.sent[1][0]
+        sock.queue.append(echo_reply(pkt_a, 4, "192.168.1.1"))
+        sock.queue.append(echo_reply(pkt_b, 4, "10.9.9.9"))  # wrong source
+        rtts = pinger.collect(time.monotonic() + 1)
+        self.assertEqual(set(rtts), {("gateway", "192.168.1.1")})
+        self.assertGreaterEqual(rtts[("gateway", "192.168.1.1")], 0)
+
+    def test_collect_ipv6(self):
+        pinger, log = self.make()
+        t = pr.Target("vpn-dns", "fd00::53", None)
+        pinger.send_all([t])
+        log[0].queue.append(echo_reply(log[0].sent[0][0], 6, "fd00::53"))
+        self.assertEqual(set(pinger.collect(time.monotonic() + 1)), {("vpn-dns", "fd00::53")})
+
+
+class CountsTests(unittest.TestCase):
+    def test_counts_and_answered_ever(self):
+        counts = pr.Counts()
+        t = pr.Target("vpn-endpoint", "192.0.2.1", None)
+        for _ in range(12):
+            counts.update([t], {})
+        self.assertEqual(counts.get(t), (12, 0, 0))
+        counts.update([t], {(t.id, t.address): 1500})
+        counts.update([t], {})
+        self.assertEqual(counts.get(t), (14, 1, 1))
+        counts.update([], {})  # target disappears: forgotten
+        counts.update([t], {})
+        self.assertEqual(counts.get(t), (1, 0, 0))
+
+    def test_ping_lines_format(self):
+        counts = pr.Counts()
+        a = pr.Target("gateway", "192.168.1.1", None)
+        counts.update([a], {("gateway", "192.168.1.1"): 1234})
+        self.assertEqual(pr.ping_lines([a], {("gateway", "192.168.1.1"): 1234}, counts),
+                         [("gateway", "192.168.1.1", 1234, 1, 1, 1)])
+
+    def test_a_lost_answer_is_dash(self):
+        counts = pr.Counts()
+        a = pr.Target("gateway", "192.168.1.1", None)
+        counts.update([a], {("gateway", "192.168.1.1"): 800})
+        counts.update([a], {})
+        lines = pr.ping_lines([a], {}, counts)
+        text = pr.render(5, "up", None, (0, 0, 0, 0), [], lines)
+        self.assertTrue(text.endswith("ping\tgateway\t192.168.1.1\t-\t2\t1\t1\n"))
+
+
+class StepPingTests(Base):
+    def test_step_with_prober_writes_ping_lines(self):
+        wg, _ = self.fake_wg()
+        out = self.dir / "probe"
+        route = self.dir / "route"
+        route.write_text(ROUTE)
+        log = []
+        prober = pr.Prober(pr.Pinger(lambda f: FakeSock(f, log),
+                                     select_fn=lambda r, w, x, t: ([], [], [])))
+        with self.env(self.want("all\n"), self.make_sys(), wg, str(out)), \
+                mock.patch.dict(os.environ, {"TF_PROBE_ROUTE": str(route),
+                                             "TF_PROBE_CONF": str(self.dir / "none")}):
+            self.assertTrue(pr.step(1_000_000.0, prober=prober))
+        text = out.read_text()
+        self.assertIn("ping\tgateway\t192.168.1.1\t-\t1\t0\t0\n", text)
+        self.assertIn("ping\tvpn-endpoint\t192.0.2.1\t-\t1\t0\t0\n", text)
 
 
 class FileTests(unittest.TestCase):
