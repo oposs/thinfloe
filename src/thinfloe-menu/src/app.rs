@@ -253,7 +253,8 @@ struct Samplers {
     spawn_probe: SpawnProbe,
     /// The remote desktop tracker: started the first time a remote or
     /// latency element is shown, never again; `remote_on` says whether it
-    /// reads.
+    /// reads. Like the probe it reads while a window covers the menu: the
+    /// session in front is what it measures.
     remote: Option<Arc<Mutex<crate::remote::Tracker>>>,
     remote_on: Arc<AtomicBool>,
     /// The ThinLinc and OxuLnk sessions the menu started, set each frame.

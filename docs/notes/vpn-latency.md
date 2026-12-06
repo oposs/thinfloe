@@ -203,7 +203,11 @@ loopback peers are left out. Nothing else on the machine is looked at.
 established TCP sockets with their `tcp_info`: round trip and its variance,
 bytes received and acknowledged, retransmissions. The rates are the change
 in bytes between two readings a second apart, shown as `MB/s`; the peak is kept per socket until it
-closes. An IPv4-mapped IPv6 address is shown as IPv4. A host without IPv6 is
+closes. A socket last read more than 3 s before (the sampler rested) shows
+no rate at its first reading after the pause, not an average over the pause.
+Connections with the same byte count are ordered by server, then by socket,
+so the shown one does not change from second to second. An IPv4-mapped IPv6
+address is shown as IPv4. A host without IPv6 is
 fine. A failed query keeps the last values and leaves a gap in the line; the
 menu logs it once per run of failures.
 

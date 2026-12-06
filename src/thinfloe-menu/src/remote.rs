@@ -51,6 +51,9 @@ const MAX_FDS: usize = 1024;
 /// A socket's retransmissions count as a warning this long after the last growth.
 const RETRANS_WARN_FOR: Duration = Duration::from_secs(10);
 const EVERY: Duration = Duration::from_secs(1);
+/// A socket last read longer ago than this (the tracker rested) gives no
+/// rate at its next reading: an average over the pause is no rate of now.
+const RATE_GAP: Duration = Duration::from_secs(3);
 
 /// (pid, ppid, pgrp) of `uid`'s processes, from `<proc_dir>/<pid>/stat`.
 pub fn processes(proc_dir: &Path, uid: u32) -> Vec<(i32, i32, i32)> {
@@ -181,7 +184,8 @@ fn counts(remote: &SocketAddr) -> bool {
 }
 
 impl Tracker {
-    /// One reading. A socket gone from `socks` is forgotten, with its peak.
+    /// One reading. A socket gone from `socks` is forgotten, with its peak;
+    /// one last read more than `RATE_GAP` ago counts as first seen, rates 0.
     pub fn push(&mut self, now: Instant, sessions: &[Session], socks: Vec<(Client, TcpSock)>, vpn_addrs: &[IpAddr]) {
         self.set_sessions(sessions);
         let mut old = std::mem::take(&mut self.socks);
@@ -191,8 +195,9 @@ impl Tracker {
             if let Some(p) = &prev {
                 peak = p.peak_down;
                 grew = p.grew;
-                let dt = now.saturating_duration_since(p.at).as_secs_f64();
-                if dt > 0.0 {
+                let gap = now.saturating_duration_since(p.at);
+                let dt = gap.as_secs_f64();
+                if dt > 0.0 && gap <= RATE_GAP {
                     down = s.bytes_received.saturating_sub(p.rx) as f64 / dt;
                     up = s.bytes_acked.saturating_sub(p.acked) as f64 / dt;
                     let more = s.total_retrans.saturating_sub(p.retrans);
@@ -261,18 +266,28 @@ impl Tracker {
         }
     }
 
+    /// The tracks in the order shown: most bytes received first, then by
+    /// server address, then by inode, so equal sockets keep one order.
+    fn ordered(&self) -> Vec<&Track> {
+        let mut all: Vec<(&u64, &Track)> = self.socks.iter().collect();
+        all.sort_by(|(ia, a), (ib, b)| {
+            b.conn
+                .bytes_received
+                .cmp(&a.conn.bytes_received)
+                .then(a.conn.remote.cmp(&b.conn.remote))
+                .then(ia.cmp(ib))
+        });
+        all.into_iter().map(|(_, t)| t).collect()
+    }
+
     fn top(&self) -> Option<&Track> {
-        self.socks
-            .values()
-            .max_by_key(|t| (t.conn.bytes_received, std::cmp::Reverse(t.conn.remote)))
+        self.ordered().into_iter().next()
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let mut conns: Vec<Conn> = self.socks.values().map(|t| t.conn.clone()).collect();
-        conns.sort_by(|a, b| b.bytes_received.cmp(&a.bytes_received).then(a.remote.cmp(&b.remote)));
         Snapshot {
             sessions: self.sessions.clone(),
-            conns,
+            conns: self.ordered().into_iter().map(|t| t.conn.clone()).collect(),
             rtt: self.rtt.clone(),
         }
     }
@@ -283,8 +298,9 @@ impl Tracker {
 /// pushes a reading; with no session it clears the tracker. The kernel
 /// query runs outside the lock and only here, never on the UI thread. It
 /// calls `wake` when the sessions or the presence of connections change.
-/// The thread is detached; it sleeps while `on` is clear and ends when the
-/// menu drops the returned tracker (or at process exit).
+/// The thread is detached and holds the tracker only weakly; it sleeps
+/// while `on` is clear and ends when the menu drops the returned tracker
+/// (or at process exit).
 pub fn spawn(
     proc_dir: std::path::PathBuf,
     sessions: Arc<Mutex<Vec<Session>>>,
@@ -292,16 +308,17 @@ pub fn spawn(
     wake: impl Fn() + Send + 'static,
 ) -> Arc<Mutex<Tracker>> {
     let tracker = Arc::new(Mutex::new(Tracker::default()));
-    let shared = tracker.clone();
+    let weak = Arc::downgrade(&tracker);
     std::thread::spawn(move || {
         let mut shown: (Vec<Client>, bool) = (Vec::new(), false);
         let mut failing = false;
         loop {
             // The menu dropped its handle: nothing reads the result.
-            if Arc::strong_count(&shared) == 1 {
+            let Some(shared) = weak.upgrade() else {
                 return;
-            }
+            };
             if !on.load(Ordering::Relaxed) {
+                drop(shared);
                 std::thread::sleep(EVERY);
                 continue;
             }
@@ -342,6 +359,8 @@ pub fn spawn(
                 }
                 Err(_) => return,
             };
+            // Only a weak hold while asleep: the menu's drop ends the thread.
+            drop(shared);
             let now_shown = (snap.sessions, !snap.conns.is_empty());
             if shown != now_shown {
                 shown = now_shown;
@@ -368,9 +387,9 @@ fn read_socks(proc_dir: &Path, sessions: &[Session]) -> Result<Vec<(Client, TcpS
         return Ok(Vec::new());
     }
     let all = crate::sockdiag::dump().map_err(|e| e.to_string())?;
+    // Loopback and unspecified servers are left out by `Tracker::push`.
     Ok(all
         .into_iter()
-        .filter(|s| counts(&s.remote))
         .filter_map(|s| Some((*by_inode.get(&s.inode)?, s)))
         .collect())
 }
@@ -614,6 +633,75 @@ mod tests {
         assert_eq!(c.peak_down_bytes_s, 2000.0);
         t.miss(&[]);
         assert!(t.snapshot().sessions.is_empty() && t.snapshot().rtt.is_empty());
+    }
+
+    #[test]
+    fn a_long_pause_gives_no_rate() {
+        // The tracker rested (no element shown); the next reading is first sight.
+        let t0 = Instant::now();
+        let mut t = Tracker::default();
+        t.push(
+            t0,
+            &[tl(1)],
+            vec![(Client::ThinLinc, sock(1, "10.0.0.2:5", "192.0.2.9:22", 0, 0, 0))],
+            &[],
+        );
+        let later = t0 + Duration::from_secs(60);
+        let s = sock(1, "10.0.0.2:5", "192.0.2.9:22", 60_000, 6_000, 6);
+        t.push(later, &[tl(1)], vec![(Client::ThinLinc, s)], &[]);
+        let c = &t.snapshot().conns[0];
+        assert_eq!((c.down_bytes_s, c.up_bytes_s, c.retrans_per_s), (0.0, 0.0, 0.0));
+        // A second later the rate is back.
+        let s = sock(1, "10.0.0.2:5", "192.0.2.9:22", 62_000, 6_000, 6);
+        t.push(
+            later + Duration::from_secs(1),
+            &[tl(1)],
+            vec![(Client::ThinLinc, s)],
+            &[],
+        );
+        assert_eq!(t.snapshot().conns[0].down_bytes_s, 2000.0);
+    }
+
+    #[test]
+    fn counters_going_back_and_the_same_instant_give_no_rate() {
+        let t0 = Instant::now();
+        let mut t = Tracker::default();
+        let s = |rx, acked, retrans| {
+            vec![(
+                Client::ThinLinc,
+                sock(1, "10.0.0.2:5", "192.0.2.9:22", rx, acked, retrans),
+            )]
+        };
+        t.push(t0, &[tl(1)], s(5000, 5000, 5), &[]);
+        t.push(t0, &[tl(1)], s(9000, 9000, 9), &[]);
+        let c = &t.snapshot().conns[0];
+        assert_eq!((c.down_bytes_s, c.up_bytes_s, c.retrans_per_s), (0.0, 0.0, 0.0));
+        t.push(t0 + Duration::from_secs(1), &[tl(1)], s(100, 100, 1), &[]);
+        let c = &t.snapshot().conns[0];
+        assert_eq!((c.down_bytes_s, c.up_bytes_s, c.retrans_per_s), (0.0, 0.0, 0.0));
+        assert!(!c.retrans_warn);
+    }
+
+    #[test]
+    fn equal_connections_keep_one_order() {
+        // Two sockets to one server with the same byte count: the lower
+        // inode is first, whatever the hash order.
+        for _ in 0..20 {
+            let mut t = Tracker::default();
+            let mut a = sock(7, "10.0.0.2:5", "192.0.2.9:22", 100, 0, 0);
+            a.rtt_us = 7;
+            let mut b = sock(3, "10.0.0.2:6", "192.0.2.9:22", 100, 0, 0);
+            b.rtt_us = 3;
+            t.push(
+                Instant::now(),
+                &[tl(1)],
+                vec![(Client::ThinLinc, a), (Client::ThinLinc, b)],
+                &[],
+            );
+            let snap = t.snapshot();
+            assert_eq!(snap.conns.iter().map(|c| c.rtt_us).collect::<Vec<_>>(), [3, 7]);
+            assert_eq!(snap.rtt.last(), Some(&Sample::Rtt(3)));
+        }
     }
 
     #[test]

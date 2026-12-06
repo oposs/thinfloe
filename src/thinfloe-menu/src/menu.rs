@@ -656,7 +656,7 @@ impl Menu {
     fn thinlinc_running(&self) -> bool {
         self.jobs
             .iter()
-            .any(|j| self.tiles.get(j.tile).is_some_and(|t| addon_id(t) == "10-thinlinc"))
+            .any(|j| self.job_client(j) == Some(crate::remote::Client::ThinLinc))
     }
 
     /// The ThinLinc and OxuLnk jobs whose process group is known.
@@ -664,19 +664,20 @@ impl Menu {
         self.jobs
             .iter()
             .filter_map(|j| {
-                let client = crate::remote::client_of_tile(addon_id(self.tiles.get(j.tile)?))?;
+                let client = self.job_client(j)?;
                 Some(crate::remote::Session { client, pgid: j.pgid? })
             })
             .collect()
     }
 
+    /// The remote desktop client a job runs, by its tile's add-on id.
+    fn job_client(&self, j: &Running) -> Option<crate::remote::Client> {
+        crate::remote::client_of_tile(addon_id(self.tiles.get(j.tile)?))
+    }
+
     /// A ThinLinc or OxuLnk session runs: an Apply may cut it off.
     fn remote_running(&self) -> bool {
-        self.jobs.iter().any(|j| {
-            self.tiles
-                .get(j.tile)
-                .is_some_and(|t| matches!(addon_id(t), "10-thinlinc" | "20-oxulnk"))
-        })
+        self.jobs.iter().any(|j| self.job_client(j).is_some())
     }
 
     /// An Apply or a take-over changed the home: save it. While the
@@ -2397,6 +2398,39 @@ mod tests {
             vec![Session {
                 client: Client::ThinLinc,
                 pgid: 1000 + tl as i32
+            }]
+        );
+    }
+
+    #[test]
+    fn remote_sessions_take_oxulnk_and_need_a_process_group() {
+        use crate::remote::{Client, Session};
+        let f = |n: &str, t: &str| SourceFile {
+            name: n.into(),
+            entry: desktop::parse(t),
+        };
+        let g = Grid {
+            tiles: merge(
+                &[
+                    f("10-thinlinc.desktop", "[Desktop Entry]\nName=ThinLinc\nExec=tlclient\n"),
+                    f("20-oxulnk.desktop", "[Desktop Entry]\nName=OxuLnk\nExec=oxulnk\n"),
+                ],
+                &[],
+            ),
+            banner: Vec::new(),
+        };
+        let now = Instant::now();
+        let mut m = Menu::new(g, false);
+        // Started, but its process group not yet known: not a session.
+        assert!(matches!(m.activate(0, now), Some(Effect::Start(_))));
+        assert!(m.remote_sessions().is_empty());
+        assert!(m.remote_running());
+        let ox = started(&mut m, 1, now);
+        assert_eq!(
+            m.remote_sessions(),
+            vec![Session {
+                client: Client::OxuLnk,
+                pgid: 1000 + ox as i32
             }]
         );
     }
