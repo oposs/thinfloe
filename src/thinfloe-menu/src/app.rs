@@ -222,6 +222,13 @@ type SpawnProbe = Box<dyn FnMut(Arc<Mutex<crate::probe::Want>>) -> Arc<Mutex<cra
 /// last answer.
 type SpawnPublic = Box<dyn FnMut(Arc<Mutex<crate::publicip::Want>>) -> Arc<Mutex<Option<crate::publicip::Answer>>>>;
 
+/// The samplers' latest copies (`Samplers::copies`).
+struct Copies {
+    network: Option<crate::netstat::Snapshot>,
+    hardware: Option<crate::hardware::Snapshot>,
+    probe: Option<crate::probe::Snapshot>,
+}
+
 /// The samplers of the status area. Each starts the first time a ticked
 /// element draws from it (placed or not: an element without content must
 /// still get data to gain some) and is never started again; afterwards its
@@ -362,14 +369,7 @@ impl Samplers {
     /// The samplers' latest copies, taken under their locks for as long as
     /// a copy of 600 numbers takes; `None` from a sampler that has not read
     /// yet, so its elements wait rather than have nothing to show.
-    #[allow(clippy::type_complexity)]
-    fn copies(
-        &self,
-    ) -> (
-        Option<crate::netstat::Snapshot>,
-        Option<crate::hardware::Snapshot>,
-        Option<crate::probe::Snapshot>,
-    ) {
+    fn copies(&self) -> Copies {
         let network = self
             .network
             .as_ref()
@@ -383,7 +383,11 @@ impl Samplers {
             .as_ref()
             .and_then(|p| p.lock().ok().map(|s| s.snapshot()))
             .filter(|s| s.reading.is_some());
-        (network, hardware, probe)
+        Copies {
+            network,
+            hardware,
+            probe,
+        }
     }
 
     /// Start what `area` needs for the first time and set the flags, for a
@@ -1150,8 +1154,8 @@ fn reload_status(menu: &mut Menu, samplers: &mut Samplers, file: &std::path::Pat
 
 /// What the status elements get of the probe under `want`, the want of this
 /// frame: nothing while nothing wants it (a copy from before is stale), and
-/// the set-up, which costs a stat and a lock, only while the tunnel is
-/// wanted.
+/// the set-up (the WireGuard band's own state, no file or lock) only while
+/// the tunnel is wanted.
 fn probe_view(
     snap: Option<crate::probe::Snapshot>,
     want: crate::probe::Want,
@@ -1473,7 +1477,11 @@ impl App {
             .set_daemon(self.share.started(), self.share.last_failure());
         // The sampler's latest copy, taken under its lock for as long as a
         // copy of 600 numbers takes.
-        let (network, hardware, probe) = self.samplers.copies();
+        let Copies {
+            network,
+            hardware,
+            probe,
+        } = self.samplers.copies();
         // The want of this frame, not the sampler's from the last one.
         let want = crate::probe::want_for(&self.cfg.menu.status, self.cfg.menu.network_tab_open());
         let (probe, setup) = probe_view(probe, want, || self.cfg.menu.network.wireguard().setup());
@@ -2792,13 +2800,13 @@ esac"#;
             Box::new(|_| Arc::default()),
         );
         s.sync(&crate::status::Area::shipped(), false, ui::SHORT_SCREEN_H, false);
-        let (network, hardware, _) = s.copies();
+        let Copies { network, hardware, .. } = s.copies();
         assert!(network.is_none() && hardware.is_none(), "{network:?} {hardware:?}");
         net.lock()
             .unwrap()
             .push(Instant::now(), crate::netstat::Reading::default());
         *hw.lock().unwrap() = Some(crate::hardware::Snapshot::default());
-        let (network, hardware, _) = s.copies();
+        let Copies { network, hardware, .. } = s.copies();
         assert!(network.is_some(), "a reading, if empty, is a copy");
         assert_eq!(hardware, Some(crate::hardware::Snapshot::default()));
     }
