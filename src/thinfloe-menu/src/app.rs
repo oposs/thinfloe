@@ -209,11 +209,11 @@ pub struct App {
 
 /// Starts a sampler thread with its `on` flag and returns its shared copy.
 type Spawn<T> = Box<dyn FnMut(Arc<AtomicBool>) -> Arc<Mutex<T>>>;
-/// Starts the public IP lookup with what is wanted of it and returns its
-/// last answer.
 /// Starts the VPN probe sampler with what is wanted of it and returns its
 /// readings.
 type SpawnProbe = Box<dyn FnMut(Arc<Mutex<crate::probe::Want>>) -> Arc<Mutex<crate::probe::Series>>>;
+/// Starts the public IP lookup with what is wanted of it and returns its
+/// last answer.
 type SpawnPublic = Box<dyn FnMut(Arc<Mutex<crate::publicip::Want>>) -> Arc<Mutex<Option<crate::publicip::Answer>>>>;
 
 /// The samplers of the status area. Each starts the first time a ticked
@@ -274,11 +274,6 @@ impl Samplers {
     fn with_probe(mut self, spawn: SpawnProbe) -> Samplers {
         self.spawn_probe = spawn;
         self
-    }
-
-    /// Whether the probe is asked for the tunnel now.
-    fn probe_wanted(&self) -> bool {
-        self.probe_want.lock().unwrap_or_else(|e| e.into_inner()).vpn
     }
 
     /// Stop asking the probe service and take the want file away.
@@ -1073,6 +1068,19 @@ fn reload_status(menu: &mut Menu, samplers: &mut Samplers, file: &std::path::Pat
     samplers.sync(&menu.status, covered, height, menu.network_tab_open());
 }
 
+/// What the status elements get of the probe under `want`, the want of this
+/// frame: nothing while nothing wants it (a copy from before is stale), and
+/// the set-up, which costs a stat and a lock, only while the tunnel is
+/// wanted.
+fn probe_view(
+    snap: Option<crate::probe::Snapshot>,
+    want: crate::probe::Want,
+    setup: impl FnOnce() -> crate::probe::VpnSetup,
+) -> (Option<crate::probe::Snapshot>, crate::probe::VpnSetup) {
+    let setup = if want.vpn { setup() } else { Default::default() };
+    (snap.filter(|_| !want.is_none()), setup)
+}
+
 /// Whether a VPN is set up and switched on: `wg0.conf` exists, and the
 /// `[wireguard]` switch, else that file, says on.
 fn vpn_setup(store: &Mutex<crate::store::ConfigStore>) -> crate::probe::VpnSetup {
@@ -1396,11 +1404,9 @@ impl App {
         // The sampler's latest copy, taken under its lock for as long as a
         // copy of 600 numbers takes.
         let (network, hardware, probe) = self.samplers.copies();
-        let setup = if self.samplers.probe_wanted() {
-            vpn_setup(&self.cfg.paths.config)
-        } else {
-            Default::default()
-        };
+        // The want of this frame, not the sampler's from the last one.
+        let want = crate::probe::want_for(&self.cfg.menu.status, self.cfg.menu.network_tab_open());
+        let (probe, setup) = probe_view(probe, want, || vpn_setup(&self.cfg.paths.config));
         self.cfg.menu.set_probe(probe, setup);
         if let Some(snap) = network {
             self.cfg.menu.set_network(snap);
@@ -2551,6 +2557,26 @@ esac"#;
         s.sync(&shipped, false, tall - 1.0, false);
         assert_eq!(on(&s), (true, false));
         assert_eq!((nets.get(), hws.get()), (1, 1));
+    }
+
+    #[test]
+    fn the_probe_view_follows_this_frames_want() {
+        use crate::probe::{Series, Tunnel, VpnSetup, Want, tunnel};
+        let conf = VpnSetup {
+            conf: true,
+            enabled: true,
+        };
+        // The tab has just opened: wg0.conf exists, no probe file yet.
+        let want = crate::probe::want_for(&crate::status::Area::shipped(), true);
+        let (snap, setup) = probe_view(None, want, || conf);
+        assert_eq!(setup, conf);
+        assert_eq!(tunnel(snap.as_ref(), setup, 100), Tunnel::NoData, "not 'No VPN set up'");
+        // The tab is closed: an old copy is not handed out, the set-up is not read.
+        let mut series = Series::default();
+        series.push(crate::probe::parse("time\t1\nwg\tup\t-\t0\t0\t0\t0\n"));
+        let (snap, setup) = probe_view(Some(series.snapshot()), Want::default(), || panic!("no set-up read"));
+        assert!(snap.is_none());
+        assert_eq!(setup, VpnSetup::default());
     }
 
     #[test]
