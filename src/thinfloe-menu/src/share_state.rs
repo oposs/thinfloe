@@ -682,7 +682,6 @@ mod tests {
     #[test]
     fn the_share_daemon_starts_with_sighup_blocked() {
         use crate::daemon_sup::Supervisor;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Instant;
         let d = crate::testdir::TestDir::new("share-state", "hup");
         let out = d.join("out");
@@ -695,7 +694,7 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testdir::settle_executable(&prog);
         let mut s = Supervisor::new(prog).with_daemon(SHARE).with_state_file(None);
         let now = Instant::now();
         s.want(true, now);
@@ -714,7 +713,6 @@ mod tests {
     #[test]
     fn the_daemon_is_told_the_menu_pid() {
         use crate::daemon_sup::Supervisor;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Instant;
         let d = crate::testdir::TestDir::new("share-state", "parent");
         let out = d.join("out");
@@ -727,7 +725,7 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testdir::settle_executable(&prog);
         let mut s = Supervisor::new(prog).with_daemon(SHARE).with_state_file(None);
         let now = Instant::now();
         s.want(true, now);
@@ -746,7 +744,6 @@ mod tests {
     /// child of it in its group: (daemon, child).
     fn reload_reaches(daemon: Daemon, tag: &str) -> (bool, bool) {
         use crate::daemon_sup::Supervisor;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Instant;
         let d = crate::testdir::TestDir::new("share-state", tag);
         let (parent, kid, ready) = (d.join("parent"), d.join("kid"), d.join("ready"));
@@ -761,7 +758,7 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testdir::settle_executable(&prog);
         let mut s = Supervisor::new(prog).with_daemon(daemon).with_state_file(None);
         let now = Instant::now();
         s.want(true, now);

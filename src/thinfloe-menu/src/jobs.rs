@@ -2383,7 +2383,7 @@ mod tests {
         for sig in ["TERM", "HUP"] {
             let script = d.join(format!("save-{sig}"));
             fs::write(&script, format!("#!/bin/sh\nkill -{sig} $$\nexit 0\n")).unwrap();
-            fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            crate::testdir::settle_executable(&script);
             let p = Paths {
                 save_home: script,
                 state_dir: d.to_path_buf(),
@@ -3002,7 +3002,7 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::testdir::settle_executable(&tool);
         p.time.tool = vec![tool.to_string_lossy().into_owned()];
         let feed = Arc::new(Feed::default());
         let cfg = crate::config::TimeCfg {
