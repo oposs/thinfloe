@@ -177,7 +177,8 @@ the order the checks run:
 `status/vpn.rs`, id `vpn`, sizes 1x2 and 2x1, source Probe, refresh 1 s,
 hidden until added in Settings, Status. It shows the state, and for a tunnel
 with peers the endpoint, handshake age and bytes of the newest peer. When
-rows do not fit they go in the order traffic, endpoint, handshake. Notes on
+rows do not fit they go in the order traffic, Outside, endpoint, then
+handshake and Inside. Notes on
 the status area: [status-area.md](status-area.md).
 
 ## The Remote desktop status element

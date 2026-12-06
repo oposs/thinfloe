@@ -4,8 +4,10 @@
 //! element, and is hidden until the user turns it on. With no `wg0.conf` it
 //! shows the one muted line `No VPN set up`; a fact that is not known has no
 //! row. When the rows do not fit they are left out in the order traffic,
-//! endpoint, handshake; the state stays. `Inside` (the tunnel's DNS server)
-//! and `Outside` (the peer's endpoint) show the ping times.
+//! `Outside`, endpoint, then handshake and `Inside`; the state stays.
+//! `Inside` (the tunnel's DNS server) and `Outside` (the peer's endpoint)
+//! show the ping times. Endpoint and handshake are those of the peer heard
+//! from last; traffic is the sum over all peers, the tunnel's total.
 
 use super::connection::{Row, Run, Tone, label, paint_rows, value};
 use super::{Data, Element, Size, Source, background};
@@ -73,8 +75,11 @@ pub fn rows(snap: Option<&probe::Snapshot>, setup: VpnSetup, now_epoch: u64) -> 
     out
 }
 
+/// Epoch seconds of the menu's clock; the system clock when the menu has
+/// none yet (0 would make every handshake "0 s ago" and no reading stale).
 fn epoch(wall: Option<SystemTime>) -> u64 {
-    wall.and_then(|w| w.duration_since(UNIX_EPOCH).ok())
+    wall.unwrap_or_else(SystemTime::now)
+        .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
@@ -182,6 +187,24 @@ mod tests {
     #[test]
     fn vpn_draws_inside_its_rect_at_every_size() {
         let s = snap(NOW - 30, false);
+        // No conf and switched off draw their one row inside the rect too.
+        for other in [
+            VpnSetup {
+                conf: false,
+                enabled: false,
+            },
+            VpnSetup {
+                conf: true,
+                enabled: false,
+            },
+        ] {
+            let d = data(&s, other);
+            testing::assert_inside(&Vpn, &d, Instant::now());
+            for size in SIZES {
+                let out = shapes(&Vpn, rect_of(*size, CELL_HEIGHTS[0]), *size, &d, Instant::now());
+                assert!(!text_boxes(&out).is_empty());
+            }
+        }
         let d = data(&s, setup());
         testing::assert_inside(&Vpn, &d, Instant::now());
         for size in SIZES {
@@ -281,6 +304,13 @@ mod tests {
         assert_eq!(r[0].runs[0].text, "No VPN set up");
         assert_eq!(r[0].runs[0].tone, Tone::Muted);
         assert_eq!(r[0].runs[0].face, Face::Label);
+    }
+
+    #[test]
+    fn no_wall_clock_is_the_system_clock_not_1970() {
+        // With the epoch at 0 a handshake looked "0 s ago" and no reading stale.
+        assert!(epoch(None) > 1_600_000_000);
+        assert_eq!(epoch(Some(UNIX_EPOCH + Duration::from_secs(NOW))), NOW);
     }
 
     #[test]

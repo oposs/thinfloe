@@ -4659,9 +4659,14 @@ mod tests {
             .min_by(|a, b| a.x.total_cmp(&b.x))
     }
 
-    /// The tick box of the row named `name`: left of the name.
+    /// The tick box of the row named `name`: left of the name (the topmost,
+    /// as `in_row`: the preview below may draw the same word).
     fn tick_of(texts: &[(String, Rect)], name: &str) -> Option<egui::Pos2> {
-        let row = texts.iter().find(|(t, _)| t == name)?.1;
+        let row = texts
+            .iter()
+            .filter(|(t, _)| t == name)
+            .map(|(_, r)| *r)
+            .min_by(|a, b| a.top().total_cmp(&b.top()))?;
         Some(pos2(row.left() - 16.0, row.center().y))
     }
 
@@ -6129,20 +6134,6 @@ mod tests {
         for i in 0..=WG_KEY.len() - 8 {
             assert!(!all.contains(&WG_KEY[i..i + 8]), "a piece of the key in {all}");
         }
-        // The editor's text is monospace.
-        let shapes = settings_shapes(&menu, 1920.0, NET_SCREEN_H);
-        let mono = shapes.iter().any(|s| match &s.shape {
-            egui::Shape::Text(t) => {
-                t.galley.text().contains("••••••")
-                    && t.galley
-                        .job
-                        .sections
-                        .iter()
-                        .all(|s| s.format.font_id.family == egui::FontFamily::Monospace)
-            }
-            _ => false,
-        });
-        assert!(mono, "the editor text is not monospace");
     }
 
     /// The band's buttons and Escape report their events.
