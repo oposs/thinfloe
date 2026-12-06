@@ -1,4 +1,4 @@
-This note covers the WireGuard VPN band on the Network tab, the VPN status element, the root helper commands behind them and the probe service that measures the tunnel, its pings and the Latency element. Remote-desktop readings are not part of it yet.
+This note covers the WireGuard VPN band on the Network tab, the VPN status element, the root helper commands behind them and the probe service that measures the tunnel, its pings and the Latency element. The Remote desktop element, which shares the Latency chart, is the last section.
 
 ## One tunnel
 
@@ -170,14 +170,60 @@ with peers the endpoint, handshake age and bytes of the newest peer. When
 rows do not fit they go in the order traffic, endpoint, handshake. Notes on
 the status area: [status-area.md](status-area.md).
 
+## The Remote desktop status element
+
+`status/remote.rs`, id `remote`, sizes 1x2 and 2x1, source Remote, refresh
+1 s, hidden until added in Settings, Status. Rows: Session (the client, with
+`+N` for further connections), Server, Latency (round trip with its jitter),
+Down (with the session's peak), Up, Retrans (per second, in the warning
+colour for 10 s after a retransmission) and Via (`VPN` when the local
+address is the one of `wg0`). Without a session it shows `none`.
+
+### Which sockets
+
+The menu itself reads the TCP sockets, not a root helper, and only those of
+the ThinLinc and OxuLnk jobs it started from their tiles (`remote.rs`). A
+process belongs to a job when it is the job's group leader, a descendant of
+it, or in its process group; `/proc/<pid>/fd` gives the socket inodes and
+loopback peers are left out. Nothing else on the machine is looked at.
+
+### sock_diag
+
+`sockdiag.rs` asks the kernel over a netlink `sock_diag` socket for the
+established TCP sockets with their `tcp_info`: round trip and its variance,
+bytes received and acknowledged, retransmissions. The rates are the change
+between two readings a second apart; the peak is kept per socket until it
+closes. An IPv4-mapped IPv6 address is shown as IPv4. A host without IPv6 is
+fine. A failed query keeps the last values and leaves a gap in the line; the
+menu logs it once per run of failures.
+
+### When it runs
+
+The sampler thread sleeps unless the Remote desktop or the Latency element
+is shown. A window that covers the menu does not stop it, so the history
+goes on while the session runs in front. The VPN and Latency probe files are
+independent of it.
+
+### The Remote line in the Latency chart
+
+When a session has round trips, the Latency element adds a Remote line after
+the probe's targets. It comes from the connection's TCP round trip, not from
+a ping, with the same legend and no jitter figure.
+
+### Why no capacity
+
+The element shows the peak it saw, not a link capacity: the kernel knows what
+a connection did, not what the path could carry, and a measurement would
+need load the session did not ask for.
+
 ## Tests and owner checks
 
 - `test/unit/test_probe.py` (the service), `test/unit/test_network.py`
   (`wg-check`, `wg-apply`), `test/integration/test-probe-image.sh` (the unit
   is enabled and idle), `test-initramfs-home.sh` (the boot switch),
   `cargo test` in `src/thinfloe-menu` (`wgconf`, `wgband`, `probe`,
-  `status/vpn`, `status/latency`).
+  `status/vpn`, `status/latency`, `status/remote`, `sockdiag`, `remote`).
 - Owner checks on hardware: save a configuration from a real provider, switch
   on, see *connected* within a few seconds and traffic grow; switch off and
   see the interface gone; reboot with the switch off and see it stay off;
-  add the VPN element in Settings, Status and see it follow.
+  add the VPN element in Settings, Status and see it follow; start a ThinLinc or OxuLnk session from its tile, add Remote desktop and see the server, round trip and rates, and the Remote line in the Latency element.

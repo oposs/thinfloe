@@ -1,0 +1,1 @@
+- A Remote desktop element for the status area shows the server a ThinLinc or OxuLnk session started from its tile talks to, the round-trip time, the data rate down and up with the session's peak, retransmits and whether it runs through the VPN. Its round-trip time is also a line in the Latency element.
