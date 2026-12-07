@@ -5,6 +5,18 @@ pull request adds its entry as a file in `CHANGES.d/new/`,
 `CHANGES.d/changed/` or `CHANGES.d/fixed/`. The release pull request moves
 the entries into this file.
 
+## 4.16.0 - 2026-12-07
+
+### New
+
+- The Network tab has a WireGuard VPN band: paste or edit the WireGuard configuration, turn the tunnel on and off (a tunnel switched off stays off after a restart), and see its state, endpoint, last handshake and traffic. Keys show as dots once saved. A new VPN element for the status area, off until added in Settings → Status, shows the same.
+- A new Latency element for the status area charts the ping time to the router, the VPN server and the VPN's DNS server over the last five minutes. The VPN element and the WireGuard band get Inside and Outside rows with the ping time through and past the tunnel. A server that never answers ping shows `no answer`, not loss; pings are sent only while the Latency or VPN element is shown in the status area or the Network tab is open.
+- A Remote desktop element for the status area shows the server a ThinLinc or OxuLnk session started from its tile talks to, the round-trip time, the data rate down and up with the connection's peak, retransmits and whether it runs through the VPN. Its round-trip time is also a line in the Latency element.
+
+### Changed
+
+- The Status tab of Settings shows its element rows in two columns when the window is wide enough. A note that is cut shows its full text when you point at it.
+
 ## 4.15.1 - 2026-12-04
 
 ### Changed
