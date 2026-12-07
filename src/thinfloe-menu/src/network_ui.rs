@@ -577,7 +577,6 @@ fn wg_dialog(ui: &Ui, ed: &wgband::Editor) -> Option<NetEvent> {
             .id_salt("tf-wg-editor")
             .max_height(brand::WG_EDITOR_H)
             .show(ui, |ui| {
-                ui.style_mut().override_font_id = Some(egui::FontId::monospace(brand::ROW_STATUS_PT));
                 let r = ui.add_enabled(
                     !ed.busy,
                     Textarea::new(&mut text)
