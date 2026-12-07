@@ -372,8 +372,7 @@ mod tests {
             ),
         )
         .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testdir::settle_executable(&script);
         Ddcutil {
             cmd: vec![script.to_string_lossy().into_owned()],
             timeout: TIMEOUT,
@@ -550,8 +549,7 @@ mod tests {
             ),
         )
         .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testdir::settle_executable(&script);
         let ddc = Ddcutil {
             cmd: vec![script.to_string_lossy().into_owned()],
             timeout: TIMEOUT,
@@ -582,8 +580,7 @@ mod tests {
         let d = TestDir::new("osd-ddc", "fail");
         let script = d.join("ddcutil");
         std::fs::write(&script, "#!/bin/sh\necho 'No monitor' >&2\nexit 1\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testdir::settle_executable(&script);
         let ddc = Ddcutil {
             cmd: vec![script.to_string_lossy().into_owned()],
             timeout: TIMEOUT,

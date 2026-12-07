@@ -20,8 +20,11 @@ pub mod battery;
 pub mod clock;
 pub mod connection;
 pub mod hardware;
+pub mod latency;
 pub mod layout;
 pub mod network;
+pub mod remote;
+pub mod vpn;
 
 use crate::brand::{self, StatusSizes};
 use egui::{Pos2, Rect, Vec2, pos2, vec2};
@@ -134,6 +137,10 @@ pub enum Source {
     Network,
     /// The hardware sampler.
     Hardware,
+    /// The VPN probe: the root service's readings of the tunnel.
+    Probe,
+    /// The remote desktop tracker: the sockets of ThinLinc and OxuLnk.
+    Remote,
 }
 
 /// What the elements draw from: the menu's data sources, read by the app.
@@ -157,6 +164,13 @@ pub struct Data<'a> {
     /// The public IP lookup's last answer; `None` while the switch is off
     /// or before the first answer.
     pub public_ip: Option<&'a crate::publicip::Answer>,
+    /// The VPN probe's last copy; `None` while nothing wants it.
+    pub probe: Option<&'a crate::probe::Snapshot>,
+    /// What the menu knows of the VPN's set-up.
+    pub vpn_setup: crate::probe::VpnSetup,
+    /// The remote desktop tracker's last copy; `None` while no remote or
+    /// latency element is shown.
+    pub remote: Option<&'a crate::remote::Snapshot>,
 }
 
 impl Data<'_> {
@@ -168,6 +182,8 @@ impl Data<'_> {
             Source::Battery => self.battery_since.is_some(),
             Source::Network => self.network.is_some(),
             Source::Hardware => self.hardware.is_some(),
+            Source::Probe => self.probe.is_some(),
+            Source::Remote => self.remote.is_some(),
         }
     }
 
@@ -180,6 +196,12 @@ impl Data<'_> {
         wall: None,
         zone: None,
         public_ip: None,
+        probe: None,
+        vpn_setup: crate::probe::VpnSetup {
+            conf: false,
+            enabled: false,
+        },
+        remote: None,
     };
 }
 
@@ -219,6 +241,9 @@ pub static ELEMENTS: &[&dyn Element] = &[
     &hardware::Temperatures,
     &hardware::Cpu,
     &hardware::Memory,
+    &vpn::Vpn,
+    &latency::Latency,
+    &remote::Remote,
 ];
 
 pub fn element(id: &str) -> Option<&'static dyn Element> {
@@ -363,6 +388,12 @@ impl Area {
     /// yet: its source must run to find out.
     pub fn needs(&self, source: Source) -> bool {
         self.chosen().any(|(e, _)| e.sources().contains(&source))
+    }
+
+    /// A shown choice with this id, one this image knows. The element
+    /// itself is not looked up: the want file follows the layout.
+    pub fn shows(&self, id: &str) -> bool {
+        self.layout.choices.iter().any(|c| c.shown && c.known && c.id == id)
     }
 
     /// The element `id` gets cells on this screen, whether or not it has
@@ -596,7 +627,10 @@ mod tests {
                 "clock",
                 "temperatures",
                 "cpu",
-                "memory"
+                "memory",
+                "vpn",
+                "latency",
+                "remote"
             ]
         );
     }
@@ -756,7 +790,8 @@ mod tests {
 
     #[test]
     fn the_default_list_packs_to_the_redesign_layout() {
-        let ids: Vec<&str> = ELEMENTS.iter().map(|e| e.id()).collect();
+        let shown: Vec<&&dyn Element> = ELEMENTS.iter().filter(|e| e.shown_by_default()).collect();
+        let ids: Vec<&str> = shown.iter().map(|e| e.id()).collect();
         assert_eq!(
             ids,
             [
@@ -769,8 +804,8 @@ mod tests {
                 "memory"
             ]
         );
-        let sizes: Vec<Size> = ELEMENTS.iter().filter_map(|e| e.sizes().first().copied()).collect();
-        let shorts: Vec<Option<Size>> = ELEMENTS.iter().map(|e| e.short_size()).collect();
+        let sizes: Vec<Size> = shown.iter().filter_map(|e| e.sizes().first().copied()).collect();
+        let shorts: Vec<Option<Size>> = shown.iter().map(|e| e.short_size()).collect();
         let got: Vec<(u8, u8, u8, u8)> = layout::pack(&sizes, false, &shorts, ROWS as usize)
             .iter()
             .map(|c| {

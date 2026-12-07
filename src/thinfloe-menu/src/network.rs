@@ -64,6 +64,8 @@ pub enum NetEvent {
     Time(crate::timeband::TimeEvent),
     /// The FloeDrop band; saved at once.
     Share(crate::share_state::ShareEvent),
+    /// The WireGuard band; works outside an Apply, like the Time band.
+    Wireguard(crate::wgband::WgEvent),
     /// The lookup address field as typed. `commit`: it lost focus or took
     /// Enter, and the address is saved unless it is refused. The text
     /// rides along so a change and a commit of the same frame are one
@@ -90,6 +92,8 @@ pub enum NetRequest {
     SaveTime(crate::config::TimeCfg),
     /// Write `[share]`; the FloeDrop daemon follows it.
     SaveShare(crate::config::ShareCfg),
+    /// Save the VPN configuration, or switch the tunnel.
+    Wireguard(crate::wgband::WgRequest),
 }
 
 /// The wired part as the form shows it: the select and the two texts.
@@ -221,6 +225,8 @@ pub struct NetTab {
     time: crate::timeband::TimeBand,
     /// The FloeDrop band.
     share: crate::share_state::ShareBand,
+    /// The WireGuard band.
+    wireguard: crate::wgband::WgBand,
 }
 
 impl NetTab {
@@ -254,7 +260,16 @@ impl NetTab {
             public_ip_error: None,
             time: crate::timeband::TimeBand::default(),
             share: crate::share_state::ShareBand::default(),
+            wireguard: crate::wgband::WgBand::default(),
         }
+    }
+
+    pub fn wireguard(&self) -> &crate::wgband::WgBand {
+        &self.wireguard
+    }
+
+    pub fn wireguard_mut(&mut self) -> &mut crate::wgband::WgBand {
+        &mut self.wireguard
     }
 
     pub fn share(&self) -> &crate::share_state::ShareBand {
@@ -393,6 +408,10 @@ impl NetTab {
         // So is the FloeDrop band.
         if let NetEvent::Share(s) = e {
             return self.share.event(s).map(NetRequest::SaveShare);
+        }
+        // And the WireGuard band.
+        if let NetEvent::Wireguard(w) = e {
+            return self.wireguard.event(w).map(NetRequest::Wireguard);
         }
         if self.applying || self.taking_over.is_some() || self.wifi.is_none() || self.wired.is_none() {
             return None;
@@ -545,7 +564,8 @@ impl NetTab {
             | NetEvent::PublicIpUrl { .. }
             | NetEvent::PublicIpUrlCancel
             | NetEvent::Time(_)
-            | NetEvent::Share(_) => None,
+            | NetEvent::Share(_)
+            | NetEvent::Wireguard(_) => None,
         }
     }
 
@@ -1896,5 +1916,27 @@ mod tests {
         );
         t.drop_draft();
         assert_eq!(t.time().ntp_text(), "");
+    }
+
+    #[test]
+    fn the_wireguard_band_works_outside_an_apply() {
+        use crate::config::WireguardCfg;
+        use crate::wgband::{WgEvent, WgRequest};
+        let load = |t: &mut NetTab| {
+            t.wireguard_mut()
+                .set_loaded(Some("[Interface]".into()), WireguardCfg { enabled: Some(false) })
+        };
+        let on = || Some(NetRequest::Wireguard(WgRequest::Switch(true)));
+        // Before the files are read.
+        let mut t = NetTab::new(false);
+        load(&mut t);
+        assert_eq!(t.event(NetEvent::Wireguard(WgEvent::Switch(true)), false), on());
+        // While an Apply runs.
+        let mut t = tab();
+        load(&mut t);
+        t.event(NetEvent::Forget("Home".into()), false);
+        assert!(matches!(t.event(NetEvent::Apply, false), Some(NetRequest::Apply(_))));
+        assert!(t.applying());
+        assert_eq!(t.event(NetEvent::Wireguard(WgEvent::Switch(true)), false), on());
     }
 }

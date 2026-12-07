@@ -7,8 +7,9 @@
 //! line shows in a passing run) and passes, also when `CI` is set; with
 //! `TF_REQUIRE_USERNS=1` it fails instead.
 
+mod common;
+
 use std::net::{Ipv6Addr, SocketAddrV6};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -138,7 +139,7 @@ impl Env {
             "#!/bin/sh\nprintf 'up\\towb\\texclusive\\t6\\t{flags}\\twlx1\\trtw88_8822bu\\n'\n{tail}\n"
         );
         std::fs::write(&p, script).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::settle_executable(&p);
         Command::new(BIN)
             .env("XDG_RUNTIME_DIR", self.dir.join("run"))
             .env("HOME", self.dir.join("home"))

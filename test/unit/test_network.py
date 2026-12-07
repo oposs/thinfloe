@@ -550,6 +550,208 @@ class ApplyTests(Env):
         self.assertEqual(self.netplan_calls(), [])
 
 
+class WireguardTests(Env):
+    """Fake wg-quick, systemctl and journalctl; the check file is in a fake
+    runtime directory, the installed conf in a fake /etc/wireguard."""
+
+    CONF = "[Interface]\nPrivateKey = x\nAddress = 10.8.0.2/32\n"
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.dir / "home"
+        self.cfg = self.home / ".config" / "thinfloe"
+        self.cfg.mkdir(parents=True)
+        self.runtime = self.dir / "runtime"
+        self.runtime.mkdir()
+        self.etc_wg = self.dir / "etc" / "wireguard"
+        self.work = self.dir / "work"
+        self.check = self.runtime / "thinfloe-wg-check.conf"
+        self.script("wg-quick", "")
+        self.script("systemctl", "")
+        self.script("journalctl", "")
+        patcher = mock.patch.multiple(
+            nw, HOME_DIR=str(self.home), ETC_WIREGUARD=str(self.etc_wg),
+            WORK_DIR=str(self.work), RUNTIME_DIR=str(self.runtime),
+            LOCK=str(self.dir / "run" / "network.lock"),
+            WG_QUICK=str(self.dir / "wg-quick"), SYSTEMCTL=str(self.dir / "systemctl"),
+            JOURNALCTL=str(self.dir / "journalctl"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def calls_of(self, name):
+        return [c for c in self.recorded() if c.startswith(name)]
+
+    def test_wg_check_copies_to_a_conf_named_wg0(self):
+        self.check.write_text(self.CONF)
+        self.script("wg-quick", 'cp "$2" %s/copy; stat -c %%a "$2" >> %s/copy; '
+                    'stat -c %%a "$(dirname "$2")" >> %s/copy' % (self.dir, self.dir, self.dir))
+        rc, out, _ = self.run_main("wg-check", str(self.check))
+        self.assertEqual((rc, json.loads(out)), (0, {"result": "ok", "reason": ""}))
+        call = self.calls_of("wg-quick")
+        self.assertEqual(len(call), 1)
+        words = call[0].split()
+        self.assertEqual(words[1], "strip")
+        self.assertTrue(words[2].startswith(str(self.work) + "/"))
+        self.assertTrue(words[2].endswith("/wg0.conf"))
+        self.assertTrue((self.dir / "copy").read_text().startswith(self.CONF))
+        self.assertTrue((self.dir / "copy").read_text().endswith("600\n700\n"))
+        self.assertEqual(os.listdir(self.work), [])
+
+    def test_wg_check_reports_wg_quick_stderr(self):
+        self.check.write_text(self.CONF)
+        self.script("wg-quick", "echo \"Line unrecognized: 'Foo=1'\" >&2; exit 1")
+        rc, out, _ = self.run_main("wg-check", str(self.check))
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(out), {"result": "failed",
+                                           "reason": "Line unrecognized: 'Foo=1'"})
+        self.assertEqual(os.listdir(self.work), [])
+
+    def test_wg_check_refuses_other_paths(self):
+        secret = self.dir / "secret"
+        secret.write_text("TOPSECRET\n")
+        other = self.dir / "other"
+        other.mkdir()
+        (other / "thinfloe-wg-check.conf").symlink_to(secret)
+        rc, out, _ = self.run_main("wg-check", "/etc/passwd")
+        self.assertEqual(rc, 2)
+        self.assertEqual(json.loads(out)["reason"], "wg-check takes only the menu's check file")
+        rc, out, _ = self.run_main("wg-check", str(other / "thinfloe-wg-check.conf"))
+        self.assertEqual(rc, 2)
+        self.check.symlink_to(secret)
+        rc, out, _ = self.run_main("wg-check", str(self.check))
+        self.assertEqual(rc, 1)
+        self.assertNotIn("TOPSECRET", out)
+        self.assertEqual(self.calls_of("wg-quick"), [])
+
+    def test_wg_apply_on_installs_and_restarts(self):
+        (self.cfg / "wg0.conf").write_text(self.CONF)
+        rc, out, _ = self.run_main("wg-apply", "on")
+        self.assertEqual((rc, json.loads(out)), (0, {"result": "ok", "reason": ""}))
+        self.assertEqual(stat.S_IMODE(self.etc_wg.stat().st_mode), 0o700)
+        installed = self.etc_wg / "wg0.conf"
+        self.assertEqual(installed.read_text(), self.CONF)
+        self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o600)
+        self.assertEqual(os.listdir(self.etc_wg), ["wg0.conf"])
+        self.assertEqual(self.calls_of("systemctl"), ["systemctl restart wg-quick@wg0"])
+
+    def test_wg_apply_off_stops(self):
+        (self.cfg / "wg0.conf").write_text(self.CONF)
+        rc, _, _ = self.run_main("wg-apply", "off")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.calls_of("systemctl"), ["systemctl stop wg-quick@wg0"])
+        (self.cfg / "wg0.conf").unlink()
+        self.calls.write_text("")
+        rc, out, _ = self.run_main("wg-apply", "off")
+        self.assertEqual((rc, json.loads(out)["result"]), (0, "ok"))
+        self.assertEqual(self.calls_of("systemctl"), ["systemctl stop wg-quick@wg0"])
+
+    def test_wg_apply_off_stops_even_when_the_saved_conf_is_unreadable(self):
+        target = self.dir / "target.conf"
+        target.write_text(self.CONF)
+        stop = ["systemctl stop wg-quick@wg0"]
+        (self.cfg / "wg0.conf").symlink_to(target)
+        rc, out, _ = self.run_main("wg-apply", "off")
+        self.assertEqual((rc, json.loads(out)), (0, {"result": "ok", "reason": ""}))
+        self.assertEqual(self.calls_of("systemctl"), stop)
+        (self.cfg / "wg0.conf").unlink()
+        (self.cfg / "wg0.conf").write_text("x" * (64 * 1024 + 1))
+        self.calls.write_text("")
+        rc, out, _ = self.run_main("wg-apply", "off")
+        self.assertEqual((rc, json.loads(out)["result"]), (0, "ok"))
+        self.assertEqual(self.calls_of("systemctl"), stop)
+        (self.cfg / "wg0.conf").write_text(self.CONF)
+        moved = self.dir / "moved"
+        self.cfg.rename(moved)
+        self.cfg.symlink_to(moved)
+        self.calls.write_text("")
+        rc, out, _ = self.run_main("wg-apply", "off")
+        self.assertEqual((rc, json.loads(out)["result"]), (0, "ok"))
+        self.assertEqual(self.calls_of("systemctl"), stop)
+        self.assertFalse(self.etc_wg.exists())
+
+    def test_wg_apply_off_stops_when_etc_wireguard_cannot_be_made(self):
+        (self.cfg / "wg0.conf").write_text(self.CONF)
+        # /etc is a file: makedirs of /etc/wireguard fails with a plain OSError.
+        self.etc_wg.parent.write_text("")
+        rc, out, _ = self.run_main("wg-apply", "off")
+        self.assertEqual((rc, json.loads(out)), (0, {"result": "ok", "reason": ""}))
+        self.assertEqual(self.calls_of("systemctl"), ["systemctl stop wg-quick@wg0"])
+        rc, out, _ = self.run_main("wg-apply", "on")
+        self.assertEqual(rc, 1)
+        self.assertTrue(json.loads(out)["reason"].startswith("cannot install wg0.conf: "))
+        self.assertEqual(self.calls_of("systemctl"), ["systemctl stop wg-quick@wg0"])
+
+    def test_wg_check_answers_when_the_work_dir_cannot_be_made(self):
+        self.check.write_text(self.CONF)
+        self.work.write_text("")
+        with mock.patch.object(nw, "WORK_DIR", str(self.work / "sub")):
+            rc, out, _ = self.run_main("wg-check", str(self.check))
+        self.assertEqual(rc, 1)
+        self.assertTrue(json.loads(out)["reason"].startswith("cannot check the configuration: "))
+        self.assertEqual(self.calls_of("wg-quick"), [])
+
+    def test_wg_apply_on_without_conf_fails(self):
+        rc, out, _ = self.run_main("wg-apply", "on")
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(out)["reason"], "No WireGuard configuration saved")
+        self.assertEqual(self.calls_of("systemctl"), [])
+
+    def test_wg_apply_failure_reason(self):
+        (self.cfg / "wg0.conf").write_text(self.CONF)
+        self.script("systemctl", "exit 1")
+        self.script("journalctl", "echo first line; echo second line")
+        rc, out, _ = self.run_main("wg-apply", "on")
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(out)["reason"], "first line second line")
+        self.assertEqual(self.calls_of("journalctl"),
+                         ["journalctl -u wg-quick@wg0 -n 5 --no-pager -o cat"])
+        self.script("journalctl", "")
+        rc, out, _ = self.run_main("wg-apply", "on")
+        self.assertEqual(json.loads(out)["reason"],
+                         "systemctl restart wg-quick@wg0 failed (exit 1)")
+
+    def test_wg_apply_refuses_links(self):
+        target = self.dir / "target.conf"
+        target.write_text(self.CONF)
+        (self.cfg / "wg0.conf").symlink_to(target)
+        rc, _, _ = self.run_main("wg-apply", "on")
+        self.assertEqual(rc, 1)
+        (self.cfg / "wg0.conf").unlink()
+        (self.cfg / "wg0.conf").write_text(self.CONF)
+        # A link at .config/thinfloe.
+        moved = self.dir / "moved"
+        self.cfg.rename(moved)
+        self.cfg.symlink_to(moved)
+        rc, _, _ = self.run_main("wg-apply", "on")
+        self.assertEqual(rc, 1)
+        self.cfg.unlink()
+        moved.rename(self.cfg)
+        # A link at /etc/wireguard, then at its wg0.conf.
+        self.etc_wg.parent.mkdir()
+        elsewhere = self.dir / "elsewhere"
+        elsewhere.mkdir()
+        self.etc_wg.symlink_to(elsewhere)
+        rc, out, _ = self.run_main("wg-apply", "on")
+        self.assertEqual((rc, json.loads(out)["reason"]), (1, "/etc/wireguard is a link"))
+        self.etc_wg.unlink()
+        self.etc_wg.mkdir(mode=0o700)
+        (self.etc_wg / "wg0.conf").symlink_to(target)
+        rc, out, _ = self.run_main("wg-apply", "on")
+        self.assertEqual((rc, json.loads(out)["reason"]),
+                         (1, "wg0.conf in /etc/wireguard is a link"))
+        self.assertEqual(os.listdir(elsewhere), [])
+        self.assertEqual(target.read_text(), self.CONF)
+        self.assertEqual(self.calls_of("systemctl"), [])
+
+    def test_usage_takes_arguments(self):
+        self.assertEqual(self.run_main("status", "x")[0], 2)
+        self.assertEqual(self.run_main("wg-apply")[0], 2)
+        self.assertEqual(self.run_main("wg-apply", "maybe")[0], 2)
+        self.assertEqual(self.run_main("wg-check")[0], 2)
+        self.script("ip", "echo '[]'")
+        self.assertEqual(self.run_main("status")[0], 0)
+
+
 class NetbootTests(unittest.TestCase):
     def test_is_netboot_follows_the_mount_point(self):
         with mock.patch.object(nw, "ESP_DIR", "/"):

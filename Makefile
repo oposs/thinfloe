@@ -688,6 +688,7 @@ test-integration: rootfs
 	@$(TEST_ENV) test/integration/test-initramfs-drivers.sh
 	@$(TEST_ENV) test/integration/test-image-size.sh
 	@$(TEST_ENV) test/integration/test-floedrop-image.sh
+	@$(TEST_ENV) TF_UBUNTU_IMAGE=$(UBUNTU_IMAGE) test/integration/test-probe-image.sh
 	@$(TEST_ENV) test/integration/test-source-key.sh
 	@$(TEST_ENV) test/integration/test-labwc-config-merge.sh
 	@$(TEST_ENV) test/integration/test-labwc-scale.sh

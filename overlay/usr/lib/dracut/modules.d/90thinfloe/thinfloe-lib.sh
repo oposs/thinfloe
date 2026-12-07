@@ -831,7 +831,8 @@ restore_home() {
 # install_local_network <newroot> [<ramroot-url>] [<state-dir>]
 #
 # Copy the per-machine wifi.yaml, ethernet.yaml and wg0.conf out of the
-# restored home into the new root's /etc, and enable wg-quick@wg0. /etc is a fresh RAM
+# restored home into the new root's /etc, and enable wg-quick@wg0 (unless the
+# new layout's generated/wireguard says off). /etc is a fresh RAM
 # overlay every boot, so nothing else puts them there.
 #
 # This is in the initramfs, not in the session and not in a unit, because the
@@ -871,12 +872,26 @@ install_local_network() {
     local _iln_eth=".config/thinfloe/generated/ethernet.yaml"
     local _iln_wg=".config/thinfloe/wg0.conf"
     local _iln_check_template=""
+    local _iln_wgsw="$_iln_home/.config/thinfloe/generated/wireguard"
+    local _iln_wgstart=1 _iln_line
 
     if [ "$(cat "$_iln_state/home-layout" 2>/dev/null)" = legacy ]; then
         _iln_wifi="wifi.yaml"
         _iln_eth="ethernet.yaml"
         _iln_wg="wg0.conf"
         _iln_check_template=1
+        _iln_wgsw=""
+    fi
+
+    # New layout: the last on/off line of generated/wireguard decides whether
+    # wg-quick@wg0 starts. Missing, a link, no such line: it starts.
+    if [ -n "$_iln_wgsw" ] && [ -f "$_iln_wgsw" ] && [ ! -L "$_iln_wgsw" ]; then
+        while read -r _iln_line || [ -n "$_iln_line" ]; do
+            case $_iln_line in
+                on) _iln_wgstart=1 ;;
+                off) _iln_wgstart="" ;;
+            esac
+        done <"$_iln_wgsw"
     fi
 
     if [ -n "$_iln_check_template" ] && \
@@ -921,11 +936,16 @@ install_local_network() {
         if mkdir -p "$_iln_root/etc/wireguard" && \
            chmod 700 "$_iln_root/etc/wireguard" && \
            cp "$_iln_home/$_iln_wg" "$_iln_root/etc/wireguard/wg0.conf" && \
-           chmod 600 "$_iln_root/etc/wireguard/wg0.conf" && \
-           mkdir -p "$_iln_wants" && \
-           ln -sf /usr/lib/systemd/system/wg-quick@.service \
-               "$_iln_wants/wg-quick@wg0.service"; then
-            :
+           chmod 600 "$_iln_root/etc/wireguard/wg0.conf"; then
+            if [ -z "$_iln_wgstart" ]; then
+                tf_log "thinfloe: WireGuard switch is off, wg-quick@wg0 not enabled"
+            elif mkdir -p "$_iln_wants" && \
+                 ln -sf /usr/lib/systemd/system/wg-quick@.service \
+                     "$_iln_wants/wg-quick@wg0.service"; then
+                :
+            else
+                warn "thinfloe: could not enable wg-quick@wg0"
+            fi
         else
             warn "thinfloe: could not install wg0.conf"
         fi

@@ -1129,7 +1129,7 @@ fn show_settings(
     let body = match menu.settings_tab {
         SettingsTab::Screen => screen_tab(&mut s_ui, menu, width, now),
         SettingsTab::Network => {
-            crate::network_ui::network_tab(&mut s_ui, &menu.network, width).map(SettingsEvent::Network)
+            crate::network_ui::network_tab(&mut s_ui, &menu.network, menu.probe(), width).map(SettingsEvent::Network)
         }
         SettingsTab::Keyboard => {
             crate::keyboardtab_ui::keyboard_tab(&mut s_ui, &menu.keyboard, width).map(SettingsEvent::Keyboard)
@@ -4643,17 +4643,30 @@ mod tests {
 
     /// The centre of `label` in the row whose element is named `name`.
     fn in_row(texts: &[(String, Rect)], name: &str, label: &str) -> Option<egui::Pos2> {
-        let row = texts.iter().find(|(t, _)| t == name)?.1;
+        // The topmost: the preview below may draw the same word (the VPN row).
+        let row = texts
+            .iter()
+            .filter(|(t, _)| t == name)
+            .map(|(_, r)| *r)
+            .min_by(|a, b| a.top().total_cmp(&b.top()))?;
+        // In two columns the nearest to the right of the name is the row's own.
         texts
             .iter()
-            .filter(|(t, r)| t == label && (r.center().y - row.center().y).abs() < 20.0)
+            .filter(|(t, r)| {
+                t == label && (r.center().y - row.center().y).abs() < 20.0 && r.center().x > row.center().x
+            })
             .map(|(_, r)| r.center())
-            .next()
+            .min_by(|a, b| a.x.total_cmp(&b.x))
     }
 
-    /// The tick box of the row named `name`: left of the name.
+    /// The tick box of the row named `name`: left of the name (the topmost,
+    /// as `in_row`: the preview below may draw the same word).
     fn tick_of(texts: &[(String, Rect)], name: &str) -> Option<egui::Pos2> {
-        let row = texts.iter().find(|(t, _)| t == name)?.1;
+        let row = texts
+            .iter()
+            .filter(|(t, _)| t == name)
+            .map(|(_, r)| *r)
+            .min_by(|a, b| a.top().total_cmp(&b.top()))?;
         Some(pos2(row.left() - 16.0, row.center().y))
     }
 
@@ -4683,13 +4696,23 @@ mod tests {
         }
         assert_eq!(count("Up"), crate::status::ELEMENTS.len());
         assert_eq!(count("Down"), crate::status::ELEMENTS.len());
-        // The rows are in the order of the file.
-        let ys: Vec<f32> = crate::status::ELEMENTS
+        // The rows are in the order of the file: down the left column, then
+        // down the right one.
+        let rects: Vec<Rect> = crate::status::ELEMENTS
             .iter()
-            .map(|e| texts.iter().find(|(t, _)| t == e.name()).unwrap().1.top())
+            .map(|e| texts.iter().find(|(t, _)| t == e.name()).unwrap().1)
             .collect();
-        assert!(ys.windows(2).all(|w| w[0] < w[1]), "{ys:?}");
-        assert!(heading.top() > *ys.last().unwrap(), "the preview stands below the list");
+        let half = rects.len().div_ceil(2);
+        for col in [&rects[..half], &rects[half..]] {
+            assert!(col.windows(2).all(|w| w[0].top() < w[1].top()), "{col:?}");
+            assert!(col.iter().all(|r| r.left() == col[0].left()), "{col:?}");
+        }
+        assert!(rects[half].left() > rects[0].left(), "two columns at 1920");
+        assert_eq!(rects[half].top(), rects[0].top());
+        assert!(
+            heading.top() > rects.iter().map(|r| r.top()).fold(0.0, f32::max),
+            "the preview stands below the list"
+        );
     }
 
     fn keyboard_menu() -> Menu {
@@ -4809,7 +4832,7 @@ mod tests {
             size,
             &[
                 &|t| in_row(t, "Network traffic", "Up"),
-                &|t| in_row(t, "Memory", "Down"),
+                &|t| in_row(t, "Remote desktop", "Down"),
                 &|t| tick_of(t, "Clock"),
                 // The select shows the size; its list offers the others.
                 &|t| in_row(t, "Keyboard and mouse batteries", "1x1"),
@@ -4951,6 +4974,23 @@ mod tests {
     }
 
     #[test]
+    fn at_1080p_the_taller_column_has_room_for_one_more_row() {
+        let menu = status_tab_menu();
+        let shapes = settings_shapes(&menu, 1920.0, 1080.0);
+        let texts = text_rects(&shapes);
+        let mut downs: Vec<Rect> = texts.iter().filter(|(t, _)| t == "Down").map(|(_, r)| *r).collect();
+        assert_eq!(downs.len(), crate::status::ELEMENTS.len());
+        downs.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        let first_column = downs.iter().filter(|r| r.left() == downs[0].left()).count();
+        assert_eq!(first_column, crate::status::ELEMENTS.len().div_ceil(2), "two columns");
+        let pitch = downs.iter().find(|r| r.top() > downs[0].top() + 1.0).unwrap().top() - downs[0].top();
+        // Everything the tab draws, the preview included, ends above the
+        // screen's bottom by one more row.
+        let lowest = texts.iter().map(|(_, r)| r.bottom()).fold(0.0, f32::max);
+        assert!(lowest + pitch + GAP < 1080.0, "{lowest} + {pitch} + {GAP}");
+    }
+
+    #[test]
     fn the_size_select_offers_only_the_sizes_of_its_element() {
         let menu = status_tab_menu();
         for e in crate::status::ELEMENTS {
@@ -5087,15 +5127,12 @@ mod tests {
         let mut menu = status_tab_menu();
         menu.set_battery(Vec::new(), Instant::now());
         menu.status_error = Some("disk full".into());
+        // Two columns at this width: the note is cut to its start.
         let shapes = settings_shapes(&menu, 1920.0, 2000.0);
         let texts = text_rects(&shapes);
-        let note = in_row(
-            &texts,
-            "Keyboard and mouse batteries",
-            "nothing to show on this machine",
-        );
+        let note = in_row(&texts, "Keyboard and mouse batteries", "no…");
         assert!(note.is_some(), "{texts:?}");
-        assert!(in_row(&texts, "Clock", "nothing to show on this machine").is_none());
+        assert!(in_row(&texts, "Clock", "no…").is_none());
         let colour = |want: &str| {
             shapes.iter().find_map(|c| match &c.shape {
                 egui::Shape::Text(t) if t.galley.text().contains(want) => Some(t.galley.job.sections[0].format.color),
@@ -6058,6 +6095,89 @@ mod tests {
         assert!(has(&texts, PUBLIC_IP_NOTE), "{texts:?}");
         let texts = net_texts(&network_settings(crate::network::NetTab::new(false)));
         assert!(has(&texts, "Show the public IP address"), "{texts:?}");
+    }
+
+    const WG_KEY: &str = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+    const WG_PEER: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+
+    fn wg_net(conf: Option<String>) -> crate::network::NetTab {
+        let mut net = crate::network::NetTab::new(false);
+        net.wireguard_mut()
+            .set_loaded(conf, crate::config::WireguardCfg { enabled: None });
+        net
+    }
+
+    #[test]
+    fn the_wireguard_band_shows_add_without_conf() {
+        let texts = net_texts(&network_settings(wg_net(None)));
+        assert!(has(&texts, "WireGuard VPN"), "{texts:?}");
+        assert!(has(&texts, "Tunnel"), "{texts:?}");
+        assert!(has(&texts, "Add…"), "{texts:?}");
+        assert!(has(&texts, "No configuration"), "{texts:?}");
+        assert!(!has(&texts, "Edit…"), "{texts:?}");
+    }
+
+    #[test]
+    fn the_editor_never_shows_a_key() {
+        use crate::network::NetEvent;
+        use crate::wgband::WgEvent;
+        let conf = format!(
+            "[Interface]\nPrivateKey = {WG_KEY}\nAddress = 10.8.0.2/24\n\n[Peer]\nPublicKey = {WG_PEER}\nEndpoint = vpn.example:51820\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        let mut net = wg_net(Some(conf));
+        net.event(NetEvent::Wireguard(WgEvent::OpenEdit), false);
+        let menu = network_settings(net);
+        let all = net_texts(&menu).join("\n");
+        assert!(all.contains("••••••"), "{all}");
+        assert!(all.contains("Save") && all.contains("Cancel"), "{all}");
+        assert!(!all.contains(WG_KEY), "{all}");
+        for i in 0..=WG_KEY.len() - 8 {
+            assert!(!all.contains(&WG_KEY[i..i + 8]), "a piece of the key in {all}");
+        }
+    }
+
+    /// The band's buttons and Escape report their events.
+    #[test]
+    fn the_wireguard_band_reports_its_events() {
+        use crate::network::NetEvent;
+        use crate::wgband::WgEvent;
+        let conf = format!(
+            "[Interface]\nPrivateKey = {WG_KEY}\nAddress = 10.8.0.2/24\n\n[Peer]\nPublicKey = {WG_PEER}\nEndpoint = vpn.example:51820\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        let ev = |e| Some(UiEvent::Settings(SettingsEvent::Network(NetEvent::Wireguard(e))));
+        let menu = network_settings(wg_net(Some(conf.clone())));
+        let (texts, _) = net_frames(&menu, vec![]);
+        let at = |label: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("{label}"))
+                .1
+        };
+        let (_, events) = net_frames(&menu, vec![click_at(at("Edit…").center())]);
+        assert_eq!(events, [ev(WgEvent::OpenEdit)]);
+        // The switch sits left of its label.
+        let tunnel = at("Tunnel");
+        let switch = egui::pos2(tunnel.left() - 20.0, tunnel.center().y);
+        let (_, events) = net_frames(&menu, vec![click_at(switch)]);
+        assert_eq!(events, [ev(WgEvent::Switch(false))]);
+        let mut net = wg_net(Some(conf));
+        net.event(NetEvent::Wireguard(WgEvent::OpenEdit), false);
+        let menu = network_settings(net);
+        let (texts, _) = net_frames(&menu, vec![]);
+        let at = |label: &str| {
+            texts
+                .iter()
+                .rfind(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("{label}"))
+                .1
+        };
+        let (_, events) = net_frames(&menu, vec![click_at(at("Save").center())]);
+        assert_eq!(events, [ev(WgEvent::Save)]);
+        let (_, events) = net_frames(&menu, vec![click_at(at("Cancel").center())]);
+        assert_eq!(events, [ev(WgEvent::CancelEdit)]);
+        let (_, events) = net_frames(&menu, vec![vec![key(egui::Key::Escape)]]);
+        assert_eq!(events, [ev(WgEvent::CancelEdit)]);
     }
 
     /// WiFi with other servers than the wired setting: the DNS band says
@@ -9814,6 +9934,7 @@ mod tests {
             wall: Some(std::time::SystemTime::now()),
             zone: None,
             public_ip: None,
+            ..Data::EMPTY
         };
         for e in ELEMENTS {
             for size in e.sizes() {

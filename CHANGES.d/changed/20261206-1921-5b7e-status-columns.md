@@ -1,0 +1,1 @@
+- The Status tab of Settings shows its element rows in two columns when the window is wide enough. A note that is cut shows its full text when you point at it.

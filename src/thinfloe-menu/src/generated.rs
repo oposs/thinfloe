@@ -38,6 +38,8 @@ pub enum Table {
     Deskflow,
     /// `[share]`: the FloeDrop switch and the name phones show.
     Share,
+    /// `[wireguard]`: the VPN switch.
+    Wireguard,
     Notice,
 }
 
@@ -54,6 +56,7 @@ impl Table {
             Table::Time => &["time"],
             Table::Deskflow => &["deskflow"],
             Table::Share => &["share"],
+            Table::Wireguard => &["wireguard"],
         }
     }
 }
@@ -173,6 +176,13 @@ pub fn render(cfg: &ThinfloeConfig, name: &str, inp: &Inputs) -> Result<Option<S
                 return Ok(None);
             }
             Ok(Some(with_header(&crate::sharecfg::render(&cfg.share))))
+        }
+        "wireguard" => {
+            // Never decided: no file; the initramfs follows wg0.conf.
+            Ok(cfg
+                .wireguard
+                .enabled
+                .map(|on| format!("{HEADER}\n{}\n", if on { "on" } else { "off" })))
         }
         other => Err(format!("No generated file named {other}")),
     }
@@ -513,6 +523,24 @@ mod tests {
             format!("{HEADER}\nenabled=true\nname=Front desk\n")
         );
         assert_eq!(mode_of("share"), 0o644);
+    }
+
+    #[test]
+    fn table_wireguard_files() {
+        assert_eq!(Table::Wireguard.files(), ["wireguard"]);
+        let mut cfg = ThinfloeConfig::default();
+        assert_eq!(render(&cfg, "wireguard", &inp()).unwrap(), None);
+        cfg.wireguard.enabled = Some(true);
+        assert_eq!(
+            render(&cfg, "wireguard", &inp()).unwrap().unwrap(),
+            format!("{HEADER}\non\n")
+        );
+        cfg.wireguard.enabled = Some(false);
+        assert_eq!(
+            render(&cfg, "wireguard", &inp()).unwrap().unwrap(),
+            format!("{HEADER}\noff\n")
+        );
+        assert_eq!(mode_of("wireguard"), 0o644);
     }
 
     /// A zone the image does not list does not block the servers: it is

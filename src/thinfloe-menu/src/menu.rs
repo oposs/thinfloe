@@ -214,6 +214,14 @@ pub enum Job {
     PublicIpSave(crate::publicip::PublicIpPrefs),
     /// Write `[time]` and install it as root.
     TimeSave(crate::config::TimeCfg),
+    /// Check, keep and install the VPN configuration.
+    WgSave {
+        text: String,
+        store_enabled: Option<bool>,
+        apply: bool,
+    },
+    /// Write the VPN switch and start or stop the tunnel.
+    WgSwitch(bool),
     /// Write the keyboard choice and tell the compositor.
     KeyboardApply(crate::config::Keyboard),
     /// Remove the migration report from `[notice]`.
@@ -355,6 +363,14 @@ pub struct Menu {
     pub hardware: Option<crate::hardware::Snapshot>,
     /// The public IP lookup's last answer, set by the app before each frame.
     public_ip: Option<crate::publicip::Answer>,
+    /// The VPN probe's last copy, set by the app before each frame; `None`
+    /// while nothing wants it.
+    probe: Option<crate::probe::Snapshot>,
+    /// Whether a VPN is set up and switched on, set with `probe`.
+    vpn_setup: crate::probe::VpnSetup,
+    /// The remote desktop tracker's last copy, set by the app before each
+    /// frame; `None` while no element wants it.
+    remote: Option<crate::remote::Snapshot>,
     /// The frame's time on the wall clock and the machine's zone, set by the
     /// app before each frame, for the clock element.
     wall: Option<std::time::SystemTime>,
@@ -376,6 +392,8 @@ pub struct Menu {
     /// The time save that runs, and the one waiting for it.
     time_running: Option<crate::config::TimeCfg>,
     time_next: Option<crate::config::TimeCfg>,
+    /// A WireGuard save or switch runs (the band lets one at a time).
+    wg_running: bool,
     /// A Save-On-Exit program ended while the end-of-session question
     /// waited for an add-on job: the save is done only if the person stays.
     deferred_save: bool,
@@ -459,6 +477,9 @@ impl Menu {
             netstat: None,
             hardware: None,
             public_ip: None,
+            probe: None,
+            vpn_setup: crate::probe::VpnSetup::default(),
+            remote: None,
             wall: None,
             zone: jiff::tz::TimeZone::UTC,
             status_error: None,
@@ -468,6 +489,7 @@ impl Menu {
             public_ip_next: None,
             time_running: None,
             time_next: None,
+            wg_running: false,
             deferred_save: false,
             last_check: None,
             retry_marker: RetryMarker::memory(),
@@ -501,10 +523,12 @@ impl Menu {
         let public_ip = self.network.public_ip().clone();
         let time = std::mem::take(self.network.time_mut());
         let share = std::mem::take(self.network.share_mut());
+        let wireguard = std::mem::take(self.network.wireguard_mut());
         self.network = NetTab::new(!usb);
         self.network.set_public_ip(public_ip);
         *self.network.time_mut() = time;
         *self.network.share_mut() = share;
+        *self.network.wireguard_mut() = wireguard;
     }
 
     /// Show `tab` of the Settings screen. Leaving the Network tab is leaving
@@ -534,6 +558,14 @@ impl Menu {
             .into_iter()
             .find_map(|e| self.network.event(e, false))?;
         self.net_request(r)
+    }
+
+    /// A WireGuard job ended: a logout that waited for it goes on.
+    fn after_wg(&mut self, now: Instant) -> Option<Effect> {
+        match self.logout {
+            Some(Logout::WaitSave) if !self.save.running => self.logout_after_jobs(now),
+            _ => None,
+        }
     }
 
     /// Start a time save, or keep it for when the running one ends; a
@@ -570,6 +602,21 @@ impl Menu {
             NetRequest::SavePublicIp(prefs) => return self.write_public_ip(prefs),
             NetRequest::SaveTime(cfg) => return self.write_time(cfg),
             NetRequest::SaveShare(cfg) => return Some(Effect::Share(cfg)),
+            NetRequest::Wireguard(r) => {
+                self.wg_running = true;
+                match r {
+                    crate::wgband::WgRequest::Save {
+                        text,
+                        store_enabled,
+                        apply,
+                    } => Job::WgSave {
+                        text,
+                        store_enabled,
+                        apply,
+                    },
+                    crate::wgband::WgRequest::Switch(on) => Job::WgSwitch(on),
+                }
+            }
         };
         Some(Effect::Start(job))
     }
@@ -609,16 +656,28 @@ impl Menu {
     fn thinlinc_running(&self) -> bool {
         self.jobs
             .iter()
-            .any(|j| self.tiles.get(j.tile).is_some_and(|t| addon_id(t) == "10-thinlinc"))
+            .any(|j| self.job_client(j) == Some(crate::remote::Client::ThinLinc))
+    }
+
+    /// The ThinLinc and OxuLnk jobs whose process group is known.
+    pub fn remote_sessions(&self) -> Vec<crate::remote::Session> {
+        self.jobs
+            .iter()
+            .filter_map(|j| {
+                let client = self.job_client(j)?;
+                Some(crate::remote::Session { client, pgid: j.pgid? })
+            })
+            .collect()
+    }
+
+    /// The remote desktop client a job runs, by its tile's add-on id.
+    fn job_client(&self, j: &Running) -> Option<crate::remote::Client> {
+        crate::remote::client_of_tile(addon_id(self.tiles.get(j.tile)?))
     }
 
     /// A ThinLinc or OxuLnk session runs: an Apply may cut it off.
     fn remote_running(&self) -> bool {
-        self.jobs.iter().any(|j| {
-            self.tiles
-                .get(j.tile)
-                .is_some_and(|t| matches!(addon_id(t), "10-thinlinc" | "20-oxulnk"))
-        })
+        self.jobs.iter().any(|j| self.job_client(j).is_some())
     }
 
     /// An Apply or a take-over changed the home: save it. While the
@@ -960,12 +1019,37 @@ impl Menu {
             // The switch decides at once: an answer from before it went off
             // is not shown while the thread has yet to clear it.
             public_ip: self.public_ip.as_ref().filter(|_| self.network.public_ip().on),
+            probe: self.probe.as_ref(),
+            vpn_setup: self.vpn_setup,
+            remote: self.remote.as_ref(),
         }
     }
 
     /// Take the public IP lookup's answer.
     pub fn set_public_ip(&mut self, answer: Option<crate::publicip::Answer>) {
         self.public_ip = answer;
+    }
+
+    /// Take the VPN probe's copy and what is known of the set-up.
+    pub fn set_probe(&mut self, snap: Option<crate::probe::Snapshot>, setup: crate::probe::VpnSetup) {
+        self.probe = snap;
+        self.vpn_setup = setup;
+    }
+
+    /// Take the remote desktop tracker's copy.
+    pub fn set_remote(&mut self, snap: Option<crate::remote::Snapshot>) {
+        self.remote = snap;
+    }
+
+    /// The VPN probe's last copy.
+    pub fn probe(&self) -> Option<&crate::probe::Snapshot> {
+        self.probe.as_ref()
+    }
+
+    /// The Settings screen shows the Network tab (its VPN band wants the
+    /// probe).
+    pub fn network_tab_open(&self) -> bool {
+        self.logout.is_none() && self.screen == Screen::Settings && self.settings_tab == SettingsTab::Network
     }
 
     /// Take the hardware sampler's copy.
@@ -1631,7 +1715,12 @@ impl Menu {
             self.logout = Some(Logout::Failed { message });
             return None;
         }
-        if self.save.running || self.status_writing || self.public_ip_running.is_some() || self.time_running.is_some() {
+        if self.save.running
+            || self.status_writing
+            || self.public_ip_running.is_some()
+            || self.time_running.is_some()
+            || self.wg_running
+        {
             // The logout save follows; a queued one would only repeat it.
             // A status layout or public IP write still running (or queued
             // behind one) ends first: the save started beside it and the
@@ -1942,6 +2031,40 @@ impl Menu {
                     Some(Logout::WaitSave) if !self.save.running => self.logout_after_jobs(now),
                     _ => None,
                 }
+            }
+            JobResult::WgSaved { text, result } => {
+                use crate::jobs::WgFail;
+                match &result {
+                    Err(WgFail::Refused(e)) => self
+                        .log
+                        .note(Kind::Warn, format!("The VPN configuration was refused: {e}.")),
+                    Err(WgFail::NotSaved(e)) => self
+                        .log
+                        .note(Kind::Warn, format!("The VPN configuration could not be saved: {e}.")),
+                    Err(WgFail::NotApplied(e)) => self.log.note(
+                        Kind::Warn,
+                        format!("The VPN configuration was saved but not applied: {e}."),
+                    ),
+                    Ok(()) => {}
+                }
+                self.wg_running = false;
+                self.network.wireguard_mut().saved(&text, result);
+                self.after_wg(now)
+            }
+            JobResult::WgSwitched { on, result } => {
+                use crate::jobs::WgFail;
+                match &result {
+                    Err(WgFail::Refused(e) | WgFail::NotSaved(e)) => self
+                        .log
+                        .note(Kind::Warn, format!("The VPN switch could not be saved: {e}.")),
+                    Err(WgFail::NotApplied(e)) => self
+                        .log
+                        .note(Kind::Warn, format!("The VPN switch was saved but not applied: {e}.")),
+                    Ok(()) => {}
+                }
+                self.wg_running = false;
+                self.network.wireguard_mut().switched(on, result);
+                self.after_wg(now)
             }
             JobResult::MonTakenOver(r) => {
                 let ok = r.is_ok();
@@ -2260,6 +2383,56 @@ mod tests {
             now,
         );
         id
+    }
+
+    #[test]
+    fn remote_sessions_are_the_thinlinc_and_oxulnk_jobs() {
+        use crate::remote::{Client, Session};
+        let now = Instant::now();
+        let mut m = Menu::new(grid(), false);
+        assert!(m.remote_sessions().is_empty());
+        let tl = started(&mut m, 0, now);
+        started(&mut m, 1, now);
+        assert_eq!(
+            m.remote_sessions(),
+            vec![Session {
+                client: Client::ThinLinc,
+                pgid: 1000 + tl as i32
+            }]
+        );
+    }
+
+    #[test]
+    fn remote_sessions_take_oxulnk_and_need_a_process_group() {
+        use crate::remote::{Client, Session};
+        let f = |n: &str, t: &str| SourceFile {
+            name: n.into(),
+            entry: desktop::parse(t),
+        };
+        let g = Grid {
+            tiles: merge(
+                &[
+                    f("10-thinlinc.desktop", "[Desktop Entry]\nName=ThinLinc\nExec=tlclient\n"),
+                    f("20-oxulnk.desktop", "[Desktop Entry]\nName=OxuLnk\nExec=oxulnk\n"),
+                ],
+                &[],
+            ),
+            banner: Vec::new(),
+        };
+        let now = Instant::now();
+        let mut m = Menu::new(g, false);
+        // Started, but its process group not yet known: not a session.
+        assert!(matches!(m.activate(0, now), Some(Effect::Start(_))));
+        assert!(m.remote_sessions().is_empty());
+        assert!(m.remote_running());
+        let ox = started(&mut m, 1, now);
+        assert_eq!(
+            m.remote_sessions(),
+            vec![Session {
+                client: Client::OxuLnk,
+                pgid: 1000 + ox as i32
+            }]
+        );
     }
 
     fn ran(m: &mut Menu, id: JobId, code: i32, now: Instant) -> Option<Effect> {
@@ -2607,6 +2780,80 @@ mod tests {
             Some(Effect::Start(Job::Save))
         );
         assert_eq!(m.network.error(), Some("disk full"));
+    }
+
+    #[test]
+    fn wireguard_requests_become_jobs() {
+        use crate::jobs::WgFail;
+        use crate::wgband::WgEvent;
+        const K1: &str = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+        const K2: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+        let text = format!(
+            "[Interface]\nPrivateKey = {K1}\nAddress = 10.8.0.2/24\n\n\
+             [Peer]\nPublicKey = {K2}\nEndpoint = vpn.example:51820\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        let now = Instant::now();
+        let mut m = net_menu(false);
+        let wg = |m: &mut Menu, e: WgEvent| net(m, NetEvent::Wireguard(e));
+        // The editor's first save stores what was shown.
+        assert_eq!(wg(&mut m, WgEvent::OpenEdit), None);
+        assert_eq!(wg(&mut m, WgEvent::EditText(text.clone())), None);
+        assert_eq!(
+            wg(&mut m, WgEvent::Save),
+            Some(Effect::Start(Job::WgSave {
+                text: text.clone(),
+                store_enabled: Some(false),
+                apply: false,
+            }))
+        );
+        // A refused one keeps the editor; the note is in the log.
+        assert_eq!(
+            m.finished(
+                JobResult::WgSaved {
+                    text: text.clone(),
+                    result: Err(WgFail::Refused("bad endpoint".into())),
+                },
+                now
+            ),
+            None
+        );
+        assert_eq!(
+            m.network.wireguard().editor().and_then(|e| e.error.as_deref()),
+            Some("bad endpoint")
+        );
+        assert!(wg(&mut m, WgEvent::Save).is_some());
+        assert_eq!(
+            m.finished(
+                JobResult::WgSaved {
+                    text: text.clone(),
+                    result: Ok(()),
+                },
+                now
+            ),
+            None
+        );
+        assert!(m.network.wireguard().has_conf());
+        // The switch.
+        assert_eq!(
+            wg(&mut m, WgEvent::Switch(true)),
+            Some(Effect::Start(Job::WgSwitch(true)))
+        );
+        assert!(m.network.wireguard().enabled());
+        // A restart while it runs saves the home once it has ended.
+        m.screen = Screen::Grid;
+        assert_eq!(m.activate(4, now), None);
+        assert_eq!(
+            m.finished(
+                JobResult::WgSwitched {
+                    on: true,
+                    result: Err(WgFail::NotSaved("disk full".into())),
+                },
+                now
+            ),
+            Some(Effect::Start(Job::Save))
+        );
+        assert!(!m.network.wireguard().enabled(), "the switch goes back");
+        assert_eq!(m.network.wireguard().error(), Some("disk full"));
     }
 
     #[test]

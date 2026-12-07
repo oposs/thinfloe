@@ -65,7 +65,7 @@ pub struct Run {
     pub text: String,
 }
 
-fn label(text: impl Into<String>, tone: Tone) -> Run {
+pub fn label(text: impl Into<String>, tone: Tone) -> Run {
     Run {
         face: Face::Label,
         tone,
@@ -73,7 +73,7 @@ fn label(text: impl Into<String>, tone: Tone) -> Run {
     }
 }
 
-fn value(text: impl Into<String>, tone: Tone) -> Run {
+pub fn value(text: impl Into<String>, tone: Tone) -> Run {
     Run {
         face: Face::Value,
         tone,
@@ -87,7 +87,7 @@ fn clean(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
 }
 
-fn colour(t: &Theme, tone: Tone) -> Color32 {
+pub(crate) fn colour(t: &Theme, tone: Tone) -> Color32 {
     match tone {
         Tone::Normal => t.palette().foreground,
         Tone::Muted => t.palette().muted_foreground,
@@ -275,11 +275,16 @@ fn font(face: Face, m: &StatusSizes) -> FontId {
 /// row still too wide starts after its label and its last run is cut at the
 /// right padding.
 fn paint(ui: &egui::Ui, rect: Rect, size: Size, snap: &Snapshot, public: Option<&crate::publicip::Answer>) {
+    paint_rows(ui, rect, size, rows(snap, public));
+}
+
+/// Draw `rows` as `paint` does: fitted to `rect`, in one or two columns.
+pub fn paint_rows(ui: &egui::Ui, rect: Rect, size: Size, rows: Vec<Row>) {
     let t = Theme::current(ui.ctx());
     let p = ui.painter();
     let m = sizes_for(cell_height(rect, size));
     let cols = columns(size);
-    let (rows, row_h) = fit(rows(snap, public), rect.height(), cols, &m);
+    let (rows, row_h) = fit(rows, rect.height(), cols, &m);
     let at = places(&rows, cols);
     let per = lines(&rows, cols).max(1);
     let width = |text: &str, font: &FontId| {

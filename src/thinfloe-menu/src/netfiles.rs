@@ -1141,7 +1141,6 @@ mod tests {
     use super::*;
     use crate::testdir::TestDir;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use yaml_rust2::{Yaml, YamlLoader};
 
     const SHIPPED_WIRED: &str = include_str!("../../../overlay/etc/netplan/ethernet.yaml");
@@ -1203,7 +1202,7 @@ exit 0
             fs::create_dir_all(&bin).unwrap();
             let netplan = bin.join("netplan");
             fs::write(&netplan, FAKE_NETPLAN).unwrap();
-            fs::set_permissions(&netplan, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testdir::settle_executable(&netplan);
             let default_wired = d.join("usr-share-ethernet.yaml");
             fs::write(&default_wired, SHIPPED_WIRED).unwrap();
             let h = Homes {

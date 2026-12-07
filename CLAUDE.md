@@ -67,6 +67,7 @@ release.
 - Home save: `overlay/usr/bin/thinfloe-save-home`; restore: `restore_home()` in `thinfloe-lib.sh`.
 - Stick writer and upgrades: `overlay/usr/bin/thinfloe-upgrade`.
 - Time zone and NTP: `overlay/usr/bin/thinfloe-time` (live, as root), `install_local_time()` in `thinfloe-lib.sh` (boot), `overlay/usr/libexec/thinfloe/dhcp-timezone` (DHCP zone and NTP servers), the Time band in `timeband.rs`/`network_ui.rs`. Notes: [docs/notes/time-zone.md](docs/notes/time-zone.md).
+- WireGuard band, VPN element and probe: `wgband.rs`/`wgconf.rs` and `status/vpn.rs` in `src/thinfloe-menu/src/`, `wg-check`/`wg-apply` in `overlay/usr/bin/thinfloe-network`, `overlay/usr/libexec/thinfloe/thinfloe-probe` and its unit; the Latency and Remote desktop elements: `probe.rs`, `status/latency.rs`, `remote.rs`, `status/remote.rs`, `sockdiag.rs`. Notes: [docs/notes/vpn-latency.md](docs/notes/vpn-latency.md).
 - Add-ons: `overlay/usr/bin/thinfloe-addon` (its docstring lists the commands), hooks in `overlay/usr/libexec/thinfloe/addon-hooks/`.
 - Deskflow server: `src/thinfloe-menu/src/deskflow/` (daemon, `thinfloe-menu --deskflow`), `daemon_sup.rs` (the menu's supervision of the Deskflow and FloeDrop daemons), `deskflowtab.rs`/`deskflow_ui.rs` (the Deskflow band). Notes: [docs/notes/deskflow.md](docs/notes/deskflow.md).
 - Automount of sticks and cards: `overlay/usr/libexec/thinfloe/thinfloe-automount` (root helper), `overlay/etc/udev/rules.d/90-thinfloe-automount.rules`, `thinfloe-automount@.service`, `thinfloe-automount-change@.service` (a card swapped in a reader); the Eject tile in `src/thinfloe-menu/src/` (`removable.rs`, `eject_ui.rs`). Notes: [docs/notes/automount.md](docs/notes/automount.md).
@@ -160,6 +161,10 @@ Not standing constraints, but each has broken something or is guarded by a test.
 - The state file `$XDG_RUNTIME_DIR/thinfloe-share.state` (first line `starting`, `error<TAB>text` or `ready<TAB>iface<TAB>mode<TAB>channel<TAB>flags<TAB>station<TAB>driver`, iface the AWDL link and station the Wi-Fi card under it, then `name<TAB>folder<TAB>state<TAB>since`, state `receiving` with `files<TAB>bytes<TAB>first` after it), the helper's `up` line with the same fields and the OSD note datagram `note<TAB>tone<TAB>text<LF>` are contracts; readers ignore unknown trailing fields. The daemon reads only `generated/share`, never `config.toml`.
 - `media-tfuser-FloeDrop.mount` is a tmpfs with exactly `size=25%,uid=1001,gid=1001,mode=0755,nosuid,nodev,noexec`. Guard: `test-floedrop-image.sh`.
 - The radio helper never calls `AcquireDetached` (a crash must give the card back), and a reload SIGHUP goes to the daemon pid only: the process group holds the sudo'd helper. Owly stays pinned to one commit in `Cargo.toml` and the Dockerfile. Notes: [docs/notes/floedrop.md](docs/notes/floedrop.md).
+
+### VPN and probe
+
+- The probe file `/run/thinfloe/probe` (`time`, `wg`, `peer` and `ping` lines, the latter `ping<TAB>gateway|vpn-endpoint|vpn-dns<TAB>address<TAB>rtt_us or -<TAB>sent<TAB>answered<TAB>answered_ever`, as in [docs/notes/vpn-latency.md](docs/notes/vpn-latency.md)) is a contract between `thinfloe-probe`, its only writer, and the menu; readers ignore unknown trailing fields and line kinds; no private or preshared key ever goes into it. The want file `$XDG_RUNTIME_DIR/thinfloe-probe.want` (`vpn`/`all`) is written only by the menu, rewritten every 10 s and removed at its end; the service ignores one older than 30 s. `wg0.conf` reaches `/etc/wireguard` through `install_local_network` and `thinfloe-network wg-apply` only.
 
 ### Upgrade and netboot
 
@@ -393,6 +398,7 @@ and hardware results:
 - [boot-screen.md](docs/notes/boot-screen.md): palette, fonts, shadcn-egui, the Plymouth theme and its step line.
 - [menu.md](docs/notes/menu.md): window rules, tiles and icons, FloeStore (ThinFloe and Apps tabs), density, monitor arrangement, the Network tab's DNS servers and public IP switch, the Graphics band, the This machine tab, the menu's log and failure handling, known limits.
 - [status-area.md](docs/notes/status-area.md): the status area, its elements, layout file, Status tab, samplers and the public IP lookup.
+- [vpn-latency.md](docs/notes/vpn-latency.md): the WireGuard band, the VPN element, `wg-check`/`wg-apply`, the switch at boot, the probe service and its files.
 - [peripheral-battery.md](docs/notes/peripheral-battery.md): the battery reader, its units, the HID++ details and hardware results.
 - [session.md](docs/notes/session.md): session startup, the user files, the labwc config merge, audio volume, screen blanking, GPU wait, terminals, screenshots.
 - [time-zone.md](docs/notes/time-zone.md): the Time band, the precedence of menu, DHCP and `TZ=`, chrony and the DHCP NTP servers, and their tests.

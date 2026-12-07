@@ -109,6 +109,9 @@ pub struct ThinfloeConfig {
     pub time: TimeCfg,
     pub deskflow: DeskflowCfg,
     pub share: ShareCfg,
+    /// Absent from config.toml until the switch is set.
+    #[serde(skip_serializing_if = "WireguardCfg::is_default")]
+    pub wireguard: WireguardCfg,
     pub notice: NoticeCfg,
 }
 
@@ -124,6 +127,7 @@ impl Default for ThinfloeConfig {
             time: TimeCfg::default(),
             deskflow: DeskflowCfg::default(),
             share: ShareCfg::default(),
+            wireguard: WireguardCfg::default(),
             notice: NoticeCfg::default(),
         }
     }
@@ -473,6 +477,29 @@ impl Default for DeskflowCfg {
             edge_resistance: crate::deskflowcfg::Resistance::default(),
             devices: Vec::new(),
         }
+    }
+}
+
+// ---- wireguard ----
+
+/// The VPN switch; the tunnel itself is `wg0.conf`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct WireguardCfg {
+    /// `None`: never decided, the tunnel follows the file; a stick that
+    /// carries a `wg0.conf` starts it, as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+impl WireguardCfg {
+    /// Whether the tunnel starts: the switch, else whether `wg0.conf` exists.
+    pub fn effective(&self, conf_exists: bool) -> bool {
+        self.enabled.unwrap_or(conf_exists)
+    }
+
+    fn is_default(&self) -> bool {
+        self.enabled.is_none()
     }
 }
 
@@ -1217,5 +1244,29 @@ mod tests {
             "{text}"
         );
         assert_eq!(parse(&text).unwrap(), c);
+    }
+
+    #[test]
+    fn wireguard_switch_is_absent_until_set() {
+        let c = parse("[keyboard]\nlayout = \"de\"\n").unwrap();
+        assert_eq!(c.wireguard.enabled, None);
+        let text = toml::to_string(&c).unwrap();
+        assert!(!text.contains("wireguard"), "{text}");
+        let mut c = c;
+        c.wireguard.enabled = Some(false);
+        let text = toml::to_string(&c).unwrap();
+        assert!(text.contains("[wireguard]\nenabled = false\n"), "{text}");
+        assert_eq!(parse(&text).unwrap(), c);
+    }
+
+    #[test]
+    fn wireguard_effective_truth_table() {
+        let w = |e| WireguardCfg { enabled: e };
+        assert!(!w(None).effective(false));
+        assert!(w(None).effective(true));
+        assert!(w(Some(true)).effective(false));
+        assert!(w(Some(true)).effective(true));
+        assert!(!w(Some(false)).effective(false));
+        assert!(!w(Some(false)).effective(true));
     }
 }

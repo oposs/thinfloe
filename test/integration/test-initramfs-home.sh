@@ -1579,6 +1579,33 @@ else
     bad "template check: new installed=$([[ -e $nr/etc/netplan/wifi.yaml ]] && echo y || echo n), legacy installed=$([[ -e $nr2/etc/netplan/wifi.yaml ]] && echo y || echo n)"
 fi
 
+# wg-quick@wg0 follows generated/wireguard (new layout only)
+wgcase() {  # wgcase <name> <layout-state> <setup-cmd>: sets wg_conf, wg_link (y/n)
+    local nr; nr=$(mknet "$1"); local g="$nr/home/tfuser/.config/thinfloe/generated"
+    eval "$3"
+    install_local_network "$nr" "" "$2"
+    wg_conf=n; wg_link=n
+    local c; c=$(cat "$nr/etc/wireguard/wg0.conf" 2>/dev/null)
+    [[ $c == gen-wg || $c == old-wg ]] && wg_conf=y
+    [[ -L "$nr/etc/systemd/system/multi-user.target.wants/wg-quick@wg0.service" ]] && wg_link=y
+}
+wgcase wg-off "$S_NEW" 'printf "# header\noff\n" >"$g/wireguard"'
+[[ $wg_conf$wg_link == yn ]] && ok "switch off: wg0.conf installed, no wg-quick link" || bad "switch off: conf=$wg_conf link=$wg_link"
+wgcase wg-on "$S_NEW" 'printf "# header\non\n" >"$g/wireguard"'
+[[ $wg_conf$wg_link == yy ]] && ok "switch on: wg0.conf and wg-quick link" || bad "switch on: conf=$wg_conf link=$wg_link"
+wgcase wg-last "$S_NEW" 'printf "# header\noff\non\n" >"$g/wireguard"'
+[[ $wg_conf$wg_link == yy ]] && ok "the last on/off line wins (off, then on)" || bad "last line: conf=$wg_conf link=$wg_link"
+wgcase wg-last-off "$S_NEW" 'printf "# header\non\noff\n" >"$g/wireguard"'
+[[ $wg_conf$wg_link == yn ]] && ok "the last on/off line wins (on, then off)" || bad "last line off: conf=$wg_conf link=$wg_link"
+wgcase wg-missing "$S_NEW" ':'
+[[ $wg_conf$wg_link == yy ]] && ok "no generated/wireguard: link as before" || bad "missing file: conf=$wg_conf link=$wg_link"
+wgcase wg-header "$S_NEW" 'printf "# header\n" >"$g/wireguard"'
+[[ $wg_conf$wg_link == yy ]] && ok "header-only generated/wireguard: link" || bad "header only: conf=$wg_conf link=$wg_link"
+wgcase wg-symlink "$S_NEW" 'printf "off\n" >"$g/real-off"; ln -s real-off "$g/wireguard"'
+[[ $wg_conf$wg_link == yy ]] && ok "symlinked generated/wireguard is ignored: link" || bad "symlink: conf=$wg_conf link=$wg_link"
+wgcase wg-legacy "$S_LEG" 'printf "# header\noff\n" >"$g/wireguard"'
+[[ $wg_conf$wg_link == yy ]] && ok "legacy layout ignores generated/wireguard: link" || bad "legacy: conf=$wg_conf link=$wg_link"
+
 nr=$(mknet ln-nostate); install_local_network "$nr" "" "$WORK/no-such-state"
 [[ "$(cat "$nr/etc/netplan/wifi.yaml" 2>/dev/null)" == gen-wifi ]] \
     && ok "a missing home-layout file means the new layout" || bad "missing state file"

@@ -1,8 +1,9 @@
 //! Drawing the Settings screen's Network tab: the connections now, the
 //! wired address, the saved WiFi networks and Apply, the FloeDrop band,
-//! the Time band, and
-//! the two dialogs
-//! over it (add a network, confirm an Apply during a remote session).
+//! the Time band, the WireGuard VPN band, and
+//! the three dialogs
+//! over it (add a network, confirm an Apply during a remote session, edit
+//! the WireGuard configuration).
 //! Everything that decides something lives in network.rs; this file only
 //! paints it and reports clicks.
 
@@ -16,6 +17,7 @@ use crate::share_state::{self, ShareEvent};
 use crate::timeband::TimeEvent;
 use crate::timetab;
 use crate::ui::{self, GAP, ROW_LEFT, ROW_MARGIN_X, ROW_RIGHT, TILE_GAP};
+use crate::wgband::{self, WgEvent};
 use egui::{Rect, RichText, Sense, Ui};
 use shadcn_egui::Theme;
 use shadcn_egui::components::badge::{Badge, BadgeVariant};
@@ -27,6 +29,7 @@ use shadcn_egui::components::input::Input;
 use shadcn_egui::components::item::{Item, ItemSize};
 use shadcn_egui::components::select::Select;
 use shadcn_egui::components::switch::Switch;
+use shadcn_egui::components::textarea::Textarea;
 use shadcn_egui::icons::lucide;
 
 /// The wired select: index 1 is a fixed address.
@@ -39,11 +42,11 @@ const BUTTON_GAP: f32 = 8.0;
 
 /// A dialog of the tab is open; the screen under it takes no clicks.
 pub fn dialog_open(net: &NetTab) -> bool {
-    net.add_view().is_some() || net.confirm_open()
+    net.add_view().is_some() || net.confirm_open() || net.wireguard().editor().is_some()
 }
 
 /// The Network tab, `width` wide, and its dialogs.
-pub fn network_tab(ui: &mut Ui, net: &NetTab, width: f32) -> Option<NetEvent> {
+pub fn network_tab(ui: &mut Ui, net: &NetTab, probe: Option<&crate::probe::Snapshot>, width: f32) -> Option<NetEvent> {
     let t = Theme::current(ui.ctx());
     let pending = pending_url(ui.ctx());
     let mut url = None;
@@ -81,9 +84,12 @@ pub fn network_tab(ui: &mut Ui, net: &NetTab, width: f32) -> Option<NetEvent> {
                     band(ui, &t, inner, between, "DNS", |ui| dns(ui, &t, net, &mut event));
                 });
             }
-            // The FloeDrop, Time and public IP bands are saved at once and
-            // unrelated to the network files: they take clicks before the
-            // files are read and while an Apply runs.
+            // The WireGuard, FloeDrop, Time and public IP bands are saved at
+            // once and unrelated to the network files: they take clicks
+            // before the files are read and while an Apply runs.
+            band(ui, &t, inner, between, "WireGuard VPN", |ui| {
+                wireguard(ui, &t, net, probe, &mut event)
+            });
             band(ui, &t, inner, between, "FloeDrop", |ui| {
                 share(ui, &t, net, pending.as_ref(), &mut event, &mut url)
             });
@@ -107,6 +113,10 @@ pub fn network_tab(ui: &mut Ui, net: &NetTab, width: f32) -> Option<NetEvent> {
         }
     } else if net.confirm_open()
         && let Some(e) = confirm_dialog(ui)
+    {
+        event = Some(e);
+    } else if let Some(ed) = net.wireguard().editor()
+        && let Some(e) = wg_dialog(ui, ed)
     {
         event = Some(e);
     }
@@ -510,6 +520,90 @@ fn wired(ui: &mut Ui, t: &Theme, net: &NetTab, event: &mut Option<NetEvent>) {
     if let Some(e) = &file.error {
         note(ui, indent, RichText::new(e).color(t.role(role::WARN)));
     }
+}
+
+/// The WireGuard VPN band: the tunnel switch, Add or Edit, the band's error
+/// and the facts of the saved configuration and the probe.
+fn wireguard(
+    ui: &mut Ui,
+    t: &Theme,
+    net: &NetTab,
+    probe: Option<&crate::probe::Snapshot>,
+    event: &mut Option<NetEvent>,
+) {
+    let band = net.wireguard();
+    let mut on = band.enabled();
+    let free = band.has_conf() && !band.busy();
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(free, |ui| {
+            if ui.add(Switch::new(&mut on)).changed() {
+                *event = Some(NetEvent::Wireguard(WgEvent::Switch(on)));
+            }
+        });
+        ui.label(RichText::new("Tunnel").color(t.palette().foreground));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = if band.has_conf() { "Edit…" } else { "Add…" };
+            if ui
+                .add_enabled(!band.busy(), Button::new(label).variant(ButtonVariant::Secondary))
+                .clicked()
+            {
+                *event = Some(NetEvent::Wireguard(WgEvent::OpenEdit));
+            }
+        });
+    });
+    if !band.has_conf() {
+        muted(ui, t, "No configuration");
+    }
+    if let Some(e) = band.error() {
+        warn(ui, t, e);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    for (label, value, tone) in band.rows(probe, now) {
+        form_row(ui, t, label, |ui| {
+            ui.label(RichText::new(value).color(crate::status::connection::colour(t, tone)));
+        });
+    }
+}
+
+/// The editor of `wg0.conf`. Keys show as the mask; Save puts the saved
+/// ones back.
+fn wg_dialog(ui: &Ui, ed: &wgband::Editor) -> Option<NetEvent> {
+    let mut event = None;
+    ui::dialog_w(ui, "WireGuard configuration", brand::WG_DIALOG_W, |ui, t| {
+        let mut text = ed.text.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("tf-wg-editor")
+            .max_height(brand::WG_EDITOR_H)
+            .show(ui, |ui| {
+                let r = ui.add_enabled(
+                    !ed.busy,
+                    Textarea::new(&mut text)
+                        .desired_width(f32::INFINITY)
+                        .id_salt("tf-wg-editor-text"),
+                );
+                if r.changed() {
+                    event = Some(NetEvent::Wireguard(WgEvent::EditText(text.clone())));
+                }
+            });
+        if let Some(e) = &ed.error {
+            warn(ui, t, e);
+        }
+        ui.add_space(BUTTON_GAP);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!ed.busy, Button::new("Save")).clicked() {
+                event = Some(NetEvent::Wireguard(WgEvent::Save));
+            }
+            if ui
+                .add(Button::new("Cancel").variant(ButtonVariant::Secondary))
+                .clicked()
+            {
+                event = Some(NetEvent::Wireguard(WgEvent::CancelEdit));
+            }
+        });
+    });
+    event.or_else(|| escape(ui).then_some(NetEvent::Wireguard(WgEvent::CancelEdit)))
 }
 
 /// The machine's DNS servers, for wired and WiFi in every wired mode. They

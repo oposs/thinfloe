@@ -459,7 +459,6 @@ mod tests {
     use super::*;
     use crate::deskflow::DESKFLOW_ARG;
     use crate::testdir::TestDir;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     /// A stand-in daemon: `body` as a shell script, run with `--deskflow`.
@@ -470,7 +469,7 @@ mod tests {
     fn program_in(d: &Path, shell: &str, body: &str) -> PathBuf {
         let p = d.join("daemon");
         std::fs::write(&p, format!("#!{shell}\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testdir::settle_executable(&p);
         p
     }
 

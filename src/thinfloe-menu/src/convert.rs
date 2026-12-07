@@ -336,6 +336,20 @@ fn read_generated(dir: &Path, name: &str) -> Result<Option<String>, String> {
         .map_err(|e| format!("generated/{name}: {e}"))
 }
 
+/// The switch in `generated/wireguard`: the last `on` or `off` line, else
+/// never decided.
+pub fn wireguard_from_generated(body: &str) -> crate::config::WireguardCfg {
+    let enabled = strip_header(body)
+        .lines()
+        .filter_map(|l| match l.trim() {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        })
+        .next_back();
+    crate::config::WireguardCfg { enabled }
+}
+
 /// The config rebuilt from `generated/`; `Ok(None)` when it holds no file.
 /// `[status]` and `[notice]` stay default; `[share]` is read from `generated/share`.
 pub fn from_generated(dir: &Path) -> Result<Option<ThinfloeConfig>, String> {
@@ -347,9 +361,20 @@ pub fn from_generated(dir: &Path) -> Result<Option<ThinfloeConfig>, String> {
     let time = read_generated(dir, "time")?;
     let deskflow = read_generated(dir, "deskflow")?;
     let share = read_generated(dir, "share")?;
-    if [&env, &screen, &kanshi_text, &wifi, &wired, &time, &deskflow, &share]
-        .iter()
-        .all(|f| f.is_none())
+    let wireguard = read_generated(dir, "wireguard")?;
+    if [
+        &env,
+        &screen,
+        &kanshi_text,
+        &wifi,
+        &wired,
+        &time,
+        &deskflow,
+        &share,
+        &wireguard,
+    ]
+    .iter()
+    .all(|f| f.is_none())
     {
         return Ok(None);
     }
@@ -378,6 +403,9 @@ pub fn from_generated(dir: &Path) -> Result<Option<ThinfloeConfig>, String> {
     }
     if let Some(t) = &share {
         cfg.share = crate::sharecfg::parse(strip_header(t));
+    }
+    if let Some(t) = &wireguard {
+        cfg.wireguard = wireguard_from_generated(t);
     }
     Ok(Some(cfg))
 }
@@ -696,6 +724,7 @@ mod tests {
             ..ThinfloeConfig::default()
         };
         c.screen.idle_timeout = 900;
+        c.wireguard.enabled = Some(false);
         c.time.zone = Some("Europe/Zurich".into());
         c.time.ntp = vec!["ntp.example.ch".into(), "10.0.0.1".into()];
         let p = vec![crate::kanshi::Profile {
@@ -768,11 +797,22 @@ mod tests {
             "time",
             "deskflow",
             "share",
+            "wireguard",
         ] {
             let body = generated::render(&cfg, name, &inp()).unwrap();
             generated::write_if_changed(&d, name, body.as_deref()).unwrap();
         }
         assert_eq!(from_generated(&d).unwrap(), Some(cfg));
+    }
+
+    #[test]
+    fn wireguard_reads_back() {
+        let w = |t: &str| wireguard_from_generated(t).enabled;
+        assert_eq!(w(&format!("{}\non\n", generated::HEADER)), Some(true));
+        assert_eq!(w(&format!("{}\noff\n", generated::HEADER)), Some(false));
+        assert_eq!(w(&format!("{}\non\noff\n", generated::HEADER)), Some(false));
+        assert_eq!(w(&format!("{}\n", generated::HEADER)), None);
+        assert_eq!(w("maybe\n"), None);
     }
 
     #[test]
