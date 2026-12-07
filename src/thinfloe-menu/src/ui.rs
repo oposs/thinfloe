@@ -6136,6 +6136,39 @@ mod tests {
         }
     }
 
+    /// The editor shows wg0.conf in the monospace font, so keys and
+    /// columns line up.
+    #[test]
+    fn the_editor_text_is_monospace() {
+        use crate::network::NetEvent;
+        use crate::wgband::WgEvent;
+        let conf = format!(
+            "[Interface]\nPrivateKey = {WG_KEY}\nAddress = 10.8.0.2/24\n\n[Peer]\nPublicKey = {WG_PEER}\nEndpoint = vpn.example:51820\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        let mut net = wg_net(Some(conf));
+        net.event(NetEvent::Wireguard(WgEvent::OpenEdit), false);
+        let shapes = settings_shapes(&network_settings(net), 1920.0, NET_SCREEN_H);
+        let fonts: Vec<_> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("[Interface]") => Some(
+                    t.galley
+                        .job
+                        .sections
+                        .iter()
+                        .map(|s| s.format.font_id.clone())
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert!(!fonts.is_empty(), "the editor text is not drawn");
+        assert!(
+            fonts.iter().flatten().all(|f| f.family == egui::FontFamily::Monospace),
+            "the editor text is not monospace: {fonts:?}"
+        );
+    }
+
     /// The band's buttons and Escape report their events.
     #[test]
     fn the_wireguard_band_reports_its_events() {

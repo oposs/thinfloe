@@ -2242,9 +2242,9 @@ dependencies = [
 
 [[package]]
 name = "shadcn-egui"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e9f2310f666bb136e677c2384e072834e0aeddb54c92fac5e2e755202fa6cf2"
+checksum = "6e4fcdb6f2a34351d63e7b9b5147eb79e5e785fc7b1e552ca402f144d63f0910"
 dependencies = [
  "egui",
  "log",
@@ -2256,24 +2256,24 @@ dependencies = [
 
 [[package]]
 name = "shadcn-egui-core"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfa482ede5f4576ec2ed1130c1518379c5a58592ed32fc6fa003e2bbe1e38f16"
+checksum = "b7b096ef4791945cb73c0f98f4bab34d0e3954a4037ce1b8fb4a48b18575a9b1"
 
 [[package]]
 name = "shadcn-egui-font-inter"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6516ee32aa774db3ca9566c436ffc8bde006bbfb9289266c1a89f41ef860d817"
+checksum = "233b81fdad2a5c4ccc459645f30929b1d7d79d53f7a0b34011817c57d8a74310"
 dependencies = [
  "shadcn-egui-core",
 ]
 
 [[package]]
 name = "shadcn-egui-icons-lucide"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdbb8808b882025d11442e094f7816c5bccaf00ba2f46f79509cbafb7aaff359"
+checksum = "cdead7128382b4c1ac66d134dd5a0a4018f2c8ea399f1fcb3ed5f3e2890ebbdf"
 dependencies = [
  "shadcn-egui-core",
 ]
