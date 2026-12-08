@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 shadcn-egui = { version = "0.10.1", default-features = false }
-epaint_default_fonts = "0.37.0"
+epaint_default_fonts = "0.38.0"
 egui = { version = "0.38.0", default-features = false, features = ["default_fonts"] }
 egui-winit = { version = "0.38.0", default-features = false, features = ["links", "wayland"] }
 winit = { version = "0.30.13", default-features = false, features = ["wayland", "wayland-dlopen", "rwh_06"] }
