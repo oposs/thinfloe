@@ -51,7 +51,7 @@ RUN set -eu; \
 # docs/superpowers/specs/2026-10-01-tile-menu-design.md.
 #
 # The toolchain comes from rustup, pinned by the crate's rust-toolchain.toml:
-# egui 0.37 needs Rust 1.95 and Ubuntu 26.04's archive rustc is 1.93.
+# egui 0.38 needs Rust 1.95 and Ubuntu 26.04's archive rustc is 1.93.
 # Cargo.lock is committed and --locked makes a drifted lock fail the build
 # instead of silently resolving something untested.
 FROM ubuntu:26.04 AS menu-build

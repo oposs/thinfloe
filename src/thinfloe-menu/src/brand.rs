@@ -657,17 +657,17 @@ mod tests {
     #[test]
     fn the_logo_is_white_slanted_and_about_three_by_two() {
         let img = logo(52);
-        assert_eq!(img.size[1], 52);
-        let w = img.size[0] as f32 / 52.0;
+        assert_eq!(img.resolution()[1], 52);
+        let w = img.resolution()[0] as f32 / 52.0;
         assert!((1.2..1.8).contains(&w), "aspect {w}");
-        assert!(img.pixels.contains(&Color32::WHITE));
+        assert!(img.pixels().contains(&Color32::WHITE));
         assert!(
-            img.pixels.iter().all(|p| p.r() == p.g() && p.g() == p.b()),
+            img.pixels().iter().all(|p| p.r() == p.g() && p.g() == p.b()),
             "white only"
         );
         // The slant: the stem's left edge moves right going up.
-        let [iw, ih] = img.size;
-        let opaque = |x: usize, y: usize| img.pixels[y * iw + x].a() > 128;
+        let [iw, ih] = img.resolution();
+        let opaque = |x: usize, y: usize| img.pixels()[y * iw + x].a() > 128;
         let left = |y: usize| (0..iw).find(|&x| opaque(x, y)).expect("a row with ink");
         assert!(left(22) > left(50) + 2, "slanted: {} vs {}", left(22), left(50));
         // No empty margin: the ink reaches every edge within 2 px.

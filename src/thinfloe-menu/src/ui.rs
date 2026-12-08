@@ -111,7 +111,7 @@ impl Icon {
 /// `img`, square, scaled to `side` pixels by averaging the area each new
 /// pixel covers. The colours are premultiplied, so averaging them is right.
 pub fn shrink(img: &ColorImage, side: usize) -> ColorImage {
-    let [w, h] = img.size;
+    let [w, h] = img.resolution();
     let (sx, sy) = (w as f32 / side as f32, h as f32 / side as f32);
     // For each new pixel along one axis, the source pixels it covers and
     // how much of each.
@@ -134,7 +134,7 @@ pub fn shrink(img: &ColorImage, side: usize) -> ColorImage {
             let mut total = 0.0;
             for &(y, fy) in ry {
                 for &(x, fx) in rx {
-                    let c = img.pixels[y * w + x];
+                    let c = img.pixels()[y * w + x];
                     let f = fx * fy;
                     for (k, v) in [c.r(), c.g(), c.b(), c.a()].into_iter().enumerate() {
                         acc[k] += v as f32 * f;
@@ -155,7 +155,7 @@ pub fn shrink(img: &ColorImage, side: usize) -> ColorImage {
 fn draw_icon(p: &egui::Painter, tex: &TextureHandle, min: egui::Pos2, tint: Color32) {
     let ppp = p.ctx().pixels_per_point();
     let snap = |v: f32| (v * ppp).round() / ppp;
-    let [w, h] = tex.size();
+    let [w, h] = tex.resolution();
     let rect = Rect::from_min_size(pos2(snap(min.x), snap(min.y)), vec2(w as f32, h as f32) / ppp);
     p.image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
 }
@@ -377,7 +377,7 @@ fn show_header(ui: &mut Ui, chrome: &Chrome, rect: Rect) {
     let top = rect.top() + HEADER_PAD_TOP;
     let mut x = rect.left() + HEADER_PAD_X;
     if let Some(tex) = &chrome.logo {
-        let size = tex.size_vec2();
+        let size = tex.resolution_vec2();
         let logo = Rect::from_min_size(pos2(x, top), vec2(LOGO_H * size.x / size.y, LOGO_H));
         p.image(
             tex.id(),
@@ -7349,17 +7349,17 @@ mod tests {
             (0..16).map(|i| if (i + i / 4) % 2 == 0 { w } else { b }).collect(),
         );
         let small = shrink(&checker, 2);
-        assert_eq!(small.size, [2, 2]);
+        assert_eq!(small.resolution(), [2, 2]);
         assert!(
-            small.pixels.iter().all(|c| c.r() == 128 && c.a() == 255),
+            small.pixels().iter().all(|c| c.r() == 128 && c.a() == 255),
             "{:?}",
-            small.pixels
+            small.pixels()
         );
         // The same size is the same image.
-        assert_eq!(shrink(&checker, 4).pixels, checker.pixels);
+        assert_eq!(shrink(&checker, 4).pixels(), checker.pixels());
         // 3 to 2: the middle source pixel is split between both.
         let row = ColorImage::new([3, 3], [w, b, b].repeat(3));
-        let px = shrink(&row, 2).pixels;
+        let px = shrink(&row, 2).pixels().to_vec();
         assert_eq!((px[0].r(), px[1].r()), (170, 0), "{px:?}");
     }
 
@@ -7389,7 +7389,7 @@ mod tests {
             out.textures_delta.clear();
             let prims = ctx.tessellate(out.shapes, ppp);
             for (tex, points) in [(&icon.tile, ICON_BOX), (&icon.chip, CHIP_ICON)] {
-                assert_eq!(tex.size(), [icon_px(points, ppp); 2], "texture at ppp {ppp}");
+                assert_eq!(tex.resolution(), [icon_px(points, ppp); 2], "texture at ppp {ppp}");
                 let mesh = prims
                     .iter()
                     .find_map(|p| match &p.primitive {
@@ -7407,9 +7407,10 @@ mod tests {
                 assert!(whole(lo.x) && whole(lo.y), "{points} pt icon at {lo:?} px, ppp {ppp}");
                 let size = hi - lo;
                 assert!(
-                    (size.x - tex.size()[0] as f32).abs() < 1e-3 && (size.y - tex.size()[1] as f32).abs() < 1e-3,
+                    (size.x - tex.resolution()[0] as f32).abs() < 1e-3
+                        && (size.y - tex.resolution()[1] as f32).abs() < 1e-3,
                     "{points} pt icon drawn {size:?} px from a {:?} texture, ppp {ppp}",
-                    tex.size()
+                    tex.resolution()
                 );
             }
         }

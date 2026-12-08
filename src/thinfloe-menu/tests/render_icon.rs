@@ -150,8 +150,8 @@ fn every_shipped_icon_draws_in_the_renderer() {
     assert!(!svgs.is_empty());
     for (p, r) in svgs.clone().into_iter().zip(render(svgs)) {
         let img = r.unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-        assert_eq!(img.size, [96, 96]);
-        assert!(img.pixels.iter().any(|c| c.a() > 200), "{} drew nothing", p.display());
+        assert_eq!(img.resolution(), [96, 96]);
+        assert!(img.pixels().iter().any(|c| c.a() > 200), "{} drew nothing", p.display());
     }
 }
 
