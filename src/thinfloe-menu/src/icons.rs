@@ -373,8 +373,8 @@ pub fn render_icon_main(args: &[OsString]) -> ExitCode {
     let status = match result {
         Ok(img) => {
             reply.extend_from_slice(REPLY_IMAGE);
-            reply.extend_from_slice(&(img.size[0] as u32).to_le_bytes());
-            reply.extend_from_slice(&(img.size[1] as u32).to_le_bytes());
+            reply.extend_from_slice(&(img.resolution()[0] as u32).to_le_bytes());
+            reply.extend_from_slice(&(img.resolution()[1] as u32).to_le_bytes());
             reply.extend_from_slice(img.as_raw());
             ExitCode::SUCCESS
         }
@@ -722,9 +722,9 @@ mod tests {
         .unwrap();
         assert!(is_symbolic(&p, &r));
         let img = render(&p, 48, [255, 0, 0], true).unwrap();
-        assert_eq!(img.size, [48, 48]);
+        assert_eq!(img.resolution(), [48, 48]);
         assert!(
-            img.pixels.iter().any(|c| c.r() > 200 && c.g() == 0 && c.a() > 200),
+            img.pixels().iter().any(|c| c.r() > 200 && c.g() == 0 && c.a() > 200),
             "red stroke drawn"
         );
     }
@@ -749,7 +749,7 @@ mod tests {
             )
             .unwrap();
             let img = render(&p, 24, [0; 3], false).unwrap();
-            assert!(img.pixels.iter().all(|c| c.a() == 0), "{tag} image drawn");
+            assert!(img.pixels().iter().all(|c| c.a() == 0), "{tag} image drawn");
         }
     }
 
@@ -838,7 +838,7 @@ mod tests {
         assert!(!svgs.is_empty());
         for p in svgs {
             let img = render(&p, 96, [255, 255, 255], true).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-            assert!(img.pixels.iter().any(|c| c.a() > 200), "{} drew nothing", p.display());
+            assert!(img.pixels().iter().any(|c| c.a() > 200), "{} drew nothing", p.display());
         }
     }
 
@@ -985,8 +985,8 @@ esac
             PATIENT_BUDGET,
         );
         let img = out[0].as_ref().unwrap();
-        assert_eq!(img.size, [2, 1]);
-        assert_eq!(img.pixels[0], egui::Color32::from_rgba_premultiplied(255, 0, 0, 255));
+        assert_eq!(img.resolution(), [2, 1]);
+        assert_eq!(img.pixels()[0], egui::Color32::from_rgba_premultiplied(255, 0, 0, 255));
     }
 
     #[test]

@@ -580,6 +580,7 @@ fn wg_dialog(ui: &Ui, ed: &wgband::Editor) -> Option<NetEvent> {
                 let r = ui.add_enabled(
                     !ed.busy,
                     Textarea::new(&mut text)
+                        .monospace(true)
                         .desired_width(f32::INFINITY)
                         .id_salt("tf-wg-editor-text"),
                 );

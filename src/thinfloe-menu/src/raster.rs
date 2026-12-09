@@ -84,18 +84,19 @@ impl Textures {
                 match d.pos {
                     None => {
                         let t = Texture {
-                            width: img.size[0],
-                            height: img.size[1],
-                            pixels: img.pixels.clone(),
+                            width: img.resolution()[0],
+                            height: img.resolution()[1],
+                            pixels: img.pixels().to_vec(),
                         };
                         self.map.insert(*id, t);
                     }
                     Some([px, py]) => {
                         let Some(t) = self.map.get_mut(id) else { continue };
-                        for row in 0..img.size[1] {
+                        for row in 0..img.resolution()[1] {
                             let dst = (py + row) * t.width + px;
-                            let src = row * img.size[0];
-                            t.pixels[dst..dst + img.size[0]].copy_from_slice(&img.pixels[src..src + img.size[0]]);
+                            let src = row * img.resolution()[0];
+                            t.pixels[dst..dst + img.resolution()[0]]
+                                .copy_from_slice(&img.pixels()[src..src + img.resolution()[0]]);
                         }
                     }
                 }
