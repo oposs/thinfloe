@@ -5,6 +5,13 @@ pull request adds its entry as a file in `CHANGES.d/new/`,
 `CHANGES.d/changed/` or `CHANGES.d/fixed/`. The release pull request moves
 the entries into this file.
 
+## 4.16.1 - 2026-12-09
+
+### Fixed
+
+- The WireGuard configuration editor on the Network tab shows its text in a fixed-width font, so keys and aligned values are easy to read and check; before, it used the normal proportional font.
+- At a display scale such as 125 % or 150 %, the knob of an on/off switch sits the same distance from the end of its track whether it is off or on; it could sit one or two pixels closer to one end.
+
 ## 4.16.0 - 2026-12-07
 
 ### New
