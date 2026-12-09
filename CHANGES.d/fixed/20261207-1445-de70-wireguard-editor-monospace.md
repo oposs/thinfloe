@@ -1,2 +1,0 @@
-- The WireGuard configuration editor on the Network tab shows its text in a fixed-width font, so keys and aligned values are easy to read and check; before, it used the normal proportional font.
-- At a display scale such as 125 % or 150 %, the knob of an on/off switch sits the same distance from the end of its track whether it is off or on; it could sit one or two pixels closer to one end.
