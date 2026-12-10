@@ -5,6 +5,33 @@ pull request adds its entry as a file in `CHANGES.d/new/`,
 `CHANGES.d/changed/` or `CHANGES.d/fixed/`. The release pull request moves
 the entries into this file.
 
+## 4.17.0 - 2026-12-10
+
+### Changed
+
+- A new ThinFloe release now shows on the Upgrade tile, and a new ThinLinc
+  or OxuLnk version on the Apps tab, a few seconds after the network is up,
+  instead of five minutes (ThinFloe) or one minute and a download (add-ons)
+  after boot.
+- The Apps tab says "downloading X.Y" while a new add-on version is being
+  fetched, and shows each add-on's result as soon as its check is done.
+- A failed release or add-on check or download (no network yet, WiFi still
+  connecting, server down) is tried again after 15 seconds, then at growing
+  intervals up to once an hour; the release check used to wait an hour, the
+  add-on check a day.
+- An upgrade of a ThinFloe stick writes the new release to the stick while
+  it downloads, so it takes about as long as the download alone, and it no
+  longer needs as much free RAM as the release. The release server must
+  report the size of each file; if it does not, the upgrade stops before the
+  stick changes.
+- When the stick has room for two releases, the previous release in
+  `tl.old` stays until the new one is complete. On a stick without that
+  room it is now removed before the download, so a failed download leaves no
+  previous release to fall back to; before, it was removed only after a
+  complete download.
+- An upgrade whose download fails or is cancelled now drops an upgrade that
+  was already staged on the stick, and the stick starts its current release.
+
 ## 4.16.1 - 2026-12-09
 
 ### Fixed
