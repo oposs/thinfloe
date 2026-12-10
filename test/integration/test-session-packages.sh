@@ -778,21 +778,38 @@ else
     fail=1
 fi
 # Both checks start at boot through their timers, so a failed one (no network
-# yet, WiFi still connecting) must retry soon, and without limit. Neither
-# service may be wanted by a target: a wanted oneshot holds that target until
-# the network is up.
+# yet, WiFi still connecting) must retry soon, and without limit. The add-on
+# check retries only its exit 75 (a check or download failed), not a failed
+# install. Neither service may have an [Install] section: a oneshot wanted by
+# a target holds that target until the network is up. The boot timers are
+# wanted by timers.target (their enable links are checked above).
 CHECKSVC="$DPKG_TMP/checksvc/etc/systemd/system"
 if unsquashfs -no-xattrs -d "$DPKG_TMP/checksvc" "$SQSH" \
         etc/systemd/system/thinfloe-addon-check.service \
-        etc/systemd/system/thinfloe-upgrade-check.service >/dev/null 2>&1; then
+        etc/systemd/system/thinfloe-upgrade-check.service \
+        etc/systemd/system/thinfloe-addon-boot-check.timer \
+        etc/systemd/system/thinfloe-upgrade-boot-check.timer >/dev/null 2>&1; then
     for svc in thinfloe-addon-check.service thinfloe-upgrade-check.service; do
         f="$CHECKSVC/$svc"
-        if [[ -f "$f" ]] && grep -qx 'Restart=on-failure' "$f" && grep -qx 'RestartSec=15s' "$f" &&
-           grep -qx 'RestartMaxDelaySec=1h' "$f" && grep -qx 'StartLimitIntervalSec=0' "$f" &&
-           ! grep -q '^WantedBy=' "$f"; then
+        case $svc in
+            thinfloe-addon-*) restart='Restart=no' ;;
+            *) restart='Restart=on-failure' ;;
+        esac
+        if [[ -f "$f" ]] && grep -qx "$restart" "$f" && grep -qx 'RestartSec=15s' "$f" &&
+           grep -qx 'RestartSteps=6' "$f" && grep -qx 'RestartMaxDelaySec=1h' "$f" &&
+           grep -qx 'StartLimitIntervalSec=0' "$f" && ! grep -q '^\[Install\]' "$f" &&
+           { [[ $svc != thinfloe-addon-* ]] || grep -qx 'RestartForceExitStatus=75' "$f"; }; then
             echo "ok   - $svc retries after 15 s, up to hourly, and no target waits for it"
         else
-            echo "FAIL - $svc lacks the retry after 15 s (Restart=, RestartSec=, RestartMaxDelaySec=, StartLimitIntervalSec=0) or is wanted by a target"
+            echo "FAIL - $svc lacks the retry after 15 s ($restart, RestartSec=, RestartSteps=, RestartMaxDelaySec=, StartLimitIntervalSec=0, RestartForceExitStatus=75 for add-ons) or has an [Install] section"
+            fail=1
+        fi
+    done
+    for t in thinfloe-addon-boot-check.timer thinfloe-upgrade-boot-check.timer; do
+        if grep -qx 'WantedBy=timers.target' "$CHECKSVC/$t" 2>/dev/null; then
+            echo "ok   - $t is wanted by timers.target"
+        else
+            echo "FAIL - $t is not WantedBy=timers.target"
             fail=1
         fi
     done

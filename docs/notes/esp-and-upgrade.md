@@ -117,7 +117,7 @@ This note covers `thinfloe-upgrade`: the home copy and size check of a fresh ins
   starts `thinfloe-upgrade check` at boot; the service waits for
   `network-online.target`, so the check runs as soon as the network is up,
   while the session starts, and a new release is on the Upgrade tile before
-  the user starts a client (until 4.16 the timer waited 5 min).
+  the user starts a client (up to 4.16.1 the timer waited 5 min).
   `thinfloe-upgrade-check.timer` runs it once a day (`OnUnitActiveSec=1d`,
   `RandomizedDelaySec=1h`), so the Upgrade tile sees a fresh
   `/run/thinfloe/upgrade/status`. The boot start is a timer and not a
