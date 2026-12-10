@@ -2109,9 +2109,10 @@ impl Menu {
             JobResult::Addon { args, status } => {
                 let pos = self.addon_runs.iter().position(|a| a.args == args)?;
                 self.addon_runs.remove(pos);
-                // Exit 1 is a failure the tool logged itself.
+                // Exit 1 is a failure the tool logged itself, 75 a check or
+                // download that failed (the boot unit tries again).
                 let line = match status {
-                    Ok(Some(0 | 1)) => None,
+                    Ok(Some(0 | 1 | 75)) => None,
                     Ok(Some(n)) => Some(format!("thinfloe-addon {} exited with status {n}.", args.join(" "))),
                     Ok(None) => Some(format!("thinfloe-addon {} was killed by a signal.", args.join(" "))),
                     Err(e) => Some(format!("{e}.")),
@@ -3239,6 +3240,15 @@ mod tests {
         assert!(!m.pending_update(1));
     }
 
+    #[test]
+    fn a_download_gives_no_update_mark() {
+        let bin = crate::testdir::TestDir::new("menu", "downloading");
+        let mut m = addon_menu(&bin);
+        m.set_addons(vec![st(AddonState::Downloading, Some("4.21.0"))]);
+        assert!(m.visible(0));
+        assert!(!m.pending_update(0));
+    }
+
     // A click on the update mark started the add-on (2026-11-26); it opens
     // FloeStore at Apps, where "Update now" is.
     #[test]
@@ -3408,6 +3418,11 @@ mod tests {
         assert_eq!(apps(&mut m, AppsEvent::CheckNow), None, "one check at a time");
         assert_eq!(addon_done(&mut m, &["check"], 1), None);
         assert!(!m.checking());
+        // 75: a check or download failed; the tool logged why.
+        let lines = log(&m).len();
+        apps(&mut m, AppsEvent::CheckNow);
+        assert_eq!(addon_done(&mut m, &["check"], 75), None);
+        assert_eq!(log(&m).len(), lines, "nothing logged for exit 75");
         assert_eq!(m.store_event(StoreEvent::Back, Instant::now()), None);
         assert_eq!(m.screen, Screen::Grid);
     }

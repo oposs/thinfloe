@@ -22,7 +22,8 @@ defaults, and upgraded sticks keep the settings in their saved home.
   tfuser, written only by `thinfloe-addon` (the menu calls `sudo -n
   /usr/bin/thinfloe-addon <verb> <id>`). It travels with the home archive.
 - **Commands:** `boot`, `status`, `check [ID...]`, `install ID`, `update ID`,
-  `remove ID`. Exit 0 on success, 1 on a failure that is in the log, 2 on
+  `remove ID`. Exit 0 on success, 1 on a failure that is in the log (`check`:
+  75 when a check or download failed), 2 on
   misuse.
 - **ESP layout**, `/run/thinfloe/storage/efi/addons/<id>/`: `current.<ext>`
   + `current.meta` (the installed copy), `next.<ext>` + `next.meta` (ready
@@ -51,15 +52,16 @@ defaults, and upgraded sticks keep the settings in their saved home.
   only `esp.lock` (`flock -w 30`), so a save never waits for dpkg.
   `thinfloe-upgrade` takes `esp.lock` (`esp_lock()`, 30 s each, then `the
   boot stick is busy`) only on an upgrade of the boot stick and only in two
-  short places of the `switch` step: around the removal of `tl.old/` and any
-  stale `tl.new/`, and around the final `sync` and the boot label
-  (`DEFAULT new` in both `syslinux.cfg` copies). The copy into `tl.new/`, and
-  the `sync` that flushes it, run without it, because a save gives up waiting after 30 s and then writes
+  short places: before the download, around the removal of any stale
+  `tl.new/` (and of `tl.old/` when the stick has no room for both), and in
+  the `switch` step, around the removal of a kept `tl.old/`, the boot label
+  (`DEFAULT new` in both `syslinux.cfg` copies) and the final `sync`. The
+  download into `tl.new/`, and the `sync` that flushes it, run without it, because a save gives up waiting after 30 s and then writes
   unlocked, while an add-on store write waits with no limit. If the second
   wait times out, `tl.new/` stays staged, `DEFAULT` is unchanged and the
   stick starts the old release; the space check includes the size of
-  `home.tar.gz`, since a save beside the copy writes `home.tar.gz.new`. It
-  never locks for the download or for another stick. It holds
+  `home.tar.gz`, since a save beside the download writes `home.tar.gz.new`.
+  It never locks for another stick. It holds
   `/run/thinfloe/upgrade.lock` for the whole write and takes `esp.lock`
   inside it; `upgrade.lock` is not in the add-on order, so there is no
   cycle. A missing lock file is skipped with a log line, as
@@ -67,8 +69,18 @@ defaults, and upgraded sticks keep the settings in their saved home.
 - **Status file** `/run/thinfloe/addons/status`, rewritten atomically, one
   line per known add-on, tab-separated: `id ticked state installed_version
   pending_version auto message`. `ticked` and `auto` are `0`/`1`; `state` is
-  `absent`, `installed`, `pending`, `failed` or `install-failed`; an empty
-  field is `-`. `last-check` holds the epoch of the last full check.
+  `absent`, `installed`, `pending`, `downloading`, `failed` or
+  `install-failed`; an empty field is `-`. `downloading`: a newer version
+  (in `pending_version`) is being fetched, to be stored as `next.*`, or
+  installed at once when there is no copy; the Apps row says "downloading
+  X.Y" and has no button. The result file under `results/` holds the pid and
+  start time of the run; a `downloading` whose run is gone reads as
+  `failed`, "download interrupted". An install-failed of this boot is not
+  replaced by `downloading`. A check without ids rewrites the status file
+  after each add-on, not only at its end. A run the menu stops at logout
+  dies at once (dpkg, in a session of its own, goes on); `thinfloe-session`
+  runs `thinfloe-addon status` before the menu starts, which rewrites the
+  file. `last-check` holds the epoch of the last full check.
 - **Log file** `/run/thinfloe/addons/log`: `epoch<TAB>text`, appended by
   every run (boot unit and timers included), also printed to stdout, kept to
   the last 500 lines. The menu shows these lines with source `add-ons`.
@@ -85,10 +97,17 @@ defaults, and upgraded sticks keep the settings in their saved home.
   out of time is kept (a timeout says nothing about the copy) and
   `current.*` is not tried. The check after boot installs what boot left
   out (below). An installed add-on boots from its ESP copy with no network.
-- **Checks.** `thinfloe-addon-boot-check.timer` (`OnBootSec=1min`, no random
-  delay) and `thinfloe-addon-check.timer` (`OnUnitActiveSec=1d`,
+- **Checks.** `thinfloe-addon-boot-check.timer` (`OnBootSec=1s`, no random
+  delay; up to 4.16.1 it waited 1 min) and `thinfloe-addon-check.timer` (`OnUnitActiveSec=1d`,
   `RandomizedDelaySec=1h`) start `thinfloe-addon-check.service`
-  (`After=network-online.target`), which runs `check` with no ids. The two
+  (`After=network-online.target`), which runs `check` with no ids, so the
+  first check runs as soon as the network is up, while the session starts.
+  `check` exits 75 when a check or download failed (no network yet, server
+  down, a source that answers 404, no room on the ESP), and the service
+  retries only that exit: after 15 s, then at growing intervals up to one
+  hour, without limit (`Restart=no`, `RestartForceExitStatus=75`). A failed
+  install alone exits 1 and is not retried; with a failed check beside it,
+  the retry installs it again. The two
   timers are separate because systemd applies `RandomizedDelaySec` to every
   firing, and on netboot the first check is what installs the add-ons. An
   update found by a check is stored as `next.*` and becomes active at the

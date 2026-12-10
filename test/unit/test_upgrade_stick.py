@@ -33,9 +33,9 @@ class TestBatchUpgrade(BatchUpgradeFixture):
         rc, out = self.run_upgrade()
         self.assertEqual(rc, 0, out)
         self.assertEqual([l.split()[1] for l in out.splitlines() if l.startswith("@step")],
-                         ["save", "download", "check", "switch"])
+                         ["save", "download", "switch"])
         self.assertEqual([l.split()[1] for l in out.splitlines() if l.startswith("@done")],
-                         ["save", "download", "check", "switch"])
+                         ["save", "download", "switch"])
         self.assertTrue(out.rstrip().endswith("@result ok"))
         total = sum((self.srv / f).stat().st_size for f in ui.FIRMWARE_FILES)
         self.assertIn(f"@progress {total} {total}", out)
@@ -52,7 +52,7 @@ class TestBatchUpgrade(BatchUpgradeFixture):
 
     def test_failed_save_stops_before_download(self):
         self.save.return_value = 5
-        with mock.patch.object(ui, "download_firmware") as dl:
+        with mock.patch.object(ui, "release_files") as dl:
             rc, out = self.run_upgrade()
         self.assertEqual(rc, 1)
         dl.assert_not_called()
@@ -61,20 +61,47 @@ class TestBatchUpgrade(BatchUpgradeFixture):
         self.assertStickUntouched()
 
     def test_download_failure_leaves_stick(self):
-        (self.srv / "ramroot.sqsh").unlink()
-        rc, out = self.run_upgrade()
+        sizes = self.sizes()
+        (self.srv / "ramroot.sqsh").unlink()  # gone after the size was read
+        with self.fake_sizes(sizes):
+            rc, out = self.run_upgrade()
         self.assertEqual(rc, 1, out)
         self.assertIn("@result failed downloading ramroot.sqsh failed", out)
+        self.assertNotIn("@step switch", out)
+        self.assertStreamFailed()
+
+    def test_unknown_size_fails_before_the_stick_is_touched(self):
+        (self.srv / "ramroot.sqsh").unlink()
+        with mock.patch.object(ui, "_stream_file") as stream:
+            rc, out = self.run_upgrade()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("@result failed the release server gave no size for "
+                      "ramroot.sqsh. Nothing was changed.", out)
+        stream.assert_not_called()
         self.assertNotIn("@step switch", out)
         self.assertStickUntouched()
 
     def test_checksum_mismatch_leaves_stick(self):
+        # Found after the stream: tl.new/ is removed again.
         self.checksums(bad="ramroot.sqsh")
         rc, out = self.run_upgrade()
         self.assertEqual(rc, 1, out)
         self.assertIn("@result failed the download of ramroot.sqsh was damaged", out)
         self.assertNotIn("@step switch", out)
-        self.assertStickUntouched()
+        self.assertStreamFailed()
+
+    def test_a_length_other_than_announced_is_damaged(self):
+        self.checksums()
+        for delta in (1, -1):  # cut short, and more than announced
+            with self.subTest(delta=delta):
+                sizes = self.sizes()
+                sizes["initrd.img"] += delta
+                with self.fake_sizes(sizes):
+                    rc, out = self.run_upgrade()
+                self.assertEqual(rc, 1, out)
+                self.assertIn("@result failed the download of initrd.img was damaged", out)
+                self.assertNotIn("@step switch", out)
+                self.assertStreamFailed()
 
     def test_too_little_space_leaves_stick(self):
         with mock.patch.object(ui, "free_bytes", return_value=0):
@@ -83,26 +110,69 @@ class TestBatchUpgrade(BatchUpgradeFixture):
         self.assertIn("Not enough space", out)
         self.assertStickUntouched()
 
-    def test_sigterm_during_upgrade_keeps_stick_bootable(self):
-        # The last file never arrives: curl blocks opening a fifo with no writer.
+    def test_sigterm_during_the_download_keeps_stick_bootable(self):
+        # The last file never arrives: curl blocks opening a fifo with no
+        # writer. The stick has room for both, so tl.old/ is kept and must
+        # survive the cancel.
+        (self.esp / "tl.old").mkdir()
+        (self.esp / "tl.old" / "vmlinuz").write_text("older")
+        sizes = self.sizes()
         (self.srv / "ramroot.sqsh").unlink()
         os.mkfifo(self.srv / "ramroot.sqsh")
-        timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
-        timer.start()
-        self.addCleanup(timer.cancel)
-        with mock.patch.object(ui, "_content_length", return_value=None):
+        streamed = []
+        real = ui._stream_file
+        def spy(url, dest, *a, **kw):
+            streamed.append(os.path.basename(dest))
+            if dest.endswith("ramroot.sqsh"):
+                threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGTERM)).start()
+            return real(url, dest, *a, **kw)
+        curls = []
+        real_popen = subprocess.Popen
+        def popen(argv, *a, **kw):
+            p = real_popen(argv, *a, **kw)
+            if argv[0] == "curl" and argv[-1].endswith(ui.FIRMWARE_FILES):  # the streams
+                curls.append(p)
+            return p
+        with self.fake_sizes(sizes), \
+             mock.patch.object(ui, "_stream_file", side_effect=spy), \
+             mock.patch.object(ui.subprocess, "Popen", side_effect=popen):
+            rc, out = self.run_upgrade()
+        self.assertEqual(rc, 130, out)
+        self.assertEqual(streamed, list(ui.FIRMWARE_FILES))
+        # curl, blocked on the fifo, was killed and reaped: no child is left.
+        self.assertEqual(len(curls), len(ui.FIRMWARE_FILES))
+        for p in curls:
+            self.assertIsNotNone(p.returncode)
+            self.assertFalse(os.path.exists(f"/proc/{p.pid}"), p.args)
+        self.assertIn("@result failed cancelled", out)
+        self.assertNotIn("@step switch", out)
+        self.assertEqual((self.esp / "tl.old" / "vmlinuz").read_text(), "older")
+        self.assertStreamFailed()
+
+    def test_sigterm_at_the_start_of_the_download_is_kept(self):
+        # The signal comes while the first locked block ignores signals;
+        # it is delivered after it, before the first byte is fetched.
+        real = ui.run_cmd
+        def fake(cmd, *a, **kw):
+            r = real(cmd, *a, **kw)
+            if cmd[0] == "mkdir":
+                os.kill(os.getpid(), signal.SIGTERM)
+            return r
+        with mock.patch.object(ui, "run_cmd", side_effect=fake), \
+             mock.patch.object(ui, "_stream_file") as stream:
             rc, out = self.run_upgrade()
         self.assertEqual(rc, 130, out)
         self.assertIn("@result failed cancelled", out)
-        self.assertStickUntouched()
+        stream.assert_not_called()
+        self.assertStreamFailed()
 
     def test_a_failed_copy_removes_the_partial_tl_new(self):
-        copy = ui._copy_one
-        def fake(src, *a, **kw):
-            if src.endswith("ramroot.sqsh"):
+        stream = ui._stream_file
+        def fake(url, *a, **kw):
+            if url.endswith("ramroot.sqsh"):
                 raise OSError(errno.EIO, "I/O error")
-            return copy(src, *a, **kw)
-        with mock.patch.object(ui, "_copy_one", side_effect=fake):
+            return stream(url, *a, **kw)
+        with mock.patch.object(ui, "_stream_file", side_effect=fake):
             rc, out = self.run_upgrade()
         self.assertEqual(rc, 1, out)
         self.assertIn("@result failed the new release could not be installed", out)
@@ -237,10 +307,10 @@ class TestEspLock(BatchUpgradeFixture):
         self.assertTrue((self.esp / "tl.old" / "x").exists())
         self.assertEqual([c.read_bytes() for c in self.cfgs()], self.before)
 
-    def test_copy_runs_while_someone_else_holds_the_lock(self):
+    def test_download_runs_while_someone_else_holds_the_lock(self):
         self.checksums()
         seen = []
-        real = ui._copy_one
+        real = ui._stream_file
         state = {"fd": None}
         def fake(*a, **kw):
             if not seen:
@@ -253,7 +323,7 @@ class TestEspLock(BatchUpgradeFixture):
             if state["fd"] is not None:
                 os.close(state["fd"])
                 state["fd"] = None
-        with mock.patch.object(ui, "_copy_one", side_effect=fake), \
+        with mock.patch.object(ui, "_stream_file", side_effect=fake), \
              mock.patch.object(ui.time, "sleep", side_effect=sleep):
             rc, out = self.run_upgrade()
         self.assertEqual(rc, 0, out)
@@ -277,18 +347,18 @@ class TestEspLock(BatchUpgradeFixture):
     def test_boot_label_waits_and_timeout_leaves_default(self):
         self.checksums()
         state = {"fd": None}
-        real = ui._copy_one
-        def fake(src, *a, **kw):
-            r = real(src, *a, **kw)
-            if src.endswith("ramroot.sqsh"):
-                state["fd"] = self.hold()   # someone takes it during the copy
+        real = ui._stream_file
+        def fake(url, *a, **kw):
+            r = real(url, *a, **kw)
+            if url.endswith("ramroot.sqsh"):
+                state["fd"] = self.hold()   # someone takes it during the download
             return r
         clock = [0.0]
         def sleep(s):
             if not from_esp_lock():
                 return real_sleep(s)
             clock[0] += max(s, 1.0)
-        with mock.patch.object(ui, "_copy_one", side_effect=fake), \
+        with mock.patch.object(ui, "_stream_file", side_effect=fake), \
              mock.patch.object(ui.time, "monotonic", side_effect=lambda: clock[0]), \
              mock.patch.object(ui.time, "sleep", side_effect=sleep):
             rc, out = self.run_upgrade()
@@ -314,14 +384,15 @@ class TestEspLock(BatchUpgradeFixture):
         with mock.patch.object(ui.os, "open", side_effect=spy), \
              mock.patch.object(ui.time, "sleep", side_effect=AssertionError("waited")):
             with contextlib.redirect_stdout(io.StringIO()):
-                ui._switch_release(drive, str(self.esp), str(self.srv))
+                ui._switch_release(drive, str(self.esp), self.url, self.files())
         self.assertEqual(opened, [])
 
     def test_download_does_not_hold_the_esp_lock(self):
+        # The stream into tl.new/ runs unlocked: a save waits only 30 s.
         import fcntl
         self.checksums()
         held = []
-        real = ui.download_firmware
+        real = ui._stream_file
         def spy(*a, **kw):
             fd = os.open(str(self.lock), os.O_RDONLY)
             try:
@@ -332,10 +403,10 @@ class TestEspLock(BatchUpgradeFixture):
             finally:
                 os.close(fd)
             return real(*a, **kw)
-        with mock.patch.object(ui, "download_firmware", side_effect=spy):
+        with mock.patch.object(ui, "_stream_file", side_effect=spy):
             rc, out = self.run_upgrade()
         self.assertEqual(rc, 0, out)
-        self.assertEqual(held, [False])
+        self.assertEqual(held, [False] * len(ui.FIRMWARE_FILES))
 
     def test_missing_lock_file_goes_on_without_it(self):
         self.checksums()
@@ -362,13 +433,19 @@ class TestNonBootRotation(unittest.TestCase):
         self.drive = ui.DriveInfo("/dev/sdz", "16G", "Test", "", True,
                                   "/dev/sdz1", 1024, False, False, False)
 
+    def files(self):
+        return [ui.ReleaseFile(f, (self.fw / f).stat().st_size, None)
+                for f in ui.FIRMWARE_FILES]
+
     def switch(self):
         with contextlib.redirect_stdout(io.StringIO()):
-            ui._switch_release(self.drive, str(self.esp), str(self.fw))
+            ui._switch_release(self.drive, str(self.esp), "file://" + str(self.fw),
+                               self.files())
 
     def test_switch_release_writes_version(self):
         with contextlib.redirect_stdout(io.StringIO()):
-            ui._switch_release(self.drive, str(self.esp), str(self.fw), version="4.5.0")
+            ui._switch_release(self.drive, str(self.esp), "file://" + str(self.fw),
+                               self.files(), version="4.5.0")
         self.assertEqual((self.esp / "tl" / "version").read_text(), "4.5.0\n")
 
     def test_switch_release_without_version_writes_none(self):
@@ -381,12 +458,12 @@ class TestNonBootRotation(unittest.TestCase):
         self.assertIsNone(ui.pinned_version(f"{ui.RELEASE_DOWNLOAD}/v4.5.0/x y"))
 
     def test_copy_failure_leaves_tl(self):
-        copy = ui._copy_one
-        def fake(src, *a, **kw):
-            if src.endswith("ramroot.sqsh"):
+        stream = ui._stream_file
+        def fake(url, *a, **kw):
+            if url.endswith("ramroot.sqsh"):
                 raise OSError(errno.EIO, "I/O error")
-            return copy(src, *a, **kw)
-        with mock.patch.object(ui, "_copy_one", side_effect=fake), \
+            return stream(url, *a, **kw)
+        with mock.patch.object(ui, "_stream_file", side_effect=fake), \
              self.assertRaises(ui.WriteFailed):
             self.switch()
         for f in ui.FIRMWARE_FILES:
@@ -422,18 +499,49 @@ class TestNonBootRotation(unittest.TestCase):
             if cmd[0] in ("mount", "sync"):
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             return subprocess.run(cmd, check=kw.get("check", True))
-        work = Path(self.tmp.name) / "work"
-        work.mkdir()
         with mock.patch.object(ui, "run_cmd", side_effect=fake), \
-             mock.patch.object(ui.tempfile, "mkdtemp", side_effect=[str(self.esp), str(work)]), \
+             mock.patch.object(ui.tempfile, "mkdtemp", side_effect=[str(self.esp)]), \
              mock.patch.object(ui, "_is_or_holds_mount", return_value=True), \
-             mock.patch.object(ui, "download_firmware", return_value=str(self.fw)), \
              mock.patch.object(ui, "expected_download_sha256", return_value=None), \
              contextlib.redirect_stdout(io.StringIO()):
-            ui._ab_upgrade(self.drive, "x", ui.Progress(io.StringIO(), True), False)
+            ui._ab_upgrade(self.drive, "file://" + str(self.fw),
+                           ui.Progress(io.StringIO(), True), False)
         self.assertTrue((self.esp / "home.tar.gz").is_file())
         self.assertTrue((self.esp / "tl").is_dir())
         ui._cleanup_items.clear()
+
+
+class TestContentLength(unittest.TestCase):
+    """The size of the final response counts, not that of a redirect."""
+
+    def test_the_last_hop_of_a_redirect_chain_counts(self):
+        # GitHub's pattern: release/download -> 302 (content-length: 0) ->
+        # objects host -> 302 -> the file.
+        import http.server
+        class Handler(http.server.BaseHTTPRequestHandler):
+            hops = {"/a": "/b", "/b": "/c"}
+
+            def do_HEAD(self):
+                if self.path in self.hops:
+                    self.send_response(302)
+                    self.send_header("Location", self.hops[self.path])
+                    self.send_header("Content-Length", "0")
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "123456789")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = "http://127.0.0.1:%d/a" % server.server_address[1]
+        with mock.patch.dict(os.environ, {"no_proxy": "*", "NO_PROXY": "*"}):
+            self.assertEqual(ui._content_length(url), 123456789)
 
 
 class TestChildIsolation(unittest.TestCase):
@@ -457,7 +565,8 @@ class TestChildIsolation(unittest.TestCase):
             ui.image_size("file://" + str(src))
             ui._content_length("file://" + str(src))
             ui.expected_download_sha256("file://" + t, "f")
-            ui.download_file("file://" + str(src), str(Path(t) / "g"))
+            ui._stream_file("file://" + str(src), str(Path(t) / "g"), 1, None,
+                            lambda n: None)
             with mock.patch.object(ui.subprocess, "run", wraps=subprocess.run) as r:
                 ui.save_home_before_finish()
         self.assertTrue(seen)
@@ -482,9 +591,11 @@ class TestChildIsolation(unittest.TestCase):
                                 ui.Progress(io.StringIO(), True, 0))
         self.assertEqual(seen, [True, True])
 
-    def test_group_sigterm_during_the_switch_still_completes(self):
+    def test_group_sigterm_during_the_download_cancels(self):
         # The real thing: the tool runs in a group of its own, the first
-        # copy is slow, and the whole group gets SIGTERM during it.
+        # file is slow, and the whole group gets SIGTERM during it. curl
+        # runs in a session of its own; the tool cancels, removes tl.new/
+        # and leaves tl/ and the kept tl.old/.
         runner = r"""
 import contextlib, io, os, signal, sys, time, types
 from unittest import mock
@@ -494,16 +605,13 @@ ui = importlib.util.module_from_spec(spec); spec.loader.exec_module(ui)
 esp, srv = sys.argv[2], sys.argv[3]
 ui.BOOT_EFI_MOUNT = esp
 ui.save_home_before_finish = lambda: 0
-copy = ui._copy_one
-copies = []
+stream = ui._stream_file
 def slow(*a, **kw):
-    # Only the first copy is slow: the SIGTERM arrives during it, and the
-    # copies after it still run after the signal.
-    copies.append(a)
-    if len(copies) == 1:
-        time.sleep(2)
-    return copy(*a, **kw)
-ui._copy_one = slow
+    r = stream(*a, **kw)
+    print("@slow", flush=True)
+    time.sleep(30)
+    return r
+ui._stream_file = slow
 d = ui.DriveInfo("/dev/sdz", "16G", "T", "", True, "/dev/sdz1", 1024, True, False, False)
 p = ui.Progress(sys.stdout, True, 0)
 signal.signal(signal.SIGTERM, ui._cancel_on_signal)
@@ -519,12 +627,14 @@ sys.exit(rc)
             root = Path(t)
             esp, srv = root / "esp", root / "srv"
             (esp / "tl").mkdir(parents=True)
+            (esp / "tl.old").mkdir()
+            (esp / "tl.old" / "vmlinuz").write_text("older")
             srv.mkdir()
             for f in ui.FIRMWARE_FILES:
                 (esp / "tl" / f).write_text("old")
                 (srv / f).write_text("new " + f)
-            (esp / "syslinux.cfg").write_text(
-                "DEFAULT current\nLABEL current\n  APPEND ramroot=tl/ramroot.sqsh\n")
+            cfg = "DEFAULT current\nLABEL current\n  APPEND ramroot=tl/ramroot.sqsh\n"
+            (esp / "syslinux.cfg").write_text(cfg)
             proc = subprocess.Popen(
                 ["python3", "-B", "-c", runner, str(SCRIPT), str(esp), str(srv)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -533,19 +643,118 @@ sys.exit(rc)
             lines = []
             for line in proc.stdout:
                 lines.append(line)
-                if line.startswith("@step switch"):
+                if line.startswith("@slow"):
                     break
-            import time
-            time.sleep(0.7)  # the first copy is sleeping now
+            self.assertTrue((esp / "tl.new" / "vmlinuz").is_file(), "".join(lines))
             os.killpg(proc.pid, signal.SIGTERM)
             out, err = proc.communicate(timeout=60)
             lines.append(out)
             out = "".join(lines)
-            self.assertEqual(proc.returncode, 0, out + err)
-            self.assertIn("@result ok", out)
-            self.assertIn("DEFAULT new", (esp / "syslinux.cfg").read_text())
+            self.assertEqual(proc.returncode, 130, out + err)
+            self.assertIn("@result failed cancelled", out)
+            self.assertNotIn("@step switch", out)
+            self.assertEqual((esp / "syslinux.cfg").read_text(), cfg)
+            self.assertFalse((esp / "tl.new").exists())
+            self.assertEqual((esp / "tl.old" / "vmlinuz").read_text(), "older")
             for f in ui.FIRMWARE_FILES:
-                self.assertEqual((esp / "tl.new" / f).read_text(), "new " + f)
+                self.assertEqual((esp / "tl" / f).read_text(), "old")
+
+
+class TestTlOld(BatchUpgradeFixture):
+    """tl.old/ stays during the download when the stick has room for both."""
+
+    def setUp(self):
+        super().setUp()
+        self.checksums()
+        (self.esp / "tl.old").mkdir()
+        for f in ui.FIRMWARE_FILES:
+            (self.esp / "tl.old" / f).write_bytes(b"o" * (1 << 20))
+
+    def run_and_watch(self):
+        seen = []
+        real = ui._stream_file
+        def spy(*a, **kw):
+            seen.append((self.esp / "tl.old").exists())
+            return real(*a, **kw)
+        with mock.patch.object(ui, "_stream_file", side_effect=spy):
+            rc, out = self.run_upgrade()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(seen), len(ui.FIRMWARE_FILES))
+        return seen, out
+
+    def test_with_room_for_both_tl_old_goes_after_the_download(self):
+        seen, out = self.run_and_watch()
+        self.assertEqual(seen, [True] * len(ui.FIRMWARE_FILES))
+        self.assertFalse((self.esp / "tl.old").exists())
+        for c in self.cfgs():
+            self.assertIn("DEFAULT new", c.read_text())
+
+    def test_without_room_for_both_tl_old_goes_first(self):
+        # Nothing free: only tl.old's space makes room.
+        with mock.patch.object(ui, "free_bytes", return_value=0):
+            seen, out = self.run_and_watch()
+        self.assertEqual(seen, [False] * len(ui.FIRMWARE_FILES))
+        self.assertFalse((self.esp / "tl.old").exists())
+
+    def keep_old(self, free):
+        with mock.patch.object(ui, "free_bytes", return_value=free), \
+             mock.patch.object(ui, "_switch_release") as sw:
+            rc, out = self.run_upgrade()
+        self.assertEqual(rc, 0, out)
+        return sw.call_args.kwargs["keep_old"]
+
+    def test_keep_old_counts_the_home_archive_and_the_addon_reserve(self):
+        # Free space that holds the release plus 10 % and 1000 bytes more:
+        # tl.old stays, until a home archive or an add-on's current.* of
+        # 1000 bytes needs the room too. tl.old makes room either way.
+        free = int(sum(self.sizes().values()) * ui.UPGRADE_SPACE_MARGIN) + 1000
+        self.assertTrue(self.keep_old(free))
+        (self.esp / "home.tar.gz").write_bytes(b"h" * 1000)
+        self.assertTrue(self.keep_old(free))
+        (self.esp / "home.tar.gz").write_bytes(b"h" * 1001)
+        self.assertFalse(self.keep_old(free))
+        (self.esp / "home.tar.gz").unlink()
+        addon = self.esp / "addons" / "10-thinlinc"
+        addon.mkdir(parents=True)
+        (addon / "current.deb").write_bytes(b"x" * 1001)
+        (addon / "current.meta").write_text("version=1\n" * 200)  # not counted
+        self.assertFalse(self.keep_old(free))
+        (addon / "current.deb").write_bytes(b"x" * 1000)
+        self.assertTrue(self.keep_old(free))
+
+    def test_another_stick_rotates_after_the_download(self):
+        drive = ui.DriveInfo("/dev/sdz", "16G", "Test", "", True,
+                             "/dev/sdz1", 1024, False, False, False)
+        seen = []
+        real = ui._stream_file
+        def spy(*a, **kw):
+            seen.append((self.esp / "tl.old").exists())
+            return real(*a, **kw)
+        with mock.patch.object(ui, "_stream_file", side_effect=spy), \
+             contextlib.redirect_stdout(io.StringIO()):
+            ui._switch_release(drive, str(self.esp), self.url, self.files(),
+                               keep_old=True)
+        self.assertEqual(seen, [True] * len(ui.FIRMWARE_FILES))
+        self.assertFalse((self.esp / "tl.new").exists())
+        for f in ui.FIRMWARE_FILES:
+            self.assertEqual((self.esp / "tl.old" / f).read_text(), "old " + f)
+            self.assertEqual((self.esp / "tl" / f).read_bytes(), (self.srv / f).read_bytes())
+
+    def test_no_file_is_written_outside_the_stick(self):
+        # The files go from curl straight to tl.new/: no copy in RAM (/tmp).
+        esp = os.path.realpath(self.esp)
+        targets = set()
+        real_write = os.write
+        def spy(fd, data):
+            targets.add(os.readlink(f"/proc/self/fd/{fd}"))
+            return real_write(fd, data)
+        with mock.patch.object(ui.os, "write", side_effect=spy), \
+             mock.patch.object(ui.tempfile, "mkdtemp",
+                               side_effect=AssertionError("a work directory")):
+            seen, out = self.run_and_watch()
+        self.assertTrue(targets)
+        outside = [p for p in targets if not p.startswith(esp + "/")]
+        self.assertEqual(outside, [])
 
 
 class TestStagedUpgrade(TestBatchUpgrade):
@@ -570,6 +779,15 @@ class TestStagedUpgrade(TestBatchUpgrade):
             self.assertEqual((self.esp / "tl" / f).read_text(), "old " + f)
             self.assertEqual((self.esp / "tl.new" / f).read_text(), "staged " + f)
 
+    def assertStreamFailed(self):
+        # The download had begun: the staged release was dropped for it,
+        # DEFAULT is back on current and tl/ boots.
+        for c in self.cfgs():
+            self.assertIn("DEFAULT current", c.read_text().splitlines())
+        self.assertFalse((self.esp / "tl.new").exists())
+        for f in ui.FIRMWARE_FILES:
+            self.assertEqual((self.esp / "tl" / f).read_text(), "old " + f)
+
     def assertBootable(self):
         for c in self.cfgs():
             lines = c.read_text().splitlines()
@@ -582,26 +800,26 @@ class TestStagedUpgrade(TestBatchUpgrade):
             self.assertEqual((self.esp / "tl" / f).read_text(), "old " + f)
 
     def test_failed_copy_leaves_a_bootable_stick(self):
-        copy = ui._copy_one
+        stream = ui._stream_file
 
-        def fake(src, *a, **kw):
-            if src.endswith("ramroot.sqsh"):
+        def fake(url, *a, **kw):
+            if url.endswith("ramroot.sqsh"):
                 raise OSError(errno.EIO, "I/O error")
-            return copy(src, *a, **kw)
-        with mock.patch.object(ui, "_copy_one", side_effect=fake):
+            return stream(url, *a, **kw)
+        with mock.patch.object(ui, "_stream_file", side_effect=fake):
             rc, out = self.run_upgrade()
         self.assertEqual(rc, 1, out)
         self.assertBootable()
 
     def test_a_failed_copy_removes_the_partial_tl_new(self):
         # Staged: the restore puts DEFAULT current back, then the copy fails.
-        copy = ui._copy_one
+        stream = ui._stream_file
 
-        def fake(src, *a, **kw):
-            if src.endswith("ramroot.sqsh"):
+        def fake(url, *a, **kw):
+            if url.endswith("ramroot.sqsh"):
                 raise OSError(errno.EIO, "I/O error")
-            return copy(src, *a, **kw)
-        with mock.patch.object(ui, "_copy_one", side_effect=fake):
+            return stream(url, *a, **kw)
+        with mock.patch.object(ui, "_stream_file", side_effect=fake):
             rc, out = self.run_upgrade()
         self.assertEqual(rc, 1, out)
         self.assertFalse((self.esp / "tl.new").exists())
@@ -631,6 +849,22 @@ class TestStagedUpgrade(TestBatchUpgrade):
             self.assertEqual((self.esp / "tl.new" / f).read_text(), "staged " + f)
         self.assertBootable()
 
+    def test_a_signal_during_a_failed_restore_removes_nothing(self):
+        real = ui.set_boot_default_one
+
+        def one(mount, rel, label):
+            if label == "current":
+                os.kill(os.getpid(), signal.SIGTERM)
+                raise OSError(errno.EIO, "I/O error")
+            return real(mount, rel, label)
+        with mock.patch.object(ui, "set_boot_default_one", side_effect=one):
+            rc, out = self.run_upgrade()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("could not be set back; nothing was removed", out)
+        for f in ui.FIRMWARE_FILES:
+            self.assertEqual((self.esp / "tl.new" / f).read_text(), "staged " + f)
+        self.assertBootable()
+
     def test_upgrade_replaces_the_staged_release(self):
         self.checksums()
         rc, out = self.run_upgrade()
@@ -643,16 +877,16 @@ class TestStagedUpgrade(TestBatchUpgrade):
     def test_non_boot_staged_failed_copy_leaves_a_bootable_stick(self):
         self.drive = ui.DriveInfo("/dev/sdz", "16G", "Test", "", True,
                                   "/dev/sdz1", 1024, False, False, False)
-        copy = ui._copy_one
+        stream = ui._stream_file
 
-        def fake(src, *a, **kw):
-            if src.endswith("ramroot.sqsh"):
+        def fake(url, *a, **kw):
+            if url.endswith("ramroot.sqsh"):
                 raise OSError(errno.EIO, "I/O error")
-            return copy(src, *a, **kw)
+            return stream(url, *a, **kw)
         with contextlib.redirect_stdout(io.StringIO()), \
-             mock.patch.object(ui, "_copy_one", side_effect=fake), \
+             mock.patch.object(ui, "_stream_file", side_effect=fake), \
              self.assertRaises(ui.WriteFailed):
-            ui._switch_release(self.drive, str(self.esp), str(self.srv))
+            ui._switch_release(self.drive, str(self.esp), self.url, self.files())
         self.assertBootable()
 
 

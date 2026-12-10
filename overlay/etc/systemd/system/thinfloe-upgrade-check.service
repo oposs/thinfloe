@@ -1,16 +1,21 @@
 [Unit]
 Description=Check the ThinFloe release server for a newer image
-# Started by thinfloe-upgrade-check.timer. It writes
+# Started by thinfloe-upgrade-boot-check.timer and thinfloe-upgrade-check.timer. It writes
 # /run/thinfloe/upgrade/status, which the menu reads for the Upgrade tile.
 # Only USB boots run it: netboot has no boot stick, so the ESP is not
 # mounted there and the condition skips the unit.
 Wants=network-online.target
 After=network-online.target
+# Restarts are unlimited; the delay between them bounds them.
+StartLimitIntervalSec=0
 ConditionPathIsMountPoint=/run/thinfloe/storage/efi
 
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/thinfloe-upgrade check
-# A failed check (no network, server down) is retried after an hour.
+# A failed check (no network yet, WiFi still connecting, server down) is
+# retried after 15 s, then at growing intervals up to one hour.
 Restart=on-failure
-RestartSec=1h
+RestartSec=15s
+RestartSteps=6
+RestartMaxDelaySec=1h

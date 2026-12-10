@@ -8863,9 +8863,8 @@ mod tests {
         done.finished(JobResult::UpgradeStarted { pgid: 4242 }, now);
         for (id, text) in [
             ("save", "Saving the home directory"),
-            ("download", "Downloading the new release"),
-            ("check", "Checking the files"),
-            ("switch", "Copying the new release to the stick"),
+            ("download", "Downloading the new release to the stick"),
+            ("switch", "Switching to the new release"),
         ] {
             done.finished(
                 JobResult::UpgradeMsg(Msg::Step {

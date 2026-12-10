@@ -1,11 +1,16 @@
 [Unit]
-Description=Check the ThinFloe release server five minutes after boot
+Description=Check the ThinFloe release server right after boot
 
-# Without a random delay, so the first check comes five minutes after boot.
-# The daily check is thinfloe-upgrade-check.timer. The status lives in /run,
-# so a machine that runs for less than a day would otherwise never write it.
+# Fires at once; the service waits for network-online.target itself, so the
+# check runs as soon as the network is up, while the session starts, and a
+# new release shows in the menu before the user starts a client. A timer,
+# not a WantedBy=multi-user.target on the service: a wanted oneshot would
+# hold up multi-user.target until the network is up and the check is done.
+# Without a random delay; the daily check is thinfloe-upgrade-check.timer.
+# The status lives in /run, so a machine that runs for less than a day
+# would otherwise never write it.
 [Timer]
-OnBootSec=5min
+OnBootSec=1s
 Unit=thinfloe-upgrade-check.service
 
 [Install]

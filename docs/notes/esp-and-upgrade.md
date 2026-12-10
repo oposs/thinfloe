@@ -23,6 +23,30 @@ This note covers `thinfloe-upgrade`: the home copy and size check of a fresh ins
   the drive is smaller: `dd` onto such a stick failed partway and left it
   unbootable. When the size cannot be learned (no range support, a stream
   compressed from a pipe) it warns and goes on.
+- An upgrade of a ThinFloe stick first asks the release server for the
+  size (`Content-Length`) of `vmlinuz`, `initrd.img` and `ramroot.sqsh` and
+  looks up their SHA-256. A file without a size, or a pinned release without
+  a checksum for one, stops it before the stick changes. The space check
+  needs the three sizes plus 10 %, a `next.*` beside each add-on's
+  `current.*` and the size of `home.tar.gz`; free space, a stale `tl.new/`
+  and `tl.old/` count as room. When free space and a stale `tl.new/` alone
+  are enough, `tl.old/` stays until the new release is complete and goes in
+  the `switch` step; otherwise it is removed before the download. curl
+  writes each file straight into `tl.new/` on the stick, with no copy in
+  RAM, so the upgrade takes about as long as the download. Each file is
+  flushed every 32 MiB, and one bar counts the flushed bytes of all three. A
+  file whose length differs from its `Content-Length`, or whose SHA-256
+  differs, fails as damaged. A failure or a cancel during the download
+  removes `tl.new/`; `tl/` and a kept `tl.old/` are not touched. A staged
+  upgrade (`DEFAULT new`, `tl.new/`) is set back to `DEFAULT current` and
+  removed when the download starts, so a failed download leaves none; and
+  on a stick without room for two releases `tl.old/` is gone too, so the
+  stick has only `tl/` until the next upgrade completes. The steps are
+  `save` (boot stick only), `download` and `switch`. A SIGTERM, SIGHUP or
+  Ctrl-C (also over SSH) cancels the download; one that arrives during the
+  short removal of `tl.new/` and `tl.old/` at its start takes effect right
+  after it. The switch (the removal of a kept `tl.old/`, the boot label, or
+  the rotation on another stick) ignores them.
 
 - `thinfloe-upgrade drives [--all] [--source URL] [--no-size]` and `write --device DEV
   --mode fresh|upgrade --expect-id ID [--source URL] [--copy-home] [--verify]
@@ -42,8 +66,8 @@ This note covers `thinfloe-upgrade`: the home copy and size check of a fresh ins
   stick, so it does not try to boot half-written; before the first byte the
   stick is as it was; an upgrade that is cancelled or fails leaves a
   stick that starts its current release (`tl/` whole, `DEFAULT` on a release
-  that boots), though `tl.old/` may be gone and a complete `tl.new/` may stay
-  staged. The `id` is `sn-<serial>` (`nosn` without a serial),
+  that boots), though `tl.old/` may be gone; a complete `tl.new/` stays
+  staged only when the `esp.lock` wait of the switch times out. The `id` is `sn-<serial>` (`nosn` without a serial),
   size and partition table, joined by `:`, so two blank sticks of one
   model without a serial get the same id; it never starts with `-`, so
   `--expect-id ID` and `--expect-id=ID` both work. A write
@@ -72,8 +96,9 @@ This note covers `thinfloe-upgrade`: the home copy and size check of a fresh ins
   `~/cfg-attic/`, and that neither a second 3.x rename nor a new 3.x marker
   appears.
   `drives --no-size` sends no request and sets `fits` to null in every row.
-  Each row also has `version`: `tl.new/version` while an upgrade is staged,
-  else `tl/version`, else `/etc/thinfloe/version` for the boot stick, else
+  Each row also has `version`: `tl.new/version` when that file exists (an
+  upgrade is staged), else `tl/version` (also for a `tl.new/` that a power
+  loss cut short), else `/etc/thinfloe/version` for the boot stick, else
   null; a value outside `VERSION_RE` (up to 32 letters, digits, `.`, `+`
   and `-`), or one that does not start with `X.Y.Z`, is null: `notes
   --from foo` stops with a usage error, and the menu showed its usage line
@@ -113,12 +138,19 @@ This note covers `thinfloe-upgrade`: the home copy and size check of a fresh ins
   listing runs in a child in a session of its own. The menu asks once when an
   erase of an automounted stick opens, for the drive's device and `id`, and
   drops an answer for another `id`.
-- `thinfloe-upgrade-boot-check.timer` runs `thinfloe-upgrade check` 5 min
-  after boot without random delay, and `thinfloe-upgrade-check.timer` runs it
-  once a day (`OnUnitActiveSec=1d`, `RandomizedDelaySec=1h`), so the Upgrade
-  tile sees a fresh `/run/thinfloe/upgrade/status`. The
-  service is skipped on netboot (`ConditionPathIsMountPoint` on the ESP) and
-  retried after an hour when a check fails (`Restart=on-failure`,
-  `RestartSec=1h`). The unit list is `overlay/etc/systemd/system/`, and
+- `thinfloe-upgrade-boot-check.timer` (`OnBootSec=1s`, no random delay)
+  starts `thinfloe-upgrade check` at boot; the service waits for
+  `network-online.target`, so the check runs as soon as the network is up,
+  while the session starts, and a new release is on the Upgrade tile before
+  the user starts a client (up to 4.16.1 the timer waited 5 min).
+  `thinfloe-upgrade-check.timer` runs it once a day (`OnUnitActiveSec=1d`,
+  `RandomizedDelaySec=1h`), so the Upgrade tile sees a fresh
+  `/run/thinfloe/upgrade/status`. The boot start is a timer and not a
+  `WantedBy=multi-user.target`, because a wanted oneshot would hold
+  `multi-user.target` until the network is up. The service is skipped on
+  netboot (`ConditionPathIsMountPoint` on the ESP); a failed check is
+  retried after 15 s, then at growing intervals up to one hour, without limit
+  (`Restart=on-failure`, `RestartSec=15s`, `RestartSteps=6`,
+  `RestartMaxDelaySec=1h`, `StartLimitIntervalSec=0`). The unit list is `overlay/etc/systemd/system/`, and
   `test/integration/test-session-packages.sh` asserts the enable link and the
   schedule.

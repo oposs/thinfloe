@@ -19,6 +19,7 @@ import fcntl
 import http.server
 import importlib.machinery
 import io
+import json
 import tarfile
 import importlib.util
 import os
@@ -775,6 +776,95 @@ class TestStore(AddonEnv):
         self.assertNotIn(("GET", "/dl/tf-demo_1.1_all.deb"), self.srv.requests[before:])
         self.assertEqual(self.status()[0].split("\t")[2], "pending")
 
+    def test_status_says_downloading_while_the_download_runs(self):
+        self.demo_tile()
+        self.publish("1.0")
+        self.assertEqual(self.run_cmd("install", "10-demo"), 0)
+        self.publish("1.0", "1.1")
+        seen = []
+        real = ad.download
+
+        def spy(*args, **kwargs):
+            seen.append(self.status())
+            return real(*args, **kwargs)
+
+        with mock.patch.object(ad, "download", spy):
+            self.assertEqual(self.run_cmd("check"), 0)
+        self.assertEqual(seen, [["10-demo\t1\tdownloading\t1.0\t1.1\t1\tDemo 1.1: downloading"]])
+        self.assertEqual(self.status()[0].split("\t")[2], "pending")
+
+    def test_a_download_of_a_dead_run_reads_as_interrupted(self):
+        self.demo_tile()
+        self.publish("1.0")
+        self.assertEqual(self.run_cmd("install", "10-demo"), 0)
+        ad.set_result("10-demo", "downloading", "Demo 1.1: downloading", version="1.1")
+        path = self.run_dir / "results" / "10-demo.json"
+        value = json.loads(path.read_text())
+        self.assertEqual(value["pid"], os.getpid())
+        self.assertEqual(self.run_cmd("status"), 0)
+        self.assertEqual(self.status()[0].split("\t")[2], "downloading")
+        value["pid"] = 2 ** 22 + 1  # above pid_max: no such process
+        path.write_text(json.dumps(value))
+        self.assertEqual(self.run_cmd("status"), 0)
+        self.assertEqual(self.status(),
+                         ["10-demo\t1\tfailed\t1.0\t-\t1\tDemo: download interrupted"])
+
+    def test_a_download_that_raises_does_not_stay_downloading(self):
+        self.demo_tile()
+        self.publish("1.0")
+        self.assertEqual(self.run_cmd("install", "10-demo"), 0)
+        self.publish("1.0", "1.1")
+        with mock.patch.object(ad, "download", side_effect=OSError("disk gone")):
+            self.assertEqual(self.run_cmd("check"), 75)
+        self.assertEqual(self.status(),
+                         ["10-demo\t1\tfailed\t1.0\t-\t1\tDemo: download interrupted"])
+
+    def test_settle_only_touches_downloads_of_this_run(self):
+        self.demo_tile()
+        self.publish("1.0")
+        self.assertEqual(self.run_cmd("install", "10-demo"), 0)
+        with mock.patch.object(ad.os, "getpid", return_value=os.getppid()):
+            ad.set_result("10-demo", "downloading", "Demo 1.1: downloading", version="1.1")
+        self.assertEqual(self.run_cmd("status"), 0)
+        self.assertEqual(self.status()[0].split("\t")[2], "downloading",
+                         "another live run's download stays")
+
+    def test_a_reused_pid_does_not_keep_a_download_alive(self):
+        self.demo_tile()
+        self.publish("1.0")
+        self.assertEqual(self.run_cmd("install", "10-demo"), 0)
+        ad.set_result("10-demo", "downloading", "Demo 1.1: downloading", version="1.1")
+        path = self.run_dir / "results" / "10-demo.json"
+        value = json.loads(path.read_text())
+        self.assertTrue(value["start"].isdigit())
+        value["start"] = "1"
+        path.write_text(json.dumps(value))
+        self.run_cmd("status")
+        self.assertEqual(self.status()[0].split("\t")[2], "failed")
+
+    def test_a_first_install_does_not_say_downloading_while_it_installs(self):
+        self.demo_tile()
+        self.publish("1.0")
+        self.tick("10-demo")
+        seen = []
+        real = ad._install_slot
+
+        def spy(*args, **kwargs):
+            seen.append(ad.get_result("10-demo")["state"])
+            return real(*args, **kwargs)
+
+        with mock.patch.object(ad, "_install_slot", spy):
+            self.assertEqual(self.run_cmd("check"), 0)
+        self.assertEqual(seen, [None])
+
+    def test_a_failed_check_exits_75_and_a_failed_install_1(self):
+        self.demo_tile()
+        self.publish("1.0")
+        self.assertEqual(self.run_cmd("install", "10-demo"), 0)
+        del self.srv.routes["/dl/"]
+        self.assertEqual(self.run_cmd("check"), 75)
+        self.assertEqual(self.run_cmd("update", "10-demo"), 1, "75 is for check only")
+
     def test_up_to_date(self):
         self.demo_tile()
         self.publish("1.0")
@@ -824,7 +914,7 @@ class TestStore(AddonEnv):
         self.run_cmd("install", "10-demo")
         before = (self.addon_dir() / "current.deb").read_bytes()
         self.srv.routes["/dl/"] = Route(500, body=b"down")
-        self.assertEqual(self.run_cmd("check"), 1)
+        self.assertEqual(self.run_cmd("check"), 75)
         self.assertEqual(self.files(), ["current.deb", "current.meta"])
         self.assertEqual((self.addon_dir() / "current.deb").read_bytes(), before)
         self.assertEqual(self.status(), [
@@ -863,7 +953,7 @@ class TestStore(AddonEnv):
         esp = str(self.esp)
         with mock.patch.object(ad, "free_bytes", lambda path: 10 * 1024 * 1024
                                if str(path).startswith(esp) else 1 << 40):
-            self.assertEqual(self.run_cmd("check"), 1)
+            self.assertEqual(self.run_cmd("check"), 75)
         self.assertEqual(self.files(), ["current.deb", "current.meta"])
         self.assertEqual(self.meta("current")["version"], "1.0")
         self.assertEqual(self.status(), [
@@ -883,7 +973,7 @@ class TestStore(AddonEnv):
             f.truncate(50 * mib)
         self.assertEqual(ad.store_reserve(), ad.MIN_FREE_BYTES + 50 * mib)
         with mock.patch.object(ad, "free_bytes", free):
-            self.assertEqual(self.run_cmd("check"), 1)
+            self.assertEqual(self.run_cmd("check"), 75)
         self.assertEqual(self.files(), [])
         self.assertIn("Demo: download failed: not enough space on the boot stick",
                       self.log_lines())
@@ -1412,7 +1502,7 @@ class TestAutomaticHttps(AddonEnv):
         self.tick("40-x")
         opener = FakeRedirectOpener({url: hop})
         with mock.patch.object(ad, "_opener", opener):
-            self.assertEqual(self.run_cmd("check"), 1)
+            self.assertEqual(self.run_cmd("check"), 75)
         self.assertEqual(opener.asked, [url], "the http hop is never requested")
         self.assertTrue(any(hop in l for l in self.log_lines()), self.log_lines())
         self.assertEqual(self.files("40-x"), [])

@@ -889,6 +889,11 @@ class TestExamineMounted(unittest.TestCase):
         d = self.mounted_sdb({"tl/version": b"4.4.0\n", "tl.new/version": b"4.5.0\n"})
         self.assertEqual(d.version, "4.5.0")
 
+    def test_a_tl_new_without_version_falls_back_to_tl(self):
+        # A download cut by a power loss leaves a tl.new/ without the file.
+        d = self.mounted_sdb({"tl/version": b"4.4.0\n", "tl.new/vmlinuz": b"part"})
+        self.assertEqual(d.version, "4.4.0")
+
     def test_drives_without_version_file_is_null(self):
         d = self.mounted_sdb({})
         self.assertIsNone(d.version)

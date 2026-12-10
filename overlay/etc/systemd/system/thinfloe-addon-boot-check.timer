@@ -1,10 +1,15 @@
 [Unit]
-Description=Check the ticked ThinFloe add-ons one minute after boot
+Description=Check the ticked ThinFloe add-ons right after boot
 
+# Fires at once; the service waits for network-online.target itself, so the
+# check runs as soon as the network is up, while the session starts, and an
+# update shows in the menu before the user starts a client. A timer, not a
+# WantedBy=multi-user.target on the service: a wanted oneshot would hold up
+# multi-user.target until the network is up and the check is done.
 # Without a random delay: on netboot this check is what installs the
 # ticked add-ons. The daily check is thinfloe-addon-check.timer.
 [Timer]
-OnBootSec=1min
+OnBootSec=1s
 Unit=thinfloe-addon-check.service
 
 [Install]

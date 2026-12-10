@@ -349,6 +349,12 @@ tf_hold() {
 sudo -n "${TF_PLYMOUTH_STEP:-/usr/libexec/thinfloe/plymouth-step}" quit-retain \
     >/dev/null 2>&1 || true
 
+# An add-on run the menu stopped at the last logout may have died in a
+# download; its status line still says downloading. thinfloe-addon status
+# rewrites the file and reads a download of a run that is gone as
+# interrupted, before the menu reads it. Only reads and one short lock.
+timeout 10 sudo -n "${TF_ADDON:-/usr/bin/thinfloe-addon}" status >/dev/null 2>&1 || true
+
 # A kanshi the sessionrc started by hand is left alone: two would fight.
 # Scans /proc rather than calling pgrep: procps is not guaranteed. Only a
 # kanshi of this user counts: the effective UID on the Uid: line of its

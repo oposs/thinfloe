@@ -1212,9 +1212,8 @@ fn planned(mode: Mode, verify: bool, copy_home: bool, boot_stick: bool) -> Vec<S
             if boot_stick {
                 v.push(("save", "Saving the home directory"));
             }
-            v.push(("download", "Downloading the new release"));
-            v.push(("check", "Checking the files"));
-            v.push(("switch", "Copying the new release to the stick"));
+            v.push(("download", "Downloading the new release to the stick"));
+            v.push(("switch", "Switching to the new release"));
         }
     }
     v.into_iter()
@@ -1599,7 +1598,7 @@ mod tests {
         let mut ids = Vec::new();
         ids.extend(planned(Mode::Fresh, true, true, false));
         ids.extend(planned(Mode::Upgrade, true, true, true));
-        assert_eq!(ids.len(), 9);
+        assert_eq!(ids.len(), 8);
         for s in ids {
             let needle = format!("progress.step(\"{}\", ", s.id);
             assert!(tool.contains(&needle), "{needle}");
@@ -1615,16 +1614,14 @@ mod tests {
             ["write", "verify", "stamp", "home", "save"]
         );
         assert_eq!(ids(Mode::Fresh, false, false, false), ["write", "stamp", "save"]);
-        assert_eq!(
-            ids(Mode::Upgrade, true, true, true),
-            ["save", "download", "check", "switch"]
-        );
-        assert_eq!(ids(Mode::Upgrade, true, true, false), ["download", "check", "switch"]);
+        assert_eq!(ids(Mode::Upgrade, true, true, true), ["save", "download", "switch"]);
+        assert_eq!(ids(Mode::Upgrade, true, true, false), ["download", "switch"]);
         let fresh = planned(Mode::Fresh, true, true, false);
         assert_eq!(fresh[0].label, "Downloading and writing");
         assert_eq!(fresh[4].label, "Saving this machine's home");
         let upgrade = planned(Mode::Upgrade, true, true, false);
-        assert_eq!(upgrade[2].label, "Copying the new release to the stick");
+        assert_eq!(upgrade[0].label, "Downloading the new release to the stick");
+        assert_eq!(upgrade[1].label, "Switching to the new release");
         assert_eq!(
             planned(Mode::Upgrade, true, true, true)[0].label,
             "Saving the home directory"
@@ -1956,15 +1953,13 @@ mod tests {
         let (mut u, t) = running_upgrade(boot("/dev/sda", "sn-BOOT:1:1"));
         assert_eq!(
             u.steps.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-            ["save", "download", "check", "switch"]
+            ["save", "download", "switch"]
         );
         for m in [
             step("save"),
             done("save"),
             step("download"),
             done("download"),
-            step("check"),
-            done("check"),
             step("switch"),
         ] {
             u.message(m, t);
