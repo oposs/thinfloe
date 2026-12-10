@@ -23,6 +23,23 @@ This note covers `thinfloe-upgrade`: the home copy and size check of a fresh ins
   the drive is smaller: `dd` onto such a stick failed partway and left it
   unbootable. When the size cannot be learned (no range support, a stream
   compressed from a pipe) it warns and goes on.
+- An upgrade of a ThinFloe stick first asks the release server for the
+  size (`Content-Length`) of `vmlinuz`, `initrd.img` and `ramroot.sqsh` and
+  looks up their SHA-256. A file without a size, or a pinned release without
+  a checksum for one, stops it before the stick changes. The space check
+  needs the three sizes plus 10 %, a `next.*` beside each add-on's
+  `current.*` and the size of `home.tar.gz`; free space, a stale `tl.new/`
+  and `tl.old/` count as room. When free space and a stale `tl.new/` alone
+  are enough, `tl.old/` stays until the new release is complete and goes in
+  the `switch` step; otherwise it is removed before the download. curl
+  writes each file straight into `tl.new/` on the stick, with no copy in
+  RAM, so the upgrade takes about as long as the download. Each file is
+  flushed every 32 MiB, and one bar counts the flushed bytes of all three. A
+  file whose length differs from its `Content-Length`, or whose SHA-256
+  differs, fails as damaged. A failure or a cancel during the download
+  removes `tl.new/`; `tl/` and a kept `tl.old/` are not touched. The steps
+  are `save` (boot stick only), `download` and `switch`; the switch (the
+  boot label, or the rotation on another stick) ignores SIGTERM.
 
 - `thinfloe-upgrade drives [--all] [--source URL] [--no-size]` and `write --device DEV
   --mode fresh|upgrade --expect-id ID [--source URL] [--copy-home] [--verify]

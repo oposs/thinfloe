@@ -342,6 +342,21 @@ class BatchUpgradeFixture(unittest.TestCase):
                 digest = "0" * 64
             (self.srv / (f + ".sha256")).write_text(f"{digest}  {f}\n")
 
+    def sizes(self):
+        return {f: (self.srv / f).stat().st_size for f in ui.FIRMWARE_FILES}
+
+    def fake_sizes(self, sizes):
+        """_content_length answering from sizes (name -> bytes, None: unknown)."""
+        return mock.patch.object(
+            ui, "_content_length",
+            side_effect=lambda url: sizes.get(url.rsplit("/", 1)[-1]))
+
+    def files(self, root=None):
+        """What release_files gives for the files in root, without checksums."""
+        root = Path(root or self.srv)
+        return [ui.ReleaseFile(f, (root / f).stat().st_size, None)
+                for f in ui.FIRMWARE_FILES]
+
     def run_upgrade(self):
         import types
         args = types.SimpleNamespace(source=self.url)
@@ -364,6 +379,10 @@ class BatchUpgradeFixture(unittest.TestCase):
         self.assertFalse((self.esp / "tl.new").exists())
         for f in ui.FIRMWARE_FILES:
             self.assertEqual((self.esp / "tl" / f).read_text(), "old " + f)
+
+    def assertStreamFailed(self):
+        """A failure or cancel during the download: tl.new/ is gone again."""
+        self.assertStickUntouched()
 
 
 

@@ -546,7 +546,7 @@ class TestSourceCheck(BatchRefusalsFixture):
             ui.image_size(url)
             ui._content_length(url)
             ui.expected_download_sha256("file://" + t, "f")
-            ui.download_file(url, str(Path(t) / "g"))
+            ui._stream_file(url, str(Path(t) / "g"), 1, None, lambda n: None)
         curls = [a for a in argvs if a[0] == "curl"]
         # expected_download_sha256 asks for SHA256SUMS, then for f.sha256.
         self.assertEqual(len(curls), 5)

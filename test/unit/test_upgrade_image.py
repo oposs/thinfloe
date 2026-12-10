@@ -982,17 +982,16 @@ class TestHomeCopyQuestion(unittest.TestCase):
 
     def test_the_ab_upgrade_never_asks(self):
         with tempfile.TemporaryDirectory() as tmp:
-            fw = os.path.join(tmp, "firmware")
-            os.mkdir(fw)
-            for f in ui.FIRMWARE_FILES:
-                Path(fw, f).write_text("new")
             with mock.patch("builtins.input",
                             side_effect=AssertionError("asked a question")), \
                  mock.patch.object(ui.os.path, "ismount", return_value=True), \
-                 mock.patch.object(ui, "download_firmware", return_value=fw), \
+                 mock.patch.object(ui, "BOOT_EFI_MOUNT", tmp), \
+                 mock.patch.object(ui, "release_files",
+                                   return_value=[ui.ReleaseFile(f, 3, None)
+                                                 for f in ui.FIRMWARE_FILES]), \
                  mock.patch.object(ui, "free_bytes", return_value=1 << 30), \
                  mock.patch.object(ui, "run_cmd"), \
-                 mock.patch.object(ui, "copy_firmware"), \
+                 mock.patch.object(ui, "_stream_file"), \
                  mock.patch.object(ui, "copy_home_to_drive") as copy, \
                  contextlib.redirect_stdout(io.StringIO()):
                 ui.do_ab_upgrade(_drive(is_boot=True), "http://x")
@@ -1368,12 +1367,13 @@ class TestAbUpgradeBootDefault(unittest.TestCase):
         (self.esp / "tl").mkdir()
         for c in (self.esp / "syslinux.cfg", self.esp / "efi" / "boot" / "syslinux.cfg"):
             c.write_text(OLD_SYSLINUX_CFG)
-        fw = Path(tempfile.mkdtemp(prefix="thinfloe-fw-"))
-        self.addCleanup(shutil.rmtree, fw, ignore_errors=True)
+        # The release server: file:// URLs, which curl serves with a size.
+        self.srv = Path(tempfile.mkdtemp(prefix="thinfloe-srv-"))
+        self.addCleanup(shutil.rmtree, self.srv, ignore_errors=True)
         for f in ui.FIRMWARE_FILES:
-            (fw / f).write_text("new")
+            (self.srv / f).write_text("new")
+        self.url = "file://" + str(self.srv)
         patches = [
-            mock.patch.object(ui, "download_firmware", return_value=str(fw)),
             mock.patch.object(ui, "expected_download_sha256", return_value=None),
             mock.patch.object(ui, "BOOT_EFI_MOUNT", str(self.esp)),
             mock.patch.object(ui.os.path, "ismount", return_value=True),
@@ -1392,7 +1392,7 @@ class TestAbUpgradeBootDefault(unittest.TestCase):
 
     def test_the_boot_drive_boots_tl_new_next(self):
         with contextlib.redirect_stdout(io.StringIO()):
-            ui.do_ab_upgrade(self.drive(True), "http://example.invalid")
+            ui.do_ab_upgrade(self.drive(True), self.url)
         self.assertTrue((self.esp / "tl.new" / "ramroot.sqsh").is_file())
         self.assertEqual(self.defaults(), ["DEFAULT new", "DEFAULT new"])
 
@@ -1406,35 +1406,34 @@ class TestAbUpgradeBootDefault(unittest.TestCase):
             if cmd[0] in ("mount", "umount"):
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             return run(cmd, *a, **kw)
-        work = Path(tempfile.mkdtemp(prefix="thinfloe-work-"))
-        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
         with mock.patch.object(ui, "run_cmd", side_effect=fake_run), \
-             mock.patch.object(ui.tempfile, "mkdtemp", side_effect=[str(self.esp), str(work)]), \
+             mock.patch.object(ui.tempfile, "mkdtemp", side_effect=[str(self.esp)]), \
              mock.patch.object(ui.shutil, "rmtree"), \
              contextlib.redirect_stdout(io.StringIO()):
-            ui.do_ab_upgrade(self.drive(False), "http://example.invalid")
+            ui.do_ab_upgrade(self.drive(False), self.url)
         self.assertTrue((self.esp / "tl" / "ramroot.sqsh").is_file())
         self.assertFalse((self.esp / "tl.new").exists())
         self.assertEqual(self.defaults(), ["DEFAULT current", "DEFAULT current"])
 
 
 class TestAbUpgradeCopyProgress(TestAbUpgradeBootDefault):
-    """The copy to the stick is the long part of an upgrade on a fast
-    network: it reports flushed bytes, as the fresh write does."""
+    """The download goes straight to the stick: it reports flushed bytes,
+    as the fresh write does, one bar for all files."""
 
-    def test_the_copy_reports_progress_up_to_the_total(self):
-        fw = Path(ui.download_firmware(None, None, None))
+    def test_the_download_reports_progress_up_to_the_total(self):
+        fw = self.srv
         sizes = {"vmlinuz": 5000, "initrd.img": 7000, "ramroot.sqsh": 20000}
         for name, size in sizes.items():
             (fw / name).write_bytes(bytes(range(256)) * (size // 256) + b"x" * (size % 256))
         out = io.StringIO()
         with mock.patch.object(ui, "SYNC_EVERY", 4096), \
-             mock.patch.object(ui, "WRITE_BLOCK", 1024):
-            ui.do_ab_upgrade(self.drive(True), "http://example.invalid",
+             mock.patch.object(ui, "WRITE_BLOCK", 1024), \
+             contextlib.redirect_stdout(io.StringIO()):
+            ui.do_ab_upgrade(self.drive(True), self.url,
                              ui.Progress(out, True, 0))
         lines = out.getvalue().splitlines()
-        start = lines.index("@step switch Copying the new release to the stick")
-        end = lines.index("@done switch")
+        start = lines.index("@step download Downloading the new release to the stick")
+        end = lines.index("@done download")
         done = [l.split()[1:] for l in lines[start:end] if l.startswith("@progress")]
         total = str(sum(sizes.values()))
         self.assertGreater(len(done), 3, lines)
@@ -1446,8 +1445,8 @@ class TestAbUpgradeCopyProgress(TestAbUpgradeBootDefault):
                              (fw / name).read_bytes())
 
 
-    def test_a_hung_up_terminal_does_not_stop_the_copy(self):
-        # Over SSH the copy now prints a line every SYNC_EVERY bytes; a
+    def test_a_hung_up_terminal_does_not_stop_the_download(self):
+        # Over SSH the download prints a line every SYNC_EVERY bytes; a
         # dropped connection makes the tty write fail with EIO, which is
         # not a stick error.
         class HungUp:
@@ -1459,35 +1458,46 @@ class TestAbUpgradeCopyProgress(TestAbUpgradeBootDefault):
 
             def fileno(self):
                 raise OSError(errno.EBADF, "gone")
-        fw = Path(ui.download_firmware(None, None, None))
-        (fw / "ramroot.sqsh").write_bytes(b"r" * 20000)
+        (self.srv / "ramroot.sqsh").write_bytes(b"r" * 20000)
         with mock.patch.object(ui, "SYNC_EVERY", 4096), \
              mock.patch.object(ui, "WRITE_BLOCK", 1024), \
              contextlib.redirect_stdout(io.StringIO()):
-            ui.do_ab_upgrade(self.drive(True), "http://example.invalid",
+            ui.do_ab_upgrade(self.drive(True), self.url,
                              ui.Progress(HungUp(), False, 0))
         self.assertEqual((self.esp / "tl.new" / "ramroot.sqsh").read_bytes(), b"r" * 20000)
         self.assertEqual(self.defaults(), ["DEFAULT new", "DEFAULT new"])
 
 
 class TestAbUpgradeSpace(TestAbUpgradeBootDefault):
-    """A stick holds at most two releases: tl.old goes before tl.new is staged."""
+    """A stick holds at most two releases: tl.old goes before tl.new is
+    staged, unless the stick has room for both; then it goes after."""
 
-    def test_the_boot_drive_drops_tl_old_before_staging(self):
-        (self.esp / "tl.old").mkdir()
-        (self.esp / "tl.old" / "ramroot.sqsh").write_text("older")
+    def watch_tl_old(self):
         seen = []
-        copy = ui._copy_one
+        stream = ui._stream_file
         def spy(*a, **kw):
             seen.append((self.esp / "tl.old").exists())
-            return copy(*a, **kw)
-        with mock.patch.object(ui, "_copy_one", side_effect=spy), \
+            return stream(*a, **kw)
+        with mock.patch.object(ui, "_stream_file", side_effect=spy), \
              contextlib.redirect_stdout(io.StringIO()):
-            ui.do_ab_upgrade(self.drive(True), "http://example.invalid")
-        self.assertTrue(seen)
-        self.assertNotIn(True, seen)
+            ui.do_ab_upgrade(self.drive(True), self.url)
+        self.assertEqual(len(seen), len(ui.FIRMWARE_FILES))
+        self.assertFalse((self.esp / "tl.old").exists())
         self.assertTrue((self.esp / "tl").is_dir())
         self.assertTrue((self.esp / "tl.new" / "ramroot.sqsh").is_file())
+        return seen
+
+    def test_without_room_for_both_the_boot_drive_drops_tl_old_first(self):
+        (self.esp / "tl.old").mkdir()
+        (self.esp / "tl.old" / "ramroot.sqsh").write_text("older")
+        with mock.patch.object(ui, "free_bytes", return_value=0):
+            self.assertEqual(self.watch_tl_old(), [False] * len(ui.FIRMWARE_FILES))
+
+    def test_with_room_for_both_tl_old_stays_until_the_switch(self):
+        (self.esp / "tl.old").mkdir()
+        (self.esp / "tl.old" / "ramroot.sqsh").write_text("older")
+        with mock.patch.object(ui, "free_bytes", return_value=1 << 30):
+            self.assertEqual(self.watch_tl_old(), [True] * len(ui.FIRMWARE_FILES))
 
     def test_too_little_space_stops_before_any_change(self):
         # An empty tl.old frees nothing.
@@ -1496,7 +1506,7 @@ class TestAbUpgradeSpace(TestAbUpgradeBootDefault):
              contextlib.redirect_stdout(io.StringIO()), \
              contextlib.redirect_stderr(io.StringIO()) as err, \
              self.assertRaises(SystemExit):
-            ui.do_ab_upgrade(self.drive(True), "http://example.invalid")
+            ui.do_ab_upgrade(self.drive(True), self.url)
         self.assertTrue((self.esp / "tl.old").is_dir())
         self.assertFalse((self.esp / "tl.new").exists())
         self.assertEqual(self.defaults(), ["DEFAULT current", "DEFAULT current"])
@@ -1510,7 +1520,7 @@ class TestAbUpgradeSpace(TestAbUpgradeBootDefault):
             (self.esp / "tl.old" / f).write_bytes(b"x" * 4096)
         with mock.patch.object(ui, "free_bytes", return_value=0), \
              contextlib.redirect_stdout(io.StringIO()):
-            ui.do_ab_upgrade(self.drive(True), "http://example.invalid")
+            ui.do_ab_upgrade(self.drive(True), self.url)
         self.assertTrue((self.esp / "tl.new" / "ramroot.sqsh").is_file())
 
     def test_space_check_counts_addon_copies(self):
@@ -1520,7 +1530,7 @@ class TestAbUpgradeSpace(TestAbUpgradeBootDefault):
         addon.mkdir(parents=True)
         with mock.patch.object(ui, "free_bytes", return_value=100), \
              contextlib.redirect_stdout(io.StringIO()):
-            ui.do_ab_upgrade(self.drive(True), "http://example.invalid")
+            ui.do_ab_upgrade(self.drive(True), self.url)
         shutil.rmtree(self.esp / "tl.new")
         (addon / "current.deb").write_bytes(b"x" * 1000)
         (addon / "current.meta").write_text("version=1\n")
@@ -1528,14 +1538,14 @@ class TestAbUpgradeSpace(TestAbUpgradeBootDefault):
              contextlib.redirect_stdout(io.StringIO()), \
              contextlib.redirect_stderr(io.StringIO()) as err, \
              self.assertRaises(SystemExit):
-            ui.do_ab_upgrade(self.drive(True), "http://example.invalid")
+            ui.do_ab_upgrade(self.drive(True), self.url)
         self.assertIn("space", err.getvalue())
         self.assertFalse((self.esp / "tl.new").exists())
 
     def test_the_staged_message_names_the_current_entry(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            ui.do_ab_upgrade(self.drive(True), "http://example.invalid")
+            ui.do_ab_upgrade(self.drive(True), self.url)
         self.assertIn("'current'", out.getvalue())
         self.assertNotIn("'previous'", out.getvalue())
 
@@ -1547,43 +1557,48 @@ class TestAbUpgradePinned(TestAbUpgradeBootDefault):
     def setUp(self):
         super().setUp()
         self.pinned = ui.RELEASE_DOWNLOAD + "/v4.3.0"
-        self.fw = Path(tempfile.mkdtemp(prefix="thinfloe-fw-"))
-        self.addCleanup(shutil.rmtree, self.fw, ignore_errors=True)
+        self.fw = self.srv
         for f in ui.FIRMWARE_FILES:
             (self.fw / f).write_text("new " + f)
         self.cfg_before = [c.read_bytes() for c in (
             self.esp / "syslinux.cfg", self.esp / "efi" / "boot" / "syslinux.cfg")]
-
-    def download(self, base_url, work_dir, progress):
-        self.bases.append(base_url)
-        return str(self.fw)
+        self.bases = []
+        # The pinned tag's URLs are answered from self.fw.
+        real_size, real_stream = ui._content_length, ui._stream_file
+        def size(url):
+            self.bases.append(("size", url.rsplit("/", 1)[0]))
+            return real_size(self.url + "/" + url.rsplit("/", 1)[1])
+        def stream(url, *a, **kw):
+            self.bases.append(("stream", url.rsplit("/", 1)[0]))
+            return real_stream(self.url + "/" + url.rsplit("/", 1)[1], *a, **kw)
+        for p in (mock.patch.object(ui, "_content_length", side_effect=size),
+                  mock.patch.object(ui, "_stream_file", side_effect=stream)):
+            p.start()
+            self.addCleanup(p.stop)
 
     def lookup(self, base_url, name):
-        self.bases.append(base_url)
+        self.bases.append(("sum", base_url))
         return hashlib.sha256((self.fw / name).read_bytes()).hexdigest()
 
     def test_required_checksum_missing_fails_before_write(self):
-        self.bases = []
         progress = ui.Progress(io.StringIO(), True, 0)
-        with mock.patch.object(ui, "download_firmware", side_effect=self.download), \
-             mock.patch.object(ui, "expected_download_sha256", return_value=None), \
+        with mock.patch.object(ui, "expected_download_sha256", return_value=None), \
              contextlib.redirect_stdout(io.StringIO()), \
              contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(ui.WriteFailed) as cm:
                 ui.do_ab_upgrade(self.drive(True), self.pinned, progress)
         self.assertEqual(cm.exception.reason,
                          "the release has no checksum for vmlinuz")
+        self.assertNotIn("stream", [kind for kind, _ in self.bases])
         self.assertFalse((self.esp / "tl.new").exists())
         self.assertEqual([c.read_bytes() for c in (
             self.esp / "syslinux.cfg", self.esp / "efi" / "boot" / "syslinux.cfg")],
             self.cfg_before)
 
     def test_write_uses_pinned_tag_for_every_file(self):
-        self.bases = []
         drive = self.drive(True)
         out = io.StringIO()
-        with mock.patch.object(ui, "download_firmware", side_effect=self.download), \
-             mock.patch.object(ui, "expected_download_sha256", side_effect=self.lookup), \
+        with mock.patch.object(ui, "expected_download_sha256", side_effect=self.lookup), \
              mock.patch.object(ui, "_fetch_version", return_value=("4.3.0", "")) as fv, \
              mock.patch.object(ui, "ensure_root"), \
              mock.patch.object(ui, "enumerate_drives", return_value=[drive]), \
@@ -1596,8 +1611,12 @@ class TestAbUpgradePinned(TestAbUpgradeBootDefault):
                                 "--expect-id", ui.drive_identity(drive)])
         self.assertEqual(rc, 0, out.getvalue())
         fv.assert_called_once_with(ui.DEFAULT_URL)
-        # One download and one checksum lookup per firmware file.
-        self.assertEqual(self.bases, [self.pinned] * (1 + len(ui.FIRMWARE_FILES)))
+        # Per firmware file one size, one checksum lookup and one download,
+        # every one from the pinned tag; all sizes and sums before a download.
+        n = len(ui.FIRMWARE_FILES)
+        self.assertEqual([kind for kind, _ in self.bases],
+                         ["size", "sum"] * n + ["stream"] * n)
+        self.assertEqual({base for _, base in self.bases}, {self.pinned})
         for f in ui.FIRMWARE_FILES:
             self.assertEqual((self.esp / "tl.new" / f).read_text(), "new " + f)
 

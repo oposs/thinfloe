@@ -466,7 +466,7 @@ def _do_cleanup() -> None:
                 # its umount attempted already. If that failed (busy), the
                 # directory IS the stick: rmtree would delete its tl/, tl.old/
                 # and home.tar.gz. Leave it. rmtree is only right for scratch
-                # dirs (work_dir) the script filled itself, never a mount point.
+                # dirs the script filled itself, never a mount point.
                 if _is_or_holds_mount(path):
                     print(f"WARNING: {path} is still mounted - leaving it "
                           f"untouched", file=sys.stderr)
@@ -1166,72 +1166,6 @@ def pinned_version(base_url: str) -> Optional[str]:
     return version if re.fullmatch(VERSION_RE, version) else None
 
 
-def download_file(url: str, dest: str, on_bytes=None) -> None:
-    """Download url into dest; raises WriteFailed with curl's last line.
-
-    Read through a pipe so the caller sees every block (progress, and a
-    cancel arrives between reads). A stalled connection ends after 60 s.
-    """
-    name = os.path.basename(url)
-    err = tempfile.TemporaryFile()
-    try:
-        curl = subprocess.Popen(
-            ["curl", "-fsSL", "--speed-limit", "1", "--speed-time", "60", "--", url],
-            stdout=subprocess.PIPE, stderr=err, **SPAWN)
-    except OSError as e:
-        err.close()
-        raise WriteFailed(f"could not start curl: {e}")
-    try:
-        with open(dest, "wb") as out:
-            while True:
-                block = curl.stdout.read(WRITE_BLOCK)
-                if not block:
-                    break
-                out.write(block)
-                if on_bytes is not None:
-                    on_bytes(len(block))
-            out.flush()
-            os.fsync(out.fileno())
-        if curl.wait() != 0:
-            raise WriteFailed(f"downloading {name} failed{_last_line(err)}")
-    except OSError as e:
-        raise WriteFailed(f"could not store {name}: {e}")
-    finally:
-        if curl.poll() is None:
-            curl.kill()
-        curl.wait()
-        curl.stdout.close()
-        err.close()
-
-
-def download_firmware(base_url: str, work_dir: str, progress: Progress) -> str:
-    """Download the firmware files; returns the directory holding them.
-
-    One progress bar covers all files; its total is the sum of their
-    Content-Length, unknown if any is missing. Raises WriteFailed.
-    """
-    log(f"Downloading firmware from {base_url}...")
-    firmware_dir = os.path.join(work_dir, "firmware")
-    os.makedirs(firmware_dir, exist_ok=True)
-
-    sizes = [_content_length(f"{base_url}/{n}") for n in FIRMWARE_FILES]
-    total = None if any(x is None for x in sizes) else sum(sizes)
-    done = [0]
-
-    def on_bytes(n: int) -> None:
-        done[0] += n
-        progress.progress(done[0], total)
-
-    progress.progress(0, total)
-    for filename in FIRMWARE_FILES:
-        download_file(f"{base_url}/{filename}",
-                      os.path.join(firmware_dir, filename), on_bytes)
-    if total is not None:
-        progress.progress(total, total)
-    log("Firmware downloaded successfully")
-    return firmware_dir
-
-
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 
@@ -1796,14 +1730,6 @@ def addon_copy_bytes(efi_mount: str) -> int:
     return total
 
 
-def _file_sha256(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(WRITE_BLOCK), b""):
-            h.update(block)
-    return h.hexdigest()
-
-
 @contextlib.contextmanager
 def _uninterruptible():
     """Ignore SIGTERM, SIGINT and SIGHUP: the switch is never cut halfway."""
@@ -1888,61 +1814,146 @@ def _boot_lock(drive: DriveInfo, note: str = "Nothing was changed."):
     return contextlib.nullcontext()
 
 
-def _copy_one(src: str, dest: str, on_flushed) -> None:
-    """Copy src to dest; on_flushed(n) after every n bytes are on the disk.
+def _stream_file(url: str, dest: str, size: int, expected: Optional[str],
+                 on_flushed) -> None:
+    """curl url straight into dest; on_flushed(n) after n more bytes are on
+    the disk.
 
-    As the fresh write, the file is flushed every SYNC_EVERY bytes and only
+    As the fresh write, dest is flushed every SYNC_EVERY bytes and only
     flushed bytes are counted, so a bar shows what is on the stick, not in
-    the page cache. Raises OSError.
+    the page cache. The SHA-256 is taken on the way. A stalled connection
+    ends after 60 s; a server sending more than size bytes is cut off.
+    Raises WriteFailed for a failed or damaged download, OSError for the
+    stick. dest is left as it is; the caller removes it.
     """
-    with open(src, "rb") as f:
-        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    name = os.path.basename(dest)
+    digest = hashlib.sha256()
+    got = 0
+    curl = fd = None
+    # A file, not a pipe: a full stderr pipe would block curl.
+    err = tempfile.TemporaryFile()
+    try:
         try:
-            pending = 0
-            for block in iter(lambda: f.read(WRITE_BLOCK), b""):
-                view = memoryview(block)
-                while view:
-                    view = view[os.write(fd, view):]
-                pending += len(block)
-                if pending >= SYNC_EVERY:
-                    os.fdatasync(fd)
-                    on_flushed(pending)
-                    pending = 0
-            os.fdatasync(fd)
-            on_flushed(pending)
-        finally:
+            curl = subprocess.Popen(
+                ["curl", "-fsSL", "--speed-limit", "1", "--speed-time", "60",
+                 "--", url],
+                stdout=subprocess.PIPE, stderr=err, **SPAWN)
+        except OSError as e:
+            raise WriteFailed(f"could not start curl: {e}")
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o644)
+        pending = 0
+        while got <= size:
+            block = curl.stdout.read(WRITE_BLOCK)
+            if not block:
+                break
+            digest.update(block)
+            view = memoryview(block)
+            while view:
+                view = view[os.write(fd, view):]
+            got += len(block)
+            pending += len(block)
+            if pending >= SYNC_EVERY:
+                os.fdatasync(fd)
+                on_flushed(pending)
+                pending = 0
+        os.fdatasync(fd)
+        on_flushed(pending)
+        if got > size:
+            curl.kill()  # more than announced: the rest is not wanted
+        elif curl.wait() != 0:
+            raise WriteFailed(f"downloading {name} failed{_last_line(err)}")
+        if got != size or (expected is not None and digest.hexdigest() != expected):
+            raise WriteFailed(f"the download of {name} was damaged; try again")
+    finally:
+        if curl is not None:
+            if curl.poll() is None:
+                curl.kill()
+            curl.wait()
+            curl.stdout.close()
+        if fd is not None:
             os.close(fd)
+        err.close()
 
 
-def copy_firmware(firmware_dir: str, dest_dir: str, progress: Progress) -> None:
-    """Copy the firmware files into dest_dir; one bar covers all of them.
+@dataclass
+class ReleaseFile:
+    name: str
+    size: int  # Content-Length announced by the release server
+    sha256: Optional[str]  # None: no checksum to compare with
 
-    Raises OSError, which _switch_release turns into a removed tl.new/.
+
+def _stage_release(drive: DriveInfo, efi_mount: str, base_url: str,
+                   files: List[ReleaseFile], progress: Progress,
+                   version: Optional[str], keep_old: bool) -> None:
+    """Download the release straight into tl.new/; tl/ is not touched.
+
+    Any failure or cancel while tl.new/ fills removes it and propagates;
+    DEFAULT is on current then (a stale DEFAULT new was put back first), so
+    the stick starts tl/ as before.
     """
-    sources = [os.path.join(firmware_dir, f) for f in FIRMWARE_FILES]
-    total = sum(os.path.getsize(src) for src in sources)
+    tl_old_path = os.path.join(efi_mount, "tl.old")
+    tl_new_path = os.path.join(efi_mount, "tl.new")
+    with _boot_lock(drive), _uninterruptible():
+        if os.path.exists(tl_new_path):
+            # An upgrade is still staged: a copy may say DEFAULT new.
+            # Removing tl.new/ under it and then failing (or losing
+            # power) would leave a stick whose default entry is gone, and
+            # syslinux stops at its prompt.
+            if not _restore_default_current(efi_mount):
+                raise WriteFailed(
+                    "the stick still boots a staged upgrade and its boot "
+                    "entry could not be set back; nothing was removed")
+        # Without room for both, tl.old goes first: with it in place the
+        # stick needed room for three releases (775 MB each does not fit
+        # 2000 MB). Else it stays until tl.new/ is complete.
+        if os.path.exists(tl_old_path) and not keep_old:
+            run_cmd(["rm", "-rf", tl_old_path])
+        if os.path.exists(tl_new_path):
+            run_cmd(["rm", "-rf", tl_new_path])
+        run_cmd(["mkdir", "-p", tl_new_path])
+    if drive.is_boot:
+        log("Downloading the release to tl.new/ (will activate on reboot)...")
+    else:
+        log("Downloading the release to tl.new/ (then tl -> tl.old, tl.new -> tl)...")
+    total = sum(f.size for f in files)
     done = [0]
 
     def on_flushed(n: int) -> None:
         done[0] += n
         progress.progress(done[0], total)
 
-    progress.progress(0, total)
-    for src in sources:
-        _copy_one(src, os.path.join(dest_dir, os.path.basename(src)), on_flushed)
+    try:
+        # Not uninterruptible: a cancel must work during the long part, and
+        # it costs nothing but tl.new/. No esp.lock either: a save waits
+        # only 30 s for it.
+        progress.progress(0, total)
+        for f in files:
+            _stream_file(f"{base_url}/{f.name}", os.path.join(tl_new_path, f.name),
+                         f.size, f.sha256, on_flushed)
+        if version:
+            # The release on the stick, for the Upgrade screen's notes.
+            _write_replace(os.path.join(tl_new_path, STICK_VERSION_NAME),
+                           version + "\n")
+        run_cmd(["sync"])  # the directory entries
+    except BaseException:
+        shutil.rmtree(tl_new_path, ignore_errors=True)
+        raise
 
 
-def _switch_release(drive: DriveInfo, efi_mount: str, firmware_dir: str,
-                    progress: Progress = None, version: Optional[str] = None) -> None:
-    """Replace the stick's release; the boot label is the last write.
+def _switch_release(drive: DriveInfo, efi_mount: str, base_url: str,
+                    files: List[ReleaseFile], progress: Progress = None,
+                    version: Optional[str] = None, keep_old: bool = False) -> None:
+    """Download the release into tl.new/, then switch to it; the boot label
+    is the last write.
 
     Whatever fails, tl/ stays whole and DEFAULT keeps pointing at something
     that boots. On the boot stick esp.lock is held for the removal of tl.old/
     and tl.new/ and again for the boot label and the final sync, not for the
-    copy: a save waits only 30 s for the lock and then goes on without it, and
-    an add-on store write waits with no limit, so holding it over a copy of
-    several minutes would help neither. The waits are outside
-    _uninterruptible, so a cancel works while waiting.
+    download: a save waits only 30 s for the lock and then goes on without
+    it, and an add-on store write waits with no limit, so holding it over a
+    download of several minutes would help neither. The waits are outside
+    _uninterruptible, so a cancel works while waiting. With keep_old the
+    previous release in tl.old/ stays until tl.new/ is complete.
     """
     progress = progress or PROGRESS
     tl_path = os.path.join(efi_mount, "tl")
@@ -1951,42 +1962,16 @@ def _switch_release(drive: DriveInfo, efi_mount: str, firmware_dir: str,
     default_attempted = False
     renamed_tl = False
     try:
-        # tl.old goes first: with it in place the stick needed room for three
-        # releases (775 MB each does not fit 2000 MB). The release is staged
-        # in tl.new/ on both paths; tl/ is the fallback meanwhile.
-        with _boot_lock(drive), _uninterruptible():
-            if os.path.exists(tl_new_path):
-                # An upgrade is still staged: a copy may say DEFAULT new.
-                # Removing tl.new/ under it and then failing (or losing
-                # power) would leave a stick whose default entry is gone, and
-                # syslinux stops at its prompt.
-                if not _restore_default_current(efi_mount):
-                    raise WriteFailed(
-                        "the stick still boots a staged upgrade and its boot "
-                        "entry could not be set back; nothing was removed")
-            if drive.is_boot:
-                log("Installing firmware to tl.new/ (will activate on reboot)...")
-            else:
-                log("Rotating firmware (tl -> tl.old, installing new tl)...")
-            if os.path.exists(tl_old_path):
-                run_cmd(["rm", "-rf", tl_old_path])
-            if os.path.exists(tl_new_path):
-                run_cmd(["rm", "-rf", tl_new_path])
-            run_cmd(["mkdir", "-p", tl_new_path])
-        with _uninterruptible():
-            # Flushed while copying: on a slow stick this takes long, and a
-            # save waits only 30 s for the lock. The sync writes the
-            # directory entries.
-            copy_firmware(firmware_dir, tl_new_path, progress)
-            if version:
-                # The release on the stick, for the Upgrade screen's notes.
-                _write_replace(os.path.join(tl_new_path, STICK_VERSION_NAME),
-                               version + "\n")
-            run_cmd(["sync"])
+        _stage_release(drive, efi_mount, base_url, files, progress, version, keep_old)
+        progress.done("download")
+        progress.step("switch", "Switching to the new release")
         # Only after tl.new is complete.
-        with _boot_lock(drive, "The new release is copied but not switched "
-                               "to; the stick still starts the old one."), \
+        with _boot_lock(drive, "The new release is on the stick but not "
+                               "switched to; the stick still starts the old one."), \
                 _uninterruptible():
+            if os.path.exists(tl_old_path):
+                # Kept for the download; a stick holds at most two releases.
+                run_cmd(["rm", "-rf", tl_old_path])
             if drive.is_boot:
                 default_attempted = True
                 set_boot_default(efi_mount, "new")
@@ -2016,13 +2001,33 @@ def _switch_release(drive: DriveInfo, efi_mount: str, firmware_dir: str,
         raise WriteFailed(f"the new release could not be installed: {e}")
 
 
+def release_files(base_url: str) -> List[ReleaseFile]:
+    """Size and checksum of every firmware file; WriteFailed when one is
+    missing. Asks the server only: the stick is not touched."""
+    files = []
+    for name in FIRMWARE_FILES:
+        # The size decides the space check and tells a cut-off download
+        # from a complete one.
+        size = _content_length(f"{base_url}/{name}")
+        if size is None:
+            raise WriteFailed(f"the release server gave no size for {name}. "
+                              "Nothing was changed.")
+        expected = expected_download_sha256(base_url, name)
+        if expected is None and checksum_required(base_url):
+            raise WriteFailed(f"the release has no checksum for {name}")
+        if expected is None:
+            log(f"checksum not checked: {missing_checksum_note(base_url, name)}")
+        files.append(ReleaseFile(name, size, expected))
+    return files
+
+
 def _ab_upgrade(drive: DriveInfo, base_url: str, progress: Progress,
                 save: bool) -> None:
     """The A/B upgrade; raises WriteFailed. Nothing on the stick changes
-    until every file is downloaded and checked and the space is known."""
+    until every file's size and checksum and the space are known; the files
+    go from the server straight into tl.new/ on the stick."""
     owned_mount = False
     efi_mount = ""
-    work_dir = ""
     try:
         if drive.is_boot:
             # Boot drive - use already mounted partition
@@ -2050,55 +2055,37 @@ def _ab_upgrade(drive: DriveInfo, base_url: str, progress: Progress,
                 raise WriteFailed(f"the home directory could not be saved: {why}")
             progress.done("save")
 
-        work_dir = tempfile.mkdtemp(prefix="thinfloe-fw-")
-        _register_cleanup("dir", work_dir)
-
-        progress.step("download", "Downloading the new release")
-        firmware_dir = download_firmware(base_url, work_dir, progress)
-        progress.done("download")
-
-        progress.step("check", "Checking the files")
-        for filename in FIRMWARE_FILES:
-            expected = expected_download_sha256(base_url, filename)
-            if expected is None and checksum_required(base_url):
-                raise WriteFailed(f"the release has no checksum for {filename}")
-            if expected is None:
-                log(f"checksum not checked: {missing_checksum_note(base_url, filename)}")
-            elif expected != _file_sha256(os.path.join(firmware_dir, filename)):
-                raise WriteFailed(
-                    f"the download of {filename} was damaged; try again")
-        progress.done("check")
+        progress.step("download", "Downloading the new release to the stick")
+        log(f"Downloading the release from {base_url}...")
+        files = release_files(base_url)
 
         tl_old_path = os.path.join(efi_mount, "tl.old")
         tl_new_path = os.path.join(efi_mount, "tl.new")
-        # Both paths remove tl.old and tl.new before they write, so their
-        # space counts as free. Checked before anything is removed: a stick
-        # that cannot take the release keeps its fallback.
-        need = int(sum(os.path.getsize(os.path.join(firmware_dir, f))
-                       for f in FIRMWARE_FILES) * UPGRADE_SPACE_MARGIN)
+        # A stale tl.new goes before the download, so its space counts as
+        # free; tl.old's too when the stick has no room for both. Checked
+        # before anything is removed: a stick that cannot take the release
+        # keeps its fallback.
+        need = int(sum(f.size for f in files) * UPGRADE_SPACE_MARGIN)
         # Room for one next.* beside every installed add-on's current.*, so
         # the daily check can still fetch an update after the upgrade.
         need += addon_copy_bytes(efi_mount)
-        # A save beside the copy writes home.tar.gz.new next to the archive.
+        # A save beside the download writes home.tar.gz.new next to the archive.
         try:
             need += os.path.getsize(os.path.join(efi_mount, HOME_ARCHIVE_NAME))
         except OSError:
             pass
-        have = free_bytes(efi_mount) + tree_bytes(tl_old_path) + tree_bytes(tl_new_path)
+        have_without_old = free_bytes(efi_mount) + tree_bytes(tl_new_path)
+        have = have_without_old + tree_bytes(tl_old_path)
         if have < need:
             raise WriteFailed(
                 f"Not enough space on {drive.device}: the new release needs "
                 f"{need // (1024 * 1024)} MB, {have // (1024 * 1024)} MB can be "
                 f"made free. Nothing was changed.")
 
-        progress.step("switch", "Copying the new release to the stick")
-        _switch_release(drive, efi_mount, firmware_dir, progress,
-                        pinned_version(base_url))
+        _switch_release(drive, efi_mount, base_url, files, progress,
+                        pinned_version(base_url), keep_old=have_without_old >= need)
         progress.done("switch")
     finally:
-        if work_dir:
-            shutil.rmtree(work_dir, ignore_errors=True)
-            _unregister_cleanup("dir", work_dir)
         if owned_mount:
             run_cmd(["umount", efi_mount], check=False, capture=True)
             if _is_or_holds_mount(efi_mount):

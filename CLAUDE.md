@@ -168,7 +168,7 @@ Not standing constraints, but each has broken something or is guarded by a test.
 
 ### Upgrade and netboot
 
-- `thinfloe-upgrade` takes `esp.lock` only on an upgrade of the boot stick and only in two short places of the `switch` step (removing `tl.old/` and a stale `tl.new/`; the final `sync` and the boot label). The copy into `tl.new/` runs unlocked, because a save gives up waiting after 30 s and then writes unlocked. See [docs/notes/add-ons.md](docs/notes/add-ons.md) (Locks).
+- `thinfloe-upgrade` takes `esp.lock` only on an upgrade of the boot stick and only in two short places: before the download (removing a stale `tl.new/`, and `tl.old/` when the stick has no room for both) and in the `switch` step (removing a kept `tl.old/`; the boot label and the final `sync`). The download into `tl.new/` runs unlocked, because a save gives up waiting after 30 s and then writes unlocked. See [docs/notes/add-ons.md](docs/notes/add-ons.md) (Locks).
 - Every child process of `thinfloe-upgrade` runs in a session of its own (`SPAWN`), because the menu signals the tool's whole process group. See [docs/notes/esp-and-upgrade.md](docs/notes/esp-and-upgrade.md).
 - Netboot: the boot MAC comes from the interface holding the default route and is read back from `/run/thinfloe/state/boot-mac` by restore and save, so both agree; `parse-thinfloe.sh` sets `rd.neednet=1` for an http ramroot; `dracut-network` must stay installed (it ships the `systemd-networkd` and `url-lib` dracut modules). See [docs/notes/network-boot.md](docs/notes/network-boot.md).
 
@@ -330,8 +330,9 @@ in `thinfloe-session`), so a crash never archives the home. Guard:
 An upgrade of the running stick stages `tl.new/` and sets `DEFAULT new` in
 both `syslinux.cfg` copies; `tf_finalize_upgrade` rotates `tl` -> `tl.old`,
 `tl.new` -> `tl` only when `ramroot=` is `tl.new/ramroot.sqsh`. Rotating on a
-boot from `tl/` ran an old kernel on new modules. `tl.old/` is removed before
-staging, after a space check. Guards: `test_upgrade_image.py`,
+boot from `tl/` ran an old kernel on new modules. After a space check,
+`tl.old/` is removed before the download into `tl.new/`, or after it when the
+stick has room for both. Guards: `test_upgrade_image.py`,
 `test-initramfs-home.sh`, `make qemu-smoke-upgrade`.
 [Story](docs/notes/history-of-constraints.md#the-first-boot-after-an-upgrade-takes-its-kernel-from-tlnew).
 

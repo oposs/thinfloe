@@ -557,10 +557,14 @@ A stick holds at most two releases. One release (`vmlinuz`, `initrd.img`,
 `ramroot.sqsh`) was 775 MB in 2026-10 (611 MB after the Part 3 slim-down,
 2026-10-24), and the ESP was 2000 MB: with
 `tl.old/` still present, staging `tl.new/` needed room for three and failed.
-`thinfloe-upgrade` therefore removes `tl.old/` before it stages `tl.new/`;
+`thinfloe-upgrade` therefore removed `tl.old/` before it staged `tl.new/`;
 while an upgrade is staged the fallback is `tl/`, the `current` entry. Before
 it removes anything it checks that free space plus `tl.old/` and `tl.new/`
 holds the release plus 10 %, and stops with "Nothing was changed" if not.
+Since 2026-12-10 the files go from the server straight into `tl.new/`, and
+`tl.old/` stays until `tl.new/` is complete when free space and a stale
+`tl.new/` alone hold the release plus 10 %; only a stick without that room
+loses `tl.old/` before the download.
 New images get a 3000 MB ESP (`EFI_PARTITION_SIZE`): two releases, two home
 archives during a save, and room to grow. A fresh install therefore needs a
 stick of 4 GB or more. The first boot grows the ESP to the end of the stick,

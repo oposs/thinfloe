@@ -52,15 +52,16 @@ defaults, and upgraded sticks keep the settings in their saved home.
   only `esp.lock` (`flock -w 30`), so a save never waits for dpkg.
   `thinfloe-upgrade` takes `esp.lock` (`esp_lock()`, 30 s each, then `the
   boot stick is busy`) only on an upgrade of the boot stick and only in two
-  short places of the `switch` step: around the removal of `tl.old/` and any
-  stale `tl.new/`, and around the final `sync` and the boot label
-  (`DEFAULT new` in both `syslinux.cfg` copies). The copy into `tl.new/`, and
-  the `sync` that flushes it, run without it, because a save gives up waiting after 30 s and then writes
+  short places: before the download, around the removal of any stale
+  `tl.new/` (and of `tl.old/` when the stick has no room for both), and in
+  the `switch` step, around the removal of a kept `tl.old/`, the boot label
+  (`DEFAULT new` in both `syslinux.cfg` copies) and the final `sync`. The
+  download into `tl.new/`, and the `sync` that flushes it, run without it, because a save gives up waiting after 30 s and then writes
   unlocked, while an add-on store write waits with no limit. If the second
   wait times out, `tl.new/` stays staged, `DEFAULT` is unchanged and the
   stick starts the old release; the space check includes the size of
-  `home.tar.gz`, since a save beside the copy writes `home.tar.gz.new`. It
-  never locks for the download or for another stick. It holds
+  `home.tar.gz`, since a save beside the download writes `home.tar.gz.new`.
+  It never locks for another stick. It holds
   `/run/thinfloe/upgrade.lock` for the whole write and takes `esp.lock`
   inside it; `upgrade.lock` is not in the add-on order, so there is no
   cycle. A missing lock file is skipped with a log line, as
