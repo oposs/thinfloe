@@ -67,8 +67,15 @@ defaults, and upgraded sticks keep the settings in their saved home.
 - **Status file** `/run/thinfloe/addons/status`, rewritten atomically, one
   line per known add-on, tab-separated: `id ticked state installed_version
   pending_version auto message`. `ticked` and `auto` are `0`/`1`; `state` is
-  `absent`, `installed`, `pending`, `failed` or `install-failed`; an empty
-  field is `-`. `last-check` holds the epoch of the last full check.
+  `absent`, `installed`, `pending`, `downloading`, `failed` or
+  `install-failed`; an empty field is `-`. `downloading`: a newer version
+  (in `pending_version`) is being fetched, to be stored as `next.*`, or
+  installed at once when there is no copy; the Apps row says "downloading
+  X.Y" and has no button. The result file under `results/` holds the pid of
+  the run; a `downloading` whose run is gone reads as `failed`, "download
+  interrupted". An install-failed of this boot is not replaced by
+  `downloading`. A check without ids rewrites the status file after each
+  add-on, not only at its end. `last-check` holds the epoch of the last full check.
 - **Log file** `/run/thinfloe/addons/log`: `epoch<TAB>text`, appended by
   every run (boot unit and timers included), also printed to stdout, kept to
   the last 500 lines. The menu shows these lines with source `add-ons`.
@@ -85,10 +92,13 @@ defaults, and upgraded sticks keep the settings in their saved home.
   out of time is kept (a timeout says nothing about the copy) and
   `current.*` is not tried. The check after boot installs what boot left
   out (below). An installed add-on boots from its ESP copy with no network.
-- **Checks.** `thinfloe-addon-boot-check.timer` (`OnBootSec=1min`, no random
-  delay) and `thinfloe-addon-check.timer` (`OnUnitActiveSec=1d`,
+- **Checks.** `thinfloe-addon-boot-check.timer` (`OnBootSec=1s`, no random
+  delay; until 4.16 it waited 1 min) and `thinfloe-addon-check.timer` (`OnUnitActiveSec=1d`,
   `RandomizedDelaySec=1h`) start `thinfloe-addon-check.service`
-  (`After=network-online.target`), which runs `check` with no ids. The two
+  (`After=network-online.target`), which runs `check` with no ids, so the
+  first check runs as soon as the network is up, while the session starts.
+  A failed check is retried after 15 s, then at growing intervals up to one
+  hour, without limit, as `thinfloe-upgrade-check.service` is. The two
   timers are separate because systemd applies `RandomizedDelaySec` to every
   firing, and on netboot the first check is what installs the add-ons. An
   update found by a check is stored as `next.*` and becomes active at the

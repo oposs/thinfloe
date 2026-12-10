@@ -711,12 +711,12 @@ if unsquashfs -no-xattrs -d "$DPKG_TMP/addontimers" "$SQSH" \
         etc/systemd/system/thinfloe-addon-check.timer \
         etc/systemd/system/thinfloe-addon-boot-check.timer >/dev/null 2>&1 &&
    [[ -f "$TIMERS/thinfloe-addon-check.timer" && -f "$TIMERS/thinfloe-addon-boot-check.timer" ]]; then
-    if grep -qx 'OnBootSec=1min' "$TIMERS/thinfloe-addon-boot-check.timer" &&
+    if grep -qx 'OnBootSec=1s' "$TIMERS/thinfloe-addon-boot-check.timer" &&
        grep -qx 'Unit=thinfloe-addon-check.service' "$TIMERS/thinfloe-addon-boot-check.timer" &&
        ! grep -q '^RandomizedDelaySec' "$TIMERS/thinfloe-addon-boot-check.timer" &&
        ! grep -q '^OnBootSec' "$TIMERS/thinfloe-addon-check.timer" &&
        grep -qx 'OnUnitActiveSec=1d' "$TIMERS/thinfloe-addon-check.timer"; then
-        echo "ok   - the add-on check runs 1 min after boot without random delay, then daily"
+        echo "ok   - the add-on check starts at boot without random delay, then daily"
     else
         echo "FAIL - the add-on timers do not split the boot check from the daily check"
         fail=1
@@ -762,19 +762,42 @@ if unsquashfs -no-xattrs -d "$DPKG_TMP/upgradecheck" "$SQSH" \
         echo "FAIL - thinfloe-upgrade-check.service declares $before (ordering cycle risk)"
         fail=1
     fi
-    if grep -qxF 'OnBootSec=5min' "$UPGRADECHECK/thinfloe-upgrade-boot-check.timer" &&
+    if grep -qxF 'OnBootSec=1s' "$UPGRADECHECK/thinfloe-upgrade-boot-check.timer" &&
        grep -qxF 'Unit=thinfloe-upgrade-check.service' "$UPGRADECHECK/thinfloe-upgrade-boot-check.timer" &&
        ! grep -q '^RandomizedDelaySec' "$UPGRADECHECK/thinfloe-upgrade-boot-check.timer" &&
        ! grep -q '^OnBootSec' "$UPGRADECHECK/thinfloe-upgrade-check.timer" &&
        grep -qxF 'OnUnitActiveSec=1d' "$UPGRADECHECK/thinfloe-upgrade-check.timer" &&
        grep -qxF 'RandomizedDelaySec=1h' "$UPGRADECHECK/thinfloe-upgrade-check.timer"; then
-        echo "ok   - the release check runs 5 min after boot without random delay, then daily"
+        echo "ok   - the release check starts at boot without random delay, then daily"
     else
         echo "FAIL - the release check timers do not split the boot check from the daily check"
         fail=1
     fi
 else
     echo "FAIL - could not extract the upgrade check units"
+    fail=1
+fi
+# Both checks start at boot through their timers, so a failed one (no network
+# yet, WiFi still connecting) must retry soon, and without limit. Neither
+# service may be wanted by a target: a wanted oneshot holds that target until
+# the network is up.
+CHECKSVC="$DPKG_TMP/checksvc/etc/systemd/system"
+if unsquashfs -no-xattrs -d "$DPKG_TMP/checksvc" "$SQSH" \
+        etc/systemd/system/thinfloe-addon-check.service \
+        etc/systemd/system/thinfloe-upgrade-check.service >/dev/null 2>&1; then
+    for svc in thinfloe-addon-check.service thinfloe-upgrade-check.service; do
+        f="$CHECKSVC/$svc"
+        if [[ -f "$f" ]] && grep -qx 'Restart=on-failure' "$f" && grep -qx 'RestartSec=15s' "$f" &&
+           grep -qx 'RestartMaxDelaySec=1h' "$f" && grep -qx 'StartLimitIntervalSec=0' "$f" &&
+           ! grep -q '^WantedBy=' "$f"; then
+            echo "ok   - $svc retries after 15 s, up to hourly, and no target waits for it"
+        else
+            echo "FAIL - $svc lacks the retry after 15 s (Restart=, RestartSec=, RestartMaxDelaySec=, StartLimitIntervalSec=0) or is wanted by a target"
+            fail=1
+        fi
+    done
+else
+    echo "FAIL - could not extract the check services"
     fail=1
 fi
 # On a USB boot the root's squashfs is a loop file on the ESP, so the ESP is

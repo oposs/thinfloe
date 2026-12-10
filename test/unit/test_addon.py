@@ -19,6 +19,7 @@ import fcntl
 import http.server
 import importlib.machinery
 import io
+import json
 import tarfile
 import importlib.util
 import os
@@ -774,6 +775,49 @@ class TestStore(AddonEnv):
         self.assertEqual(self.run_cmd("check"), 0)
         self.assertNotIn(("GET", "/dl/tf-demo_1.1_all.deb"), self.srv.requests[before:])
         self.assertEqual(self.status()[0].split("\t")[2], "pending")
+
+    def test_status_says_downloading_while_the_download_runs(self):
+        self.demo_tile()
+        self.publish("1.0")
+        self.assertEqual(self.run_cmd("install", "10-demo"), 0)
+        self.publish("1.0", "1.1")
+        seen = []
+        real = ad.download
+
+        def spy(*args, **kwargs):
+            seen.append(self.status())
+            return real(*args, **kwargs)
+
+        with mock.patch.object(ad, "download", spy):
+            self.assertEqual(self.run_cmd("check"), 0)
+        self.assertEqual(seen, [["10-demo\t1\tdownloading\t1.0\t1.1\t1\tDemo 1.1: downloading"]])
+        self.assertEqual(self.status()[0].split("\t")[2], "pending")
+
+    def test_a_download_of_a_dead_run_reads_as_interrupted(self):
+        self.demo_tile()
+        self.publish("1.0")
+        self.assertEqual(self.run_cmd("install", "10-demo"), 0)
+        ad.set_result("10-demo", "downloading", "Demo 1.1: downloading", version="1.1")
+        path = self.run_dir / "results" / "10-demo.json"
+        value = json.loads(path.read_text())
+        self.assertEqual(value["pid"], os.getpid())
+        self.assertEqual(self.run_cmd("status"), 0)
+        self.assertEqual(self.status()[0].split("\t")[2], "downloading")
+        value["pid"] = 2 ** 22 + 1  # above pid_max: no such process
+        path.write_text(json.dumps(value))
+        self.assertEqual(self.run_cmd("status"), 0)
+        self.assertEqual(self.status(),
+                         ["10-demo\t1\tfailed\t1.0\t-\t1\tDemo: download interrupted"])
+
+    def test_a_download_that_raises_does_not_stay_downloading(self):
+        self.demo_tile()
+        self.publish("1.0")
+        self.assertEqual(self.run_cmd("install", "10-demo"), 0)
+        self.publish("1.0", "1.1")
+        with mock.patch.object(ad, "download", side_effect=OSError("disk gone")):
+            self.assertEqual(self.run_cmd("check"), 1)
+        self.assertEqual(self.status(),
+                         ["10-demo\t1\tfailed\t1.0\t-\t1\tDemo: download interrupted"])
 
     def test_up_to_date(self):
         self.demo_tile()

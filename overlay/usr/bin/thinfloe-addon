@@ -910,20 +910,39 @@ def get_result(aid: str) -> dict:
     """The outcome of the last action on an add-on in this boot."""
     r = _read_json(_result_path(aid)) or {}
     seen = r.get("urls_seen")
+    pid = r.get("pid")
     return {"state": r.get("state"), "message": str(r.get("message") or ""),
-            "urls_seen": [str(u) for u in seen] if isinstance(seen, list) else []}
+            "urls_seen": [str(u) for u in seen] if isinstance(seen, list) else [],
+            "version": str(r.get("version") or ""),
+            "pid": pid if isinstance(pid, int) and not isinstance(pid, bool) else 0}
 
 
 def set_result(aid: str, state: Optional[str], message: str,
-               urls_seen: Optional[List[str]] = None) -> None:
-    """state: None (the stored and installed copies speak), failed or
-    install-failed."""
+               urls_seen: Optional[List[str]] = None, version: str = "") -> None:
+    """state: None (the stored and installed copies speak), failed,
+    install-failed or downloading. A downloading result carries the version
+    being fetched and the pid of this run, so that a run that died in the
+    download does not say downloading for ever."""
     if urls_seen is None:
         urls_seen = get_result(aid)["urls_seen"]
     path = _result_path(aid)
     os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
-    _write_atomic(path, json.dumps({"state": state, "message": message,
-                                    "urls_seen": urls_seen}))
+    value = {"state": state, "message": message, "urls_seen": urls_seen}
+    if state == "downloading":
+        value.update(version=version, pid=os.getpid())
+    _write_atomic(path, json.dumps(value))
+
+
+def _alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def note_ok(aid: str, message: str, urls_seen: Optional[List[str]] = None) -> None:
@@ -1704,7 +1723,15 @@ def _fetch_and_store(run: Run, a: Addon, found: Found, d: str, slot: str,
                      https_only: bool) -> Optional[dict]:
     """Download into RAM without esp.lock, then copy into the slot under
     it. Another run may have stored the same or a newer copy meanwhile;
-    then that one stays. Returns the slot's meta, None on failure."""
+    then that one stays. Returns the slot's meta, None on failure. While
+    the download runs, the status file says downloading, so the menu shows
+    the new version before the copy is stored; an install-failed of this
+    boot is kept instead (only a working install clears it). The caller
+    replaces the downloading result."""
+    if get_result(a.id)["state"] != "install-failed":
+        set_result(a.id, "downloading", "%s: downloading" % _label(a, found.version),
+                   found.urls_seen, version=found.version or "")
+        write_status(run)
     try:
         dl = download(a, found, https_only)
     except CheckError as e:
@@ -1799,6 +1826,8 @@ def cmd_check(run: Run, ids: List[str]) -> None:
         if a is not None:
             install_missing(run, a)
             check_one(run, a, automatic=True)
+            # The menu sees each add-on's outcome as soon as it is known.
+            write_status(run)
     os.makedirs(RUN_DIR, mode=0o755, exist_ok=True)
     _write_atomic(os.path.join(RUN_DIR, "last-check"), "%d\n" % int(time.time()))
 
@@ -2045,7 +2074,9 @@ def cmd_boot(run: Run) -> None:
 
 def status_lines(run: Run) -> List[str]:
     """One line per add-on: id ticked state installed_version pending_version
-    auto message, tab-separated, "-" for an empty field."""
+    auto message, tab-separated, "-" for an empty field. state is absent,
+    installed, pending, downloading (pending_version is the version being
+    fetched), failed or install-failed."""
     lines = []
     for a in run.addons:
         d = _addon_dir(a.id)
@@ -2053,8 +2084,16 @@ def status_lines(run: Run) -> List[str]:
         record = installed(a.id)
         record = record if record and record.get("ok") else None
         nxt = stored(d, "next")
+        message = result["message"]
+        pending = nxt.meta.get("version", "") if nxt else ""
         if result["state"] in ("failed", "install-failed"):
             state = result["state"]
+        elif result["state"] == "downloading" and _alive(result["pid"]):
+            state = "downloading"
+            pending = result["version"]
+        elif result["state"] == "downloading":
+            state = "failed"
+            message = "%s: download interrupted" % a.name
         elif nxt is not None:
             state = "pending"
         elif record is not None:
@@ -2063,11 +2102,19 @@ def status_lines(run: Run) -> List[str]:
             state = "absent"
         fields = [a.id, "1" if a.id in run.ticks else "0", state,
                   record.get("version", "") if record else "",
-                  nxt.meta.get("version", "") if nxt else "",
+                  pending,
                   "1" if auto_allowed(a.source, result["urls_seen"]) else "0",
-                  result["message"]]
+                  message]
         lines.append("\t".join(_clean(f) or "-" for f in fields))
     return lines
+
+
+def _settle_downloads(run: Run) -> None:
+    """A download of this run that no caller finished ended in an error."""
+    for a in run.addons:
+        if get_result(a.id)["state"] == "downloading" \
+                and get_result(a.id)["pid"] == os.getpid():
+            run.fail(a, "failed", "download interrupted")
 
 
 def write_status(run: Run) -> str:
@@ -2114,6 +2161,7 @@ def main(argv: List[str]) -> int:
     except OSError as e:
         log("thinfloe-addon %s failed: %s" % (cmd, e))
         run.failed = True
+    _settle_downloads(run)
     write_status(run)
     return 1 if run.failed else 0
 

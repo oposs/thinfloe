@@ -6,7 +6,15 @@ Description=Check the ticked ThinFloe add-ons for new versions
 # fetched and installed at once.
 Wants=network-online.target
 After=network-online.target thinfloe-addons.service
+# Restarts are unlimited; the delay between them bounds them.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/thinfloe-addon check
+# A failed check (no network yet, WiFi still connecting, server down) is
+# retried after 15 s, then at growing intervals up to one hour.
+Restart=on-failure
+RestartSec=15s
+RestartSteps=6
+RestartMaxDelaySec=1h

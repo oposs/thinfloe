@@ -113,12 +113,19 @@ This note covers `thinfloe-upgrade`: the home copy and size check of a fresh ins
   listing runs in a child in a session of its own. The menu asks once when an
   erase of an automounted stick opens, for the drive's device and `id`, and
   drops an answer for another `id`.
-- `thinfloe-upgrade-boot-check.timer` runs `thinfloe-upgrade check` 5 min
-  after boot without random delay, and `thinfloe-upgrade-check.timer` runs it
-  once a day (`OnUnitActiveSec=1d`, `RandomizedDelaySec=1h`), so the Upgrade
-  tile sees a fresh `/run/thinfloe/upgrade/status`. The
-  service is skipped on netboot (`ConditionPathIsMountPoint` on the ESP) and
-  retried after an hour when a check fails (`Restart=on-failure`,
-  `RestartSec=1h`). The unit list is `overlay/etc/systemd/system/`, and
+- `thinfloe-upgrade-boot-check.timer` (`OnBootSec=1s`, no random delay)
+  starts `thinfloe-upgrade check` at boot; the service waits for
+  `network-online.target`, so the check runs as soon as the network is up,
+  while the session starts, and a new release is on the Upgrade tile before
+  the user starts a client (until 4.16 the timer waited 5 min).
+  `thinfloe-upgrade-check.timer` runs it once a day (`OnUnitActiveSec=1d`,
+  `RandomizedDelaySec=1h`), so the Upgrade tile sees a fresh
+  `/run/thinfloe/upgrade/status`. The boot start is a timer and not a
+  `WantedBy=multi-user.target`, because a wanted oneshot would hold
+  `multi-user.target` until the network is up. The service is skipped on
+  netboot (`ConditionPathIsMountPoint` on the ESP); a failed check is
+  retried after 15 s, then at growing intervals up to one hour, without limit
+  (`Restart=on-failure`, `RestartSec=15s`, `RestartSteps=6`,
+  `RestartMaxDelaySec=1h`, `StartLimitIntervalSec=0`). The unit list is `overlay/etc/systemd/system/`, and
   `test/integration/test-session-packages.sh` asserts the enable link and the
   schedule.

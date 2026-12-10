@@ -37,6 +37,9 @@ pub enum AddonState {
     Absent,
     Installed,
     Pending,
+    /// A newer version (`pending`) is being fetched; it is stored for the
+    /// next boot, or installed at once when there is no copy yet.
+    Downloading,
     Failed,
     InstallFailed,
 }
@@ -47,6 +50,7 @@ impl AddonState {
             "absent" => AddonState::Absent,
             "installed" => AddonState::Installed,
             "pending" => AddonState::Pending,
+            "downloading" => AddonState::Downloading,
             "failed" => AddonState::Failed,
             "install-failed" => AddonState::InstallFailed,
             _ => return None,
@@ -72,7 +76,7 @@ impl AddonStatus {
         self.installed.is_some()
             && matches!(
                 self.state,
-                AddonState::Installed | AddonState::Pending | AddonState::Failed
+                AddonState::Installed | AddonState::Pending | AddonState::Downloading | AddonState::Failed
             )
     }
 }
@@ -344,10 +348,11 @@ mod tests {
                     20-oxulnk\t1\tpending\t1.0\t1.1\t0\tupdate ready\n\
                     30-a\t0\tabsent\t-\t-\t1\t-\n\
                     40-b\t1\tfailed\t2.0\t-\t1\tHTTP 404\n\
-                    50-c\t1\tinstall-failed\t-\t-\t0\tdpkg failed\n";
+                    50-c\t1\tinstall-failed\t-\t-\t0\tdpkg failed\n\
+                    60-d\t1\tdownloading\t1.0\t1.1\t1\tD 1.1: downloading\n";
         let (_d, p) = status_file("states", text);
         let s = read_status(&p);
-        assert_eq!(s.len(), 5);
+        assert_eq!(s.len(), 6);
         assert_eq!(
             s[0],
             AddonStatus {
@@ -368,6 +373,9 @@ mod tests {
         assert!(!s[2].ticked);
         assert_eq!(s[3].state, AddonState::Failed);
         assert_eq!(s[4].state, AddonState::InstallFailed);
+        assert_eq!(s[5].state, AddonState::Downloading);
+        assert_eq!(s[5].pending.as_deref(), Some("1.1"));
+        assert!(s[5].present());
         assert!(read_status(&p.with_file_name("missing")).is_empty());
     }
 

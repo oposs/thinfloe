@@ -119,7 +119,7 @@ pub fn status_items(row: &Row) -> Vec<(String, Tone)> {
         .map(|s| {
             let tone = if s == "up to date" {
                 Tone::Good
-            } else if s.ends_with("ready for next boot") {
+            } else if s.ends_with("ready for next boot") || s.starts_with("downloading") {
                 Tone::Ice
             } else {
                 Tone::Plain
@@ -159,6 +159,16 @@ fn state_text(status: Option<&AddonStatus>) -> String {
             Some(p) => format!("{v} installed · {p} ready for next boot"),
             None => format!("{v} installed · an update is ready for next boot"),
         },
+        (AddonState::Downloading, v) => {
+            let what = match s.pending.as_deref() {
+                Some(p) => format!("downloading {p}"),
+                None => "downloading an update".to_string(),
+            };
+            match v {
+                Some(v) => format!("{v} installed · {what}"),
+                None => format!("not installed · {what}"),
+            }
+        }
         (AddonState::Failed, Some(v)) => format!("{v} installed · {}", with_reason("check failed", message)),
         (AddonState::InstallFailed, _) => format!("not installed · {}", with_reason("install failed", message)),
         (AddonState::Failed, None) => format!("not installed · {}", with_reason("failed", message)),
@@ -168,6 +178,8 @@ fn state_text(status: Option<&AddonStatus>) -> String {
 
 fn button(status: Option<&AddonStatus>) -> Option<RowButton> {
     match status {
+        // The tool is fetching it right now; a button would start a second fetch.
+        Some(s) if s.state == AddonState::Downloading => None,
         Some(s) if s.present() && s.state == AddonState::Pending => Some(RowButton::UpdateNow),
         // A manual-only source is never checked by itself, so no update is
         // ever found for it: Update now fetches and installs what is offered.
@@ -375,7 +387,9 @@ mod tests {
                 ("updates only by hand", Tone::Warn)
             ])
         );
+        row.state = "1.4.2 installed · downloading 1.5.0".into();
         row.manual = false;
+        assert_eq!(status_items(&row)[1], ("downloading 1.5.0".to_string(), Tone::Ice));
         row.busy = true;
         assert_eq!(
             status_items(&row).last().unwrap(),
@@ -421,6 +435,21 @@ mod tests {
                 Some(status(AddonState::Installed, Some("1"), false)),
                 "1 · up to date",
                 Some(RowButton::UpdateNow),
+            ),
+            (
+                Some(status(AddonState::Downloading, Some("1"), true)),
+                "1 installed · downloading 2",
+                None,
+            ),
+            (
+                Some(status(AddonState::Downloading, Some("1"), false)),
+                "1 installed · downloading 2",
+                None,
+            ),
+            (
+                Some(status(AddonState::Downloading, None, true)),
+                "not installed · downloading 2",
+                None,
             ),
         ];
         for (s, text, b) in cases {
