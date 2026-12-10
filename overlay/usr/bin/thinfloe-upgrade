@@ -670,11 +670,15 @@ def _stick_version_ok(version: str) -> bool:
 
 
 def read_stick_version(root: str) -> Optional[str]:
-    """The release on the ESP mounted at root: tl.new/ while an upgrade is
-    staged there (the next boot starts it), else tl/; None when unknown."""
-    tl_new = os.path.join(root, "tl.new")
-    tree = tl_new if os.path.isdir(tl_new) else os.path.join(root, "tl")
-    return _read_version_file(os.path.join(tree, STICK_VERSION_NAME))
+    """The release on the ESP mounted at root: tl.new/version while an
+    upgrade is staged there (the next boot starts it), else tl/version; None
+    when unknown. A tl.new/ without the file (a download cut by a power
+    loss, or a staged upgrade from an address without a version) counts as
+    not there."""
+    new = os.path.join(root, "tl.new", STICK_VERSION_NAME)
+    if os.path.isfile(new):
+        return _read_version_file(new)
+    return _read_version_file(os.path.join(root, "tl", STICK_VERSION_NAME))
 
 
 def _examine_tree(root: str) -> Tuple[bool, bool, bool, Optional[str]]:
@@ -1731,19 +1735,37 @@ def addon_copy_bytes(efi_mount: str) -> int:
 
 
 @contextlib.contextmanager
-def _uninterruptible():
-    """Ignore SIGTERM, SIGINT and SIGHUP: the switch is never cut halfway."""
+def _uninterruptible(defer: bool = False):
+    """Ignore SIGTERM, SIGINT and SIGHUP: the switch is never cut halfway.
+
+    With defer the signals are recorded instead, in the list it yields, in
+    the order they came; the caller hands the first one on with
+    _deliver_deferred once the block is over. A cancel during the block is
+    then late, not lost.
+    """
     old = {}
+    pending: List[int] = []
+
+    def record(signum, frame):
+        pending.append(signum)
     try:
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            old[sig] = signal.signal(sig, signal.SIG_IGN)
+            old[sig] = signal.signal(sig, record if defer else signal.SIG_IGN)
     except ValueError:  # not the main thread
         pass
     try:
-        yield
+        yield pending
     finally:
         for sig, handler in old.items():
             signal.signal(sig, handler)
+
+
+def _deliver_deferred(pending: List[int]) -> None:
+    """Send the first signal _uninterruptible(defer=True) recorded again,
+    now that its handler is back: a cancel raises Cancelled, a Ctrl-C
+    KeyboardInterrupt, an ignored signal stays ignored."""
+    if pending:
+        signal.raise_signal(pending[0])
 
 
 def _restore_default_current(efi_mount: str) -> bool:
@@ -1893,28 +1915,6 @@ def _stage_release(drive: DriveInfo, efi_mount: str, base_url: str,
     """
     tl_old_path = os.path.join(efi_mount, "tl.old")
     tl_new_path = os.path.join(efi_mount, "tl.new")
-    with _boot_lock(drive), _uninterruptible():
-        if os.path.exists(tl_new_path):
-            # An upgrade is still staged: a copy may say DEFAULT new.
-            # Removing tl.new/ under it and then failing (or losing
-            # power) would leave a stick whose default entry is gone, and
-            # syslinux stops at its prompt.
-            if not _restore_default_current(efi_mount):
-                raise WriteFailed(
-                    "the stick still boots a staged upgrade and its boot "
-                    "entry could not be set back; nothing was removed")
-        # Without room for both, tl.old goes first: with it in place the
-        # stick needed room for three releases (775 MB each does not fit
-        # 2000 MB). Else it stays until tl.new/ is complete.
-        if os.path.exists(tl_old_path) and not keep_old:
-            run_cmd(["rm", "-rf", tl_old_path])
-        if os.path.exists(tl_new_path):
-            run_cmd(["rm", "-rf", tl_new_path])
-        run_cmd(["mkdir", "-p", tl_new_path])
-    if drive.is_boot:
-        log("Downloading the release to tl.new/ (will activate on reboot)...")
-    else:
-        log("Downloading the release to tl.new/ (then tl -> tl.old, tl.new -> tl)...")
     total = sum(f.size for f in files)
     done = [0]
 
@@ -1922,7 +1922,34 @@ def _stage_release(drive: DriveInfo, efi_mount: str, base_url: str,
         done[0] += n
         progress.progress(done[0], total)
 
+    ours = False  # tl.new/ is this run's: remove it on the way out
     try:
+        # The menu offers Cancel from the start of the download step: a
+        # signal here is kept and delivered after the block, not dropped.
+        with _boot_lock(drive), _uninterruptible(defer=True) as pending:
+            if os.path.exists(tl_new_path):
+                # An upgrade is still staged: a copy may say DEFAULT new.
+                # Removing tl.new/ under it and then failing (or losing
+                # power) would leave a stick whose default entry is gone,
+                # and syslinux stops at its prompt.
+                if not _restore_default_current(efi_mount):
+                    raise WriteFailed(
+                        "the stick still boots a staged upgrade and its boot "
+                        "entry could not be set back; nothing was removed")
+            # Without room for both, tl.old goes first: with it in place the
+            # stick needed room for three releases (775 MB each does not fit
+            # 2000 MB). Else it stays until tl.new/ is complete.
+            if os.path.exists(tl_old_path) and not keep_old:
+                run_cmd(["rm", "-rf", tl_old_path])
+            if os.path.exists(tl_new_path):
+                run_cmd(["rm", "-rf", tl_new_path])
+            ours = True
+            run_cmd(["mkdir", "-p", tl_new_path])
+        _deliver_deferred(pending)
+        if drive.is_boot:
+            log("Downloading the release to tl.new/ (will activate on reboot)...")
+        else:
+            log("Downloading the release to tl.new/ (then tl -> tl.old, tl.new -> tl)...")
         # Not uninterruptible: a cancel must work during the long part, and
         # it costs nothing but tl.new/. No esp.lock either: a save waits
         # only 30 s for it.
@@ -1936,7 +1963,8 @@ def _stage_release(drive: DriveInfo, efi_mount: str, base_url: str,
                            version + "\n")
         run_cmd(["sync"])  # the directory entries
     except BaseException:
-        shutil.rmtree(tl_new_path, ignore_errors=True)
+        if ours:
+            shutil.rmtree(tl_new_path, ignore_errors=True)
         raise
 
 
@@ -3542,7 +3570,18 @@ def main() -> int:
                 return 0
 
             drive = _lock_for_write(drive, operation, base_url, include_internal)
-            do_ab_upgrade(drive, base_url)
+            # A dropped SSH session (SIGHUP) or a SIGTERM cancels the
+            # download as in batch mode; the switch still ignores both.
+            try:
+                old = {sig: signal.signal(sig, _cancel_on_signal)
+                       for sig in CANCEL_SIGNALS}
+            except ValueError:
+                old = {}
+            try:
+                do_ab_upgrade(drive, base_url)
+            finally:
+                for sig, handler in old.items():
+                    signal.signal(sig, handler)
         else:
             # Fresh install (overwrite)
             if drive.is_boot:
@@ -3566,7 +3605,7 @@ def main() -> int:
 
         return 0
 
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, Cancelled):
         print("\n\nCancelled.")
         return 130
 

@@ -126,14 +126,44 @@ class TestBatchUpgrade(BatchUpgradeFixture):
             if dest.endswith("ramroot.sqsh"):
                 threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGTERM)).start()
             return real(url, dest, *a, **kw)
+        curls = []
+        real_popen = subprocess.Popen
+        def popen(argv, *a, **kw):
+            p = real_popen(argv, *a, **kw)
+            if argv[0] == "curl" and argv[-1].endswith(ui.FIRMWARE_FILES):  # the streams
+                curls.append(p)
+            return p
         with self.fake_sizes(sizes), \
-             mock.patch.object(ui, "_stream_file", side_effect=spy):
+             mock.patch.object(ui, "_stream_file", side_effect=spy), \
+             mock.patch.object(ui.subprocess, "Popen", side_effect=popen):
             rc, out = self.run_upgrade()
         self.assertEqual(rc, 130, out)
         self.assertEqual(streamed, list(ui.FIRMWARE_FILES))
+        # curl, blocked on the fifo, was killed and reaped: no child is left.
+        self.assertEqual(len(curls), len(ui.FIRMWARE_FILES))
+        for p in curls:
+            self.assertIsNotNone(p.returncode)
+            self.assertFalse(os.path.exists(f"/proc/{p.pid}"), p.args)
         self.assertIn("@result failed cancelled", out)
         self.assertNotIn("@step switch", out)
         self.assertEqual((self.esp / "tl.old" / "vmlinuz").read_text(), "older")
+        self.assertStreamFailed()
+
+    def test_sigterm_at_the_start_of_the_download_is_kept(self):
+        # The signal comes while the first locked block ignores signals;
+        # it is delivered after it, before the first byte is fetched.
+        real = ui.run_cmd
+        def fake(cmd, *a, **kw):
+            r = real(cmd, *a, **kw)
+            if cmd[0] == "mkdir":
+                os.kill(os.getpid(), signal.SIGTERM)
+            return r
+        with mock.patch.object(ui, "run_cmd", side_effect=fake), \
+             mock.patch.object(ui, "_stream_file") as stream:
+            rc, out = self.run_upgrade()
+        self.assertEqual(rc, 130, out)
+        self.assertIn("@result failed cancelled", out)
+        stream.assert_not_called()
         self.assertStreamFailed()
 
     def test_a_failed_copy_removes_the_partial_tl_new(self):
@@ -481,6 +511,39 @@ class TestNonBootRotation(unittest.TestCase):
         ui._cleanup_items.clear()
 
 
+class TestContentLength(unittest.TestCase):
+    """The size of the final response counts, not that of a redirect."""
+
+    def test_the_last_hop_of_a_redirect_chain_counts(self):
+        # GitHub's pattern: release/download -> 302 (content-length: 0) ->
+        # objects host -> 302 -> the file.
+        import http.server
+        class Handler(http.server.BaseHTTPRequestHandler):
+            hops = {"/a": "/b", "/b": "/c"}
+
+            def do_HEAD(self):
+                if self.path in self.hops:
+                    self.send_response(302)
+                    self.send_header("Location", self.hops[self.path])
+                    self.send_header("Content-Length", "0")
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "123456789")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = "http://127.0.0.1:%d/a" % server.server_address[1]
+        with mock.patch.dict(os.environ, {"no_proxy": "*", "NO_PROXY": "*"}):
+            self.assertEqual(ui._content_length(url), 123456789)
+
+
 class TestChildIsolation(unittest.TestCase):
     """F2: the menu signals the tool's process group; children must not get it."""
 
@@ -633,6 +696,32 @@ class TestTlOld(BatchUpgradeFixture):
         self.assertEqual(seen, [False] * len(ui.FIRMWARE_FILES))
         self.assertFalse((self.esp / "tl.old").exists())
 
+    def keep_old(self, free):
+        with mock.patch.object(ui, "free_bytes", return_value=free), \
+             mock.patch.object(ui, "_switch_release") as sw:
+            rc, out = self.run_upgrade()
+        self.assertEqual(rc, 0, out)
+        return sw.call_args.kwargs["keep_old"]
+
+    def test_keep_old_counts_the_home_archive_and_the_addon_reserve(self):
+        # Free space that holds the release plus 10 % and 1000 bytes more:
+        # tl.old stays, until a home archive or an add-on's current.* of
+        # 1000 bytes needs the room too. tl.old makes room either way.
+        free = int(sum(self.sizes().values()) * ui.UPGRADE_SPACE_MARGIN) + 1000
+        self.assertTrue(self.keep_old(free))
+        (self.esp / "home.tar.gz").write_bytes(b"h" * 1000)
+        self.assertTrue(self.keep_old(free))
+        (self.esp / "home.tar.gz").write_bytes(b"h" * 1001)
+        self.assertFalse(self.keep_old(free))
+        (self.esp / "home.tar.gz").unlink()
+        addon = self.esp / "addons" / "10-thinlinc"
+        addon.mkdir(parents=True)
+        (addon / "current.deb").write_bytes(b"x" * 1001)
+        (addon / "current.meta").write_text("version=1\n" * 200)  # not counted
+        self.assertFalse(self.keep_old(free))
+        (addon / "current.deb").write_bytes(b"x" * 1000)
+        self.assertTrue(self.keep_old(free))
+
     def test_another_stick_rotates_after_the_download(self):
         drive = ui.DriveInfo("/dev/sdz", "16G", "Test", "", True,
                              "/dev/sdz1", 1024, False, False, False)
@@ -756,6 +845,22 @@ class TestStagedUpgrade(TestBatchUpgrade):
         with mock.patch.object(ui, "set_boot_default_one", side_effect=one):
             rc, out = self.run_upgrade()
         self.assertEqual(rc, 1, out)
+        for f in ui.FIRMWARE_FILES:
+            self.assertEqual((self.esp / "tl.new" / f).read_text(), "staged " + f)
+        self.assertBootable()
+
+    def test_a_signal_during_a_failed_restore_removes_nothing(self):
+        real = ui.set_boot_default_one
+
+        def one(mount, rel, label):
+            if label == "current":
+                os.kill(os.getpid(), signal.SIGTERM)
+                raise OSError(errno.EIO, "I/O error")
+            return real(mount, rel, label)
+        with mock.patch.object(ui, "set_boot_default_one", side_effect=one):
+            rc, out = self.run_upgrade()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("could not be set back; nothing was removed", out)
         for f in ui.FIRMWARE_FILES:
             self.assertEqual((self.esp / "tl.new" / f).read_text(), "staged " + f)
         self.assertBootable()

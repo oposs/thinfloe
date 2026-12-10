@@ -37,9 +37,16 @@ This note covers `thinfloe-upgrade`: the home copy and size check of a fresh ins
   flushed every 32 MiB, and one bar counts the flushed bytes of all three. A
   file whose length differs from its `Content-Length`, or whose SHA-256
   differs, fails as damaged. A failure or a cancel during the download
-  removes `tl.new/`; `tl/` and a kept `tl.old/` are not touched. The steps
-  are `save` (boot stick only), `download` and `switch`; the switch (the
-  boot label, or the rotation on another stick) ignores SIGTERM.
+  removes `tl.new/`; `tl/` and a kept `tl.old/` are not touched. A staged
+  upgrade (`DEFAULT new`, `tl.new/`) is set back to `DEFAULT current` and
+  removed when the download starts, so a failed download leaves none; and
+  on a stick without room for two releases `tl.old/` is gone too, so the
+  stick has only `tl/` until the next upgrade completes. The steps are
+  `save` (boot stick only), `download` and `switch`. A SIGTERM, SIGHUP or
+  Ctrl-C (also over SSH) cancels the download; one that arrives during the
+  short removal of `tl.new/` and `tl.old/` at its start takes effect right
+  after it. The switch (the removal of a kept `tl.old/`, the boot label, or
+  the rotation on another stick) ignores them.
 
 - `thinfloe-upgrade drives [--all] [--source URL] [--no-size]` and `write --device DEV
   --mode fresh|upgrade --expect-id ID [--source URL] [--copy-home] [--verify]
@@ -59,8 +66,8 @@ This note covers `thinfloe-upgrade`: the home copy and size check of a fresh ins
   stick, so it does not try to boot half-written; before the first byte the
   stick is as it was; an upgrade that is cancelled or fails leaves a
   stick that starts its current release (`tl/` whole, `DEFAULT` on a release
-  that boots), though `tl.old/` may be gone and a complete `tl.new/` may stay
-  staged. The `id` is `sn-<serial>` (`nosn` without a serial),
+  that boots), though `tl.old/` may be gone; a complete `tl.new/` stays
+  staged only when the `esp.lock` wait of the switch times out. The `id` is `sn-<serial>` (`nosn` without a serial),
   size and partition table, joined by `:`, so two blank sticks of one
   model without a serial get the same id; it never starts with `-`, so
   `--expect-id ID` and `--expect-id=ID` both work. A write
@@ -89,8 +96,9 @@ This note covers `thinfloe-upgrade`: the home copy and size check of a fresh ins
   `~/cfg-attic/`, and that neither a second 3.x rename nor a new 3.x marker
   appears.
   `drives --no-size` sends no request and sets `fits` to null in every row.
-  Each row also has `version`: `tl.new/version` while an upgrade is staged,
-  else `tl/version`, else `/etc/thinfloe/version` for the boot stick, else
+  Each row also has `version`: `tl.new/version` when that file exists (an
+  upgrade is staged), else `tl/version` (also for a `tl.new/` that a power
+  loss cut short), else `/etc/thinfloe/version` for the boot stick, else
   null; a value outside `VERSION_RE` (up to 32 letters, digits, `.`, `+`
   and `-`), or one that does not start with `X.Y.Z`, is null: `notes
   --from foo` stops with a usage error, and the menu showed its usage line

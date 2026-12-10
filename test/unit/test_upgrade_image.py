@@ -17,6 +17,7 @@ import importlib.util
 import io
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -996,6 +997,37 @@ class TestHomeCopyQuestion(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()):
                 ui.do_ab_upgrade(_drive(is_boot=True), "http://x")
         copy.assert_not_called()
+
+
+class TestInteractiveUpgradeCancel(unittest.TestCase):
+    """Over SSH a SIGTERM or a dropped session (SIGHUP) cancels the A/B
+    upgrade as in batch mode, and the handlers are put back after it."""
+
+    def test_the_upgrade_runs_with_the_cancel_handler(self):
+        seen = {}
+
+        def upgrade(drive, base_url):
+            for sig in ui.CANCEL_SIGNALS:
+                seen[sig] = signal.getsignal(sig)
+            raise ui.Cancelled()
+        before = {sig: signal.getsignal(sig) for sig in ui.CANCEL_SIGNALS}
+        out = io.StringIO()
+        with mock.patch.object(ui, "ensure_root"), \
+             mock.patch.object(ui, "select_source", return_value="http://x"), \
+             mock.patch.object(ui, "enumerate_drives", return_value=[_drive()]), \
+             mock.patch.object(ui, "show_drives_with_operations",
+                               return_value=(_drive(), "upgrade")), \
+             mock.patch.object(ui, "confirm", return_value=True), \
+             mock.patch.object(ui, "do_ab_upgrade", side_effect=upgrade), \
+             mock.patch.object(ui, "_lock_for_write", side_effect=lambda d, *a: d), \
+             mock.patch.object(ui, "save_home_before_finish") as save, \
+             contextlib.redirect_stdout(out):
+            rc = ui.main()
+        self.assertEqual(rc, 130)
+        self.assertIn("Cancelled.", out.getvalue())
+        self.assertEqual(seen, {sig: ui._cancel_on_signal for sig in ui.CANCEL_SIGNALS})
+        self.assertEqual({sig: signal.getsignal(sig) for sig in ui.CANCEL_SIGNALS}, before)
+        save.assert_not_called()
 
 
 class TestClosingSummary(unittest.TestCase):
