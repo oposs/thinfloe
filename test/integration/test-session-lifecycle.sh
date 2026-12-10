@@ -68,6 +68,8 @@ STUB
 cat >"$WORK/bin/sudo" <<STUB
 #!/bin/sh
 if [ "\$1" = -n ] && [ "\$2" = "$WORK/bin/step" ]; then shift; exec "\$@"; fi
+# The add-on status rewrite before the menu has a record of its own.
+if [ "\$1" = -n ] && [ "\$2" = "$WORK/bin/addon" ]; then echo "\$3" >>"$WORK/addon.args"; exit 0; fi
 echo "\$@" >>"$WORK/sudo.args"
 [ ! -e "$WORK/sudo.fail" ]
 STUB
@@ -103,13 +105,13 @@ chmod 755 "$WORK/bin/wlopm" "$WORK/bin/swayidle" "$WORK/bin/wait-idle"
 
 # Run thinfloe-session with a menu stub that runs $1 as shell code.
 run_session() {
-    rm -f "$WORK/saved" "$WORK/foot.args" "$WORK/status" "$WORK/thinfloe-session.status" "$WORK/sudo.args" "$WORK/steps"
+    rm -f "$WORK/saved" "$WORK/foot.args" "$WORK/status" "$WORK/thinfloe-session.status" "$WORK/sudo.args" "$WORK/steps" "$WORK/addon.args"
     printf '#!/bin/sh\n%s\n' "$1" >"$WORK/bin/menu"
     chmod 755 "$WORK/bin/menu"
     env -i TF_OSD="${SESSION_OSD-/nonexistent}" PATH="$WORK/bin:/usr/bin:/bin" HOME="$WORK/home" \
         TF_STATE_DIR="$WORK/state" XDG_RUNTIME_DIR="${SESSION_XDG-$WORK}" TF_SESSION_STATUS="$WORK/thinfloe-session.status" \
         TF_MENU="$WORK/bin/menu" TF_SAVE_HOME="$WORK/bin/thinfloe-save-home" \
-        TF_SESSION_LOG="$WORK/log" TF_PLYMOUTH_STEP="$WORK/bin/step" TF_LABWC_SCALE=/bin/true \
+        TF_SESSION_LOG="$WORK/log" TF_PLYMOUTH_STEP="$WORK/bin/step" TF_ADDON="$WORK/bin/addon" TF_LABWC_SCALE=/bin/true \
         TF_SCREEN_POWER="$WORK/bin/screen-power" \
         sh "$SESSION" >/dev/null 2>"$WORK/session.err"
 }
@@ -120,6 +122,13 @@ if [[ "$(cat "$WORK/steps" 2>/dev/null)" == $'quit-retain\nmenu' ]]; then
     ok "session: Plymouth quits, picture retained, before the menu starts"
 else
     bad "session: boot screen calls were '$(cat "$WORK/steps" 2>/dev/null)'"
+fi
+# A status line left "downloading" by an add-on run that died at the last
+# logout is rewritten before the menu reads it.
+if [[ "$(cat "$WORK/addon.args" 2>/dev/null)" == status ]]; then
+    ok "session: thinfloe-addon status runs before the menu"
+else
+    bad "session: thinfloe-addon calls were '$(cat "$WORK/addon.args" 2>/dev/null)'"
 fi
 
 # The title bar scale helper starts before the menu, after a stale scale file
@@ -137,7 +146,7 @@ echo 2 >"$WORK/stale-scale"
 printf '#!/bin/sh\nsleep 0.5\nexit 0\n' >"$WORK/bin/menu"
 chmod 755 "$WORK/bin/menu"
 env -i TF_OSD="${SESSION_OSD-/nonexistent}" PATH="$WORK/bin:/usr/bin:/bin" HOME="$WORK/home" XDG_RUNTIME_DIR="$WORK" \
-    TF_MENU="$WORK/bin/menu" TF_SESSION_LOG="$WORK/log" TF_PLYMOUTH_STEP="$WORK/bin/step" \
+    TF_MENU="$WORK/bin/menu" TF_SESSION_LOG="$WORK/log" TF_PLYMOUTH_STEP="$WORK/bin/step" TF_ADDON="$WORK/bin/addon" \
     TF_SCALE_FILE="$WORK/stale-scale" TF_LABWC_SCALE="$WORK/bin/scale-helper" \
     sh "$SESSION" >/dev/null 2>&1
 if [[ ! -e "$WORK/stale-scale" ]]; then
@@ -182,7 +191,7 @@ for where in named default; do
         echo HDMI-A-1 >"$out_file"
         echo HDMI-A-1 >"$out_file.applied"
         env -i TF_OSD="${SESSION_OSD-/nonexistent}" PATH="$WORK/bin:/usr/bin:/bin" HOME="$WORK/home" XDG_RUNTIME_DIR="$WORK" \
-            TF_MENU="$WORK/bin/menu" TF_SESSION_LOG="$WORK/log" TF_PLYMOUTH_STEP="$WORK/bin/step" \
+            TF_MENU="$WORK/bin/menu" TF_SESSION_LOG="$WORK/log" TF_PLYMOUTH_STEP="$WORK/bin/step" TF_ADDON="$WORK/bin/addon" \
             TF_MENU_OUTPUT_FILE="$out_file" TF_LABWC_SCALE="$WORK/bin/output-helper" \
             sh "$SESSION" >/dev/null 2>&1
     else
@@ -190,7 +199,7 @@ for where in named default; do
         echo HDMI-A-1 >"$out_file"
         echo HDMI-A-1 >"$out_file.applied"
         env -i TF_OSD="${SESSION_OSD-/nonexistent}" PATH="$WORK/bin:/usr/bin:/bin" HOME="$WORK/home" XDG_RUNTIME_DIR="$WORK" \
-            TF_MENU="$WORK/bin/menu" TF_SESSION_LOG="$WORK/log" TF_PLYMOUTH_STEP="$WORK/bin/step" \
+            TF_MENU="$WORK/bin/menu" TF_SESSION_LOG="$WORK/log" TF_PLYMOUTH_STEP="$WORK/bin/step" TF_ADDON="$WORK/bin/addon" \
             TF_LABWC_SCALE="$WORK/bin/output-helper" \
             sh "$SESSION" >/dev/null 2>&1
     fi
@@ -213,12 +222,12 @@ for empty in unset empty; do
     rm -f "$WORK/rm.args"
     if [[ $empty == unset ]]; then
         env -i TF_OSD="${SESSION_OSD-/nonexistent}" PATH="$WORK/bin:/usr/bin:/bin" HOME="$WORK/home" TF_SESSION_STATUS="$WORK/status.file" \
-            TF_MENU="$WORK/bin/menu" TF_SESSION_LOG="$WORK/log" TF_PLYMOUTH_STEP="$WORK/bin/step" \
+            TF_MENU="$WORK/bin/menu" TF_SESSION_LOG="$WORK/log" TF_PLYMOUTH_STEP="$WORK/bin/step" TF_ADDON="$WORK/bin/addon" \
             TF_LABWC_SCALE=/bin/true sh "$SESSION" >/dev/null 2>&1
     else
         env -i TF_OSD="${SESSION_OSD-/nonexistent}" PATH="$WORK/bin:/usr/bin:/bin" HOME="$WORK/home" TF_SESSION_STATUS="$WORK/status.file" \
             XDG_RUNTIME_DIR= TF_SCALE_FILE= \
-            TF_MENU="$WORK/bin/menu" TF_SESSION_LOG="$WORK/log" TF_PLYMOUTH_STEP="$WORK/bin/step" \
+            TF_MENU="$WORK/bin/menu" TF_SESSION_LOG="$WORK/log" TF_PLYMOUTH_STEP="$WORK/bin/step" TF_ADDON="$WORK/bin/addon" \
             TF_LABWC_SCALE=/bin/true sh "$SESSION" >/dev/null 2>&1
     fi
     if ! grep -q thinfloe-scale "$WORK/rm.args" 2>/dev/null; then
@@ -614,7 +623,7 @@ start_session() { # menu-code
     chmod 755 "$WORK/bin/menu"
     set -m
     env -i TF_OSD="${SESSION_OSD-/nonexistent}" PATH="$WORK/bin:/usr/bin:/bin" HOME="$WORK/home" XDG_RUNTIME_DIR="$WORK" \
-        TF_MENU="$WORK/bin/menu" TF_SESSION_LOG="$WORK/log" TF_PLYMOUTH_STEP="$WORK/bin/step" \
+        TF_MENU="$WORK/bin/menu" TF_SESSION_LOG="$WORK/log" TF_PLYMOUTH_STEP="$WORK/bin/step" TF_ADDON="$WORK/bin/addon" \
         TF_LABWC_SCALE=/bin/true sh "$SESSION" >/dev/null 2>&1 &
     session_pid=$!
     set +m
@@ -784,7 +793,7 @@ run_profile() { # menu-status [extra env assignments...]
     env -i TF_OSD="${SESSION_OSD-/nonexistent}" PATH="$WORK/ps/bin:/usr/bin:/bin" HOME="$WORK/ps/home" \
         TF_STATE_DIR="$WORK/ps/state" XDG_RUNTIME_DIR="$WORK/ps/run" STUB_MENU_RC="$menu_rc" \
         TF_SESSION_VERDICT="$VERDICT" TF_SESSION_FAILURES="$WORK/ps/failures" \
-        TF_PLYMOUTH_STEP="$WORK/ps/step" TF_LABWC_SCALE=/bin/true TF_WAIT_KMS=/bin/true \
+        TF_PLYMOUTH_STEP="$WORK/ps/step" TF_ADDON=/bin/true TF_LABWC_SCALE=/bin/true TF_WAIT_KMS=/bin/true \
         PS_STEPS="$WORK/ps/steps" PS_OUT="$WORK/ps/out" "$@" \
         sh "$PROFILE" >"$WORK/ps/out" 2>&1
     ps_rc=$?

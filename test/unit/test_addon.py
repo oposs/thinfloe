@@ -20,7 +20,6 @@ import http.server
 import importlib.machinery
 import io
 import json
-import signal
 import tarfile
 import importlib.util
 import os
@@ -843,18 +842,6 @@ class TestStore(AddonEnv):
         self.run_cmd("status")
         self.assertEqual(self.status()[0].split("\t")[2], "failed")
 
-    def test_a_second_run_does_not_download_what_another_downloads(self):
-        self.demo_tile()
-        self.publish("1.0")
-        self.assertEqual(self.run_cmd("install", "10-demo"), 0)
-        self.publish("1.0", "1.1")
-        with mock.patch.object(ad.os, "getpid", return_value=os.getppid()):
-            ad.set_result("10-demo", "downloading", "Demo 1.1: downloading", version="1.1")
-        before = len(self.srv.requests)
-        self.assertEqual(self.run_cmd("check"), 0)
-        self.assertNotIn(("GET", "/dl/tf-demo_1.1_all.deb"), self.srv.requests[before:])
-        self.assertIn("Demo 1.1: another run is downloading it already", self.log_lines())
-
     def test_a_first_install_does_not_say_downloading_while_it_installs(self):
         self.demo_tile()
         self.publish("1.0")
@@ -877,26 +864,6 @@ class TestStore(AddonEnv):
         del self.srv.routes["/dl/"]
         self.assertEqual(self.run_cmd("check"), 75)
         self.assertEqual(self.run_cmd("update", "10-demo"), 1, "75 is for check only")
-
-    def test_sigterm_in_a_download_settles_it(self):
-        self.demo_tile()
-        self.publish("1.0")
-        self.assertEqual(self.run_cmd("install", "10-demo"), 0)
-        self.publish("1.0", "1.1")
-
-        def term(*args, **kwargs):
-            os.kill(os.getpid(), signal.SIGTERM)
-            time.sleep(5)
-
-        try:
-            with mock.patch.object(ad, "download", term):
-                self.assertEqual(self.run_cmd("check"), 1)
-        finally:
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
-            signal.signal(signal.SIGHUP, signal.SIG_DFL)
-        self.assertEqual(self.status(),
-                         ["10-demo\t1\tfailed\t1.0\t-\t1\tDemo: download interrupted"])
-        self.assertIn("thinfloe-addon check was stopped", self.log_lines())
 
     def test_up_to_date(self):
         self.demo_tile()

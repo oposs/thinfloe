@@ -74,11 +74,12 @@ defaults, and upgraded sticks keep the settings in their saved home.
   installed at once when there is no copy; the Apps row says "downloading
   X.Y" and has no button. The result file under `results/` holds the pid and
   start time of the run; a `downloading` whose run is gone reads as
-  `failed`, "download interrupted". A second run does not fetch a version
-  another live run is downloading. An install-failed of this boot is not
+  `failed`, "download interrupted". An install-failed of this boot is not
   replaced by `downloading`. A check without ids rewrites the status file
-  after each add-on, not only at its end. SIGTERM and SIGHUP (the menu at
-  logout) end a run with the status file written and exit 1. `last-check` holds the epoch of the last full check.
+  after each add-on, not only at its end. A run the menu stops at logout
+  dies at once (dpkg, in a session of its own, goes on); `thinfloe-session`
+  runs `thinfloe-addon status` before the menu starts, which rewrites the
+  file. `last-check` holds the epoch of the last full check.
 - **Log file** `/run/thinfloe/addons/log`: `epoch<TAB>text`, appended by
   every run (boot unit and timers included), also printed to stdout, kept to
   the last 500 lines. The menu shows these lines with source `add-ons`.
@@ -104,7 +105,8 @@ defaults, and upgraded sticks keep the settings in their saved home.
   down, a source that answers 404, no room on the ESP), and the service
   retries only that exit: after 15 s, then at growing intervals up to one
   hour, without limit (`Restart=no`, `RestartForceExitStatus=75`). A failed
-  install alone exits 1 and is not retried. The two
+  install alone exits 1 and is not retried; with a failed check beside it,
+  the retry installs it again. The two
   timers are separate because systemd applies `RandomizedDelaySec` to every
   firing, and on netboot the first check is what installs the add-ons. An
   update found by a check is stored as `next.*` and becomes active at the

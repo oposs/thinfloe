@@ -1751,12 +1751,7 @@ def _fetch_and_store(run: Run, a: Addon, found: Found, d: str, slot: str,
     the new version before the copy is stored; an install-failed of this
     boot is kept instead (only a working install clears it). The caller
     replaces the downloading result."""
-    r = get_result(a.id)
-    if r["state"] == "downloading" and r["pid"] != os.getpid() \
-            and _alive(r["pid"], r["start"]) and r["version"] == (found.version or ""):
-        log("%s: another run is downloading it already" % _label(a, found.version))
-        return None
-    if r["state"] != "install-failed":
+    if get_result(a.id)["state"] != "install-failed":
         set_result(a.id, "downloading", "%s: downloading" % _label(a, found.version),
                    found.urls_seen, version=found.version or "")
         write_status(run)
@@ -2143,24 +2138,6 @@ def status_lines(run: Run) -> List[str]:
     return lines
 
 
-class Stopped(BaseException):
-    """SIGTERM or SIGHUP (the menu stops a run at logout)."""
-
-
-def _stop(signum, frame):
-    raise Stopped()
-
-
-def _signals(handler) -> None:
-    """SIGTERM and SIGHUP to handler; a no-op outside the main thread
-    (the unit tests run main() in threads)."""
-    for sig in (signal.SIGTERM, signal.SIGHUP):
-        try:
-            signal.signal(sig, handler)
-        except ValueError:
-            pass
-
-
 def _settle_downloads(run: Run) -> None:
     """A download of this run that no caller finished ended in an error."""
     for a in run.addons:
@@ -2186,9 +2163,9 @@ def main(argv: List[str]) -> int:
     """Exit 0 on success, 1 on a failure that is in the log, 2 on misuse.
     check exits 75 (EX_TEMPFAIL) when a check or download failed, also if
     something else failed too; thinfloe-addon-check.service retries it.
-    Other commands exit 1 then.
-    SIGTERM and SIGHUP end the run through Stopped, so the status file is
-    still written."""
+    Other commands exit 1 then. A run killed by a signal writes nothing more;
+    its downloading result reads as interrupted once its pid is gone, at the
+    next status write (thinfloe-session runs status before the menu)."""
     if not argv or argv[0] not in COMMANDS:
         print(USAGE, file=sys.stderr)
         return 2
@@ -2206,8 +2183,6 @@ def main(argv: List[str]) -> int:
     if cmd == "status":
         sys.stdout.write(write_status(run))
         return 0
-    _signals(_stop)
-    stopped = False
     try:
         if cmd == "boot":
             cmd_boot(run)
@@ -2222,14 +2197,10 @@ def main(argv: List[str]) -> int:
     except OSError as e:
         log("thinfloe-addon %s failed: %s" % (cmd, e))
         run.failed = True
-    except Stopped:
-        log("thinfloe-addon %s was stopped" % cmd)
-        run.failed = stopped = True
     finally:
-        _signals(signal.SIG_IGN)
         _settle_downloads(run)
         write_status(run)
-    if run.retry and cmd == "check" and not stopped:
+    if run.retry and cmd == "check":
         return 75
     return 1 if run.failed or run.retry else 0
 
