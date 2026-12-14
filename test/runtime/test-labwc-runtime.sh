@@ -1849,9 +1849,10 @@ mk_check $? "once pactl subscribe runs again, a speaker that drifted is put back
 # tile that must raise it again: a rule in a copy of rc.xml moves it to
 # HEADLESS-2. Windowed: the tile opens Settings active; with foot focused the
 # tile brings the same window back (no second one); minimised, Settings is a
-# folded window that --unfold brings back; Restart closes Settings and opens
-# the dialog, which stays above foot when foot is focused (no magenta where
-# foot is) and closes on Stay (432,405: the dialog is 510x173, centred).
+# folded window that --unfold brings back, and minimised again, one the tile
+# brings back; Restart closes Settings and opens the dialog, which stays
+# above foot when foot is focused (no magenta where foot is) and closes on
+# Stay, clicked where the dialog's debug line puts its label.
 # Fullscreen: Settings is open when the unanswered TF_MENU_DEBUG_MOVE
 # replaces the grid behind a fullscreen foot, which keeps the keyboard;
 # Settings is neither closed nor opened again. TF_RUNTIME_MENU names a
@@ -1909,6 +1910,14 @@ else
     thinfloe-menu --unfold thinfloe-settings; echo "unfold_rc=$?"
     upto 3 logged "thinfloe-menu: unfolded: thinfloe-settings Settings" && echo unfolded=yes || echo unfolded=no
     wlrctl toplevel find app_id:thinfloe-settings state:minimized && echo minimized=yes || echo minimized=no
+    wlrctl toplevel minimize app_id:thinfloe-settings
+    upto 3 wlrctl toplevel find app_id:thinfloe-settings state:minimized && echo min_again=yes || echo min_again=no
+    click 640 240
+    upto 3 active thinfloe-settings && echo tile_unminimized=active || echo tile_unminimized=inactive
+    wlrctl toplevel find app_id:thinfloe-settings state:minimized && echo tile_minimized=yes || echo tile_minimized=no
+    echo "tile_windows=$(thinfloe-menu --windows | grep -c "^thinfloe-settings	")"
+    echo "tile_opens=$(count "thinfloe-menu[settings]: opened")"
+    echo "tile_folds=$(grep -c "^thinfloe-menu: \(un\)\?folded: thinfloe-settings " /tmp/m.err)"
     click 863 240
     upto 5 logged "thinfloe-menu[dialog]: opened" && echo dialog_opened=yes || echo dialog_opened=no
     upto 3 logged "thinfloe-menu[settings]: closed" && echo settings_closed=yes || echo settings_closed=no
@@ -1917,7 +1926,15 @@ else
     upto 3 active foot && echo foot_over=active || echo foot_over=inactive
     sleep 0.5
     python3 /tmp/px.py dialog foot=500,300,780,440#ff00ff
-    click 432 405
+    # The Stay button: its place in the dialog from the label line, the
+    # dialog centred on HEADLESS-1 by labwc at its configured size.
+    upto 3 grep -q "^thinfloe-menu\[dialog\]: label Stay at " /tmp/m.err && echo stay_label=yes || echo stay_label=no
+    dsize=$(grep -o "^thinfloe-menu\[dialog\]: configure [0-9]*x[0-9]*$" /tmp/m.err | tail -1 | grep -o "[0-9]*x[0-9]*$")
+    stay=$(grep "^thinfloe-menu\[dialog\]: label Stay at " /tmp/m.err | tail -1 | sed "s/.* at //")
+    dw=${dsize%x*} dh=${dsize#*x}
+    sx=$(( (1280 - ${dw:-0}) / 2 + ${stay%,*} )) sy=$(( (720 - ${dh:-0}) / 2 + ${stay#*,} ))
+    echo "stay_at=$sx,$sy"
+    click "$sx" "$sy"
     upto 3 logged "thinfloe-menu[dialog]: closed" && echo dialog_closed=yes || echo dialog_closed=no
     kill -0 $mpid && echo menu_alive=yes || echo menu_alive=no
     kill $mpid
@@ -1976,11 +1993,13 @@ run_panel_case() {
     pn_check $? "panels: with another window focused, the Settings tile brings the open Settings window back, no second one"
     pn_ok folded=yes && pn_ok unfold_rc=0 && pn_ok unfolded=yes && pn_ok minimized=no
     pn_check $? "panels: a minimised Settings window is a folded window, and --unfold brings it back"
+    pn_ok min_again=yes && pn_ok tile_unminimized=active && pn_ok tile_minimized=no && pn_ok tile_windows=1 && pn_ok tile_opens=1
+    pn_check $? "panels: the Settings tile brings a minimised Settings window back, no second one"
     pn_ok dialog_opened=yes && pn_ok settings_closed=yes && pn_ok settings_left=no
     pn_check $? "panels: Restart closes Settings and opens the dialog in a window of its own"
     pn_ok foot_over=active && pn_ok 'px dialog foot=none'
     pn_check $? "panels: the dialog stays above a window that takes the focus"
-    pn_ok dialog_closed=yes && pn_ok menu_alive=yes
+    pn_ok stay_label=yes && pn_ok dialog_closed=yes && pn_ok menu_alive=yes
     pn_check $? "panels: Stay closes the dialog and the menu goes on"
 }
 run_panel_case windowed

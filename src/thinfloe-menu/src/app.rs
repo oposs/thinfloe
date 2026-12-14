@@ -175,6 +175,8 @@ struct Win {
     covered: bool,
     /// The title the window has; the dialog's follows its question.
     title: String,
+    /// The dialog's label lines last logged under TF_MENU_DEBUG.
+    labels: Vec<String>,
     /// The size last asked of the compositor for the dialog, which fits its
     /// card: asked once per change, whatever the compositor makes of it.
     asked: Option<PhysicalSize<u32>>,
@@ -1248,6 +1250,28 @@ fn close_event(kind: WinKind, question_up: bool) -> Option<ui::UiEvent> {
 
 /// The size in points of what a pass drew: the dialog's card, which its
 /// window fits. `None` when nothing was drawn.
+/// Where each text of a pass sits, for the debug lines of the dialog:
+/// `label <text> at <x>,<y>`, the centre in window pixels at `ppp` pixels
+/// per point. A client knows no place on the screen; the runtime test adds
+/// the window's place and clicks a dialog button by its label.
+fn label_lines(shapes: &[egui::epaint::ClippedShape], ppp: f32) -> Vec<String> {
+    shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) => {
+                let text: String = t.galley.rows.iter().map(|r| r.text()).collect();
+                let at = t.galley.rect.translate(t.pos.to_vec2()).center();
+                Some(format!(
+                    "label {text} at {},{}",
+                    (at.x * ppp).round() as i64,
+                    (at.y * ppp).round() as i64
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn drawn_size(shapes: &[egui::epaint::ClippedShape]) -> Option<egui::Vec2> {
     shapes
         .iter()
@@ -1819,6 +1843,15 @@ impl App {
             ui::show_window(kind, ui, menu, &win.icons, &win.chrome, now)
         });
         win.egui.handle_platform_output(&win.window, out.platform_output);
+        if debug && kind == WinKind::Dialog && !settling {
+            let lines = label_lines(&out.shapes, out.pixels_per_point);
+            if lines != win.labels {
+                for line in &lines {
+                    eprintln!("thinfloe-menu[{}]: {line}", win.tag());
+                }
+                win.labels = lines;
+            }
+        }
         // The dialog window is as big as its card.
         if kind == WinKind::Dialog
             && !settling
@@ -2163,6 +2196,7 @@ impl App {
             frame_due: None,
             covered: false,
             title,
+            labels: Vec::new(),
             asked,
         })
     }
@@ -2545,6 +2579,34 @@ mod tests {
     use crate::upgrade_proto::Msg;
     use std::path::Path;
     use std::sync::mpsc;
+
+    #[test]
+    fn label_lines_name_each_text_at_its_centre_in_pixels() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))),
+            ..Default::default()
+        };
+        let mut shapes = Vec::new();
+        // The first pass loads the fonts; the second draws with them.
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                ui.put(
+                    egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(80.0, 30.0)),
+                    egui::Button::new("Stay"),
+                );
+            });
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        let lines = label_lines(&shapes, 2.0);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let at = lines[0].strip_prefix("label Stay at ").expect("the label line");
+        let (x, y) = at.split_once(',').expect("x,y");
+        let (x, y): (i64, i64) = (x.parse().unwrap(), y.parse().unwrap());
+        // The centre of the button, 50,35 points, at 2 pixels per point.
+        assert!((x - 100).abs() <= 2 && (y - 70).abs() <= 2, "{at}");
+    }
 
     #[test]
     fn window_plan_opens_and_closes_what_is_wanted() {
