@@ -1519,7 +1519,7 @@ impl App {
             let mut under = input.clone();
             under.events.clear();
             let mut out = self.ctx.run_ui(under, |ui| {
-                ui::show_screen(ui, &self.cfg.menu, &live.icons, &live.chrome, now);
+                ui::show_beneath(ui, &self.cfg.menu, &live.icons, &live.chrome, now);
             });
             live.textures.apply_set(&out.textures_delta);
             let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
@@ -1531,7 +1531,7 @@ impl App {
             live.painted = true;
         }
         let (mut out, events) = run_passes(&self.ctx, input, |ui| {
-            ui::show(ui, &self.cfg.menu, &live.icons, &live.chrome, now)
+            ui::show_single_window(ui, &self.cfg.menu, &live.icons, &live.chrome, now)
         });
         live.egui.handle_platform_output(&live.window, out.platform_output);
 

@@ -13,6 +13,7 @@ use crate::screentab;
 use crate::settings::{self, RowButton, SettingsEvent, SettingsTab};
 use crate::tiles::{Action, Origin, Tile};
 use crate::upgrade::UpgradeEvent;
+use crate::winkind::WinKind;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align2, Color32, ColorImage, FontId, Rect, Sense, Stroke, StrokeKind, TextFormat, TextureHandle, Ui, UiBuilder,
@@ -587,262 +588,64 @@ fn pointing_hand(ctx: &egui::Context) {
     }
 }
 
-/// Draw one frame.
-pub fn show(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, now: Instant) -> Option<UiEvent> {
+/// Draw one frame of the window `kind`.
+pub fn show_window(
+    kind: WinKind,
+    ui: &mut Ui,
+    menu: &Menu,
+    icons: &[Option<Icon>],
+    chrome: &Chrome,
+    now: Instant,
+) -> Option<UiEvent> {
     pointing_hand(ui.ctx());
+    match kind {
+        WinKind::Grid => show_grid(ui, menu, icons, chrome, now),
+        WinKind::Settings => show_settings_window(ui, menu, icons, chrome, now),
+        WinKind::FloeStore => show_store_window(ui, menu, icons, chrome, now),
+        WinKind::Dialog => show_dialog_window(ui, menu, icons, chrome, now),
+    }
+}
+
+/// The grid window: header, tiles, status area, folded-window strip and log,
+/// and over them the retry question.
+pub fn show_grid(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, now: Instant) -> Option<UiEvent> {
     // The clock changes on the minute and at no other time.
     ui.ctx().request_repaint_after(until_next_minute(
         chrome.wall.unwrap_or_else(std::time::SystemTime::now),
     ));
-    let (verb, verbing) = ending_words(menu.ending);
-    // No background fill here: the canvas restores the page colour itself,
-    // and while the dialog is up it holds the frozen grid, which a fill
-    // would erase. Only the dialog is drawn then.
-    match &menu.logout {
-        Some(Logout::Confirm) => {
-            let mut chose = None;
-            let root_jobs = menu.root_jobs();
-            let work = RootWork::of(menu);
-            let title = if menu.jobs.is_empty() {
-                work.title()
-            } else {
-                "Programs are still running".to_string()
-            };
-            dialog(ui, &title, |ui, t| {
-                for job in &menu.jobs {
-                    ui.label(egui::RichText::new(&job.name).color(t.palette().foreground));
-                }
-                for job in &root_jobs {
-                    ui.label(egui::RichText::new(job).color(t.palette().foreground));
-                }
-                if !menu.jobs.is_empty() {
-                    ui.label(
-                        egui::RichText::new("They are stopped before the home directory is saved.")
-                            .color(t.palette().muted_foreground),
-                    );
-                }
-                if !root_jobs.is_empty() {
-                    let what = work.finished();
-                    ui.label(
-                        egui::RichText::new(format!("{what} before you {verb}.")).color(t.palette().muted_foreground),
-                    );
-                }
-                ui.add_space(brand::DIALOG_BUTTONS_GAP);
-                ui.horizontal(|ui| {
-                    if ui.add(Button::new("Stay")).clicked() {
-                        chose = Some(Choice::Stay);
-                    }
-                    let leave = if menu.jobs.is_empty() {
-                        format!("{} when done", capitalized(verb))
-                    } else {
-                        format!("Stop them and {verb}")
-                    };
-                    if ui.add(Button::new(leave).variant(ButtonVariant::Destructive)).clicked() {
-                        chose = Some(Choice::StopAndLeave);
-                    }
-                });
-            });
-            return chose.map(UiEvent::Chose);
-        }
-        Some(Logout::WaitAddons) => {
-            let mut chose = None;
-            let what = RootWork::of(menu).waits();
-            dialog(ui, &format!("Waiting for {what} before {verbing}"), |ui, t| {
-                for job in menu.root_jobs() {
-                    ui.label(egui::RichText::new(job).color(t.palette().muted_foreground));
-                }
-                // Stopping a fresh install after its first byte leaves a
-                // stick that does not start; before it, the stick is as it was.
-                if menu.ending != Action::Logout
-                    && menu.upgrade.fresh_touched()
-                    && let Some(drive) = menu.upgrade.job_drive()
-                {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "If you {verb} anyway, {drive} will not start until it is written again."
-                        ))
-                        .color(t.role(role::WARN)),
-                    );
-                }
-                ui.add_space(brand::DIALOG_BUTTONS_GAP);
-                ui.horizontal(|ui| {
-                    if ui.add(Button::new("Stay")).clicked() {
-                        chose = Some(Choice::Stay);
-                    }
-                    // Log out keeps the system running: a dpkg cut short
-                    // would stay half-installed, so it only waits.
-                    if menu.ending != Action::Logout
-                        && ui
-                            .add(
-                                Button::new(format!("{} anyway", capitalized(verb)))
-                                    .variant(ButtonVariant::Destructive),
-                            )
-                            .clicked()
-                    {
-                        chose = Some(Choice::LeaveAnyway);
-                    }
-                });
-            });
-            return chose.map(UiEvent::Chose);
-        }
-        Some(Logout::StoppingAddons { go_at }) => {
-            let title = RootWork::of(menu).stopping();
-            dialog(ui, &title, |ui, t| {
-                for job in menu.root_jobs() {
-                    ui.label(egui::RichText::new(job).color(t.palette().muted_foreground));
-                }
-            });
-            // Wake for the deadline; the jobs ending arrive as events.
-            ui.ctx()
-                .request_repaint_after(go_at.saturating_duration_since(now).min(Duration::from_secs(1)));
-            return None;
-        }
-        Some(Logout::Stopping { kill_at, killed }) => {
-            dialog(ui, "Stopping programs", |ui, t| {
-                for job in &menu.jobs {
-                    ui.label(egui::RichText::new(&job.name).color(t.palette().muted_foreground));
-                }
-            });
-            // Wake for the SIGKILL deadline without any input. After it,
-            // every remaining step arrives as a job event, which redraws;
-            // asking here would redraw at full speed until then.
-            if !killed {
-                ui.ctx()
-                    .request_repaint_after(kill_at.saturating_duration_since(now).min(Duration::from_secs(1)));
-            }
-            return None;
-        }
-        Some(Logout::WaitSave) => {
-            dialog(ui, &format!("Saving your home directory before {verbing}"), |ui, t| {
-                ui.label(
-                    egui::RichText::new("Waiting for the backup that is running.").color(t.palette().muted_foreground),
-                );
-            });
-            return None;
-        }
-        Some(Logout::Saving { since }) => {
-            dialog(ui, &format!("Saving your home directory before {verbing}"), |ui, t| {
-                ui.label(
-                    egui::RichText::new(elapsed(now.duration_since(*since)))
-                        .size(brand::TIMER_PT)
-                        .monospace()
-                        .color(t.palette().ring),
-                );
-                ui.label(
-                    egui::RichText::new("On a network-booted machine this can take a minute.")
-                        .color(t.palette().muted_foreground),
-                );
-            });
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
-            return None;
-        }
-        Some(Logout::Ejecting { since }) => {
-            dialog(ui, &format!("Writing to {} …", menu.flushing_names()), |ui, t| {
-                ui.label(
-                    egui::RichText::new(elapsed(now.duration_since(*since)))
-                        .size(brand::TIMER_PT)
-                        .monospace()
-                        .color(t.palette().ring),
-                );
-                ui.label(
-                    egui::RichText::new(format!("{} released before {verbing}.", menu.flushing_subject()))
-                        .color(t.palette().muted_foreground),
-                );
-            });
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
-            return None;
-        }
-        Some(Logout::EjectFailed { message }) => {
-            let mut chose = None;
-            dialog(ui, &format!("{} was not released", menu.flushing_noun()), |ui, t| {
-                ui.label(egui::RichText::new(message).color(t.role(role::WARN)));
-                ui.label(
-                    egui::RichText::new(format!("If you {verb} now, data not yet written to it can be lost."))
-                        .color(t.palette().muted_foreground),
-                );
-                ui.add_space(brand::DIALOG_BUTTONS_GAP);
-                ui.horizontal(|ui| {
-                    if ui.add(Button::new("Stay")).clicked() {
-                        chose = Some(Choice::EjectWait);
-                    }
-                    if ui
-                        .add(Button::new(format!("{} anyway", capitalized(verb))).variant(ButtonVariant::Destructive))
-                        .clicked()
-                    {
-                        chose = Some(Choice::EjectGoOn);
-                    }
-                });
-            });
-            return chose.map(UiEvent::Chose);
-        }
-        Some(Logout::Leaving { until }) => {
-            dialog(ui, "Home directory saved", |ui, t| {
-                ui.label(egui::RichText::new(format!("{}.", capitalized(verbing))).color(t.palette().muted_foreground));
-            });
-            ui.ctx().request_repaint_after(until.saturating_duration_since(now));
-            return None;
-        }
-        Some(Logout::Failed { message }) => {
-            let mut chose = None;
-            dialog(ui, "Your home directory was not saved", |ui, t| {
-                ui.label(egui::RichText::new(message).color(t.role(role::WARN)));
-                ui.label(
-                    egui::RichText::new(format!("If you {verb} now, the changes since the last save are lost."))
-                        .color(t.palette().muted_foreground),
-                );
-                ui.add_space(brand::DIALOG_BUTTONS_GAP);
-                ui.horizontal(|ui| {
-                    if ui.add(Button::new("Stay")).clicked() {
-                        chose = Some(Choice::Stay);
-                    }
-                    if ui
-                        .add(Button::new(format!("{} anyway", capitalized(verb))).variant(ButtonVariant::Destructive))
-                        .clicked()
-                    {
-                        chose = Some(Choice::LeaveAnyway);
-                    }
-                });
-            });
-            return chose.map(UiEvent::Chose);
-        }
-        None => {}
-    }
-    // The 15-second question comes before the retry question: it goes
-    // back on its own when nobody answers.
-    if crate::monitors_ui::dialog_open(&menu.monitors) {
-        return crate::monitors_ui::keep_dialog(ui, &menu.monitors, now)
-            .map(|e| UiEvent::Settings(SettingsEvent::Monitors(e)));
-    }
-    if let Some(r) = &menu.retry {
-        let mut chose = None;
-        let text = match &r.message {
-            Some(m) => format!("{} could not be installed: {m}", r.name),
-            None => format!("{} could not be installed.", r.name),
-        };
-        dialog(ui, "Add-on not installed", |ui, t| {
-            ui.label(egui::RichText::new(text).color(t.role(role::WARN)));
-            ui.label(egui::RichText::new("FloeStore shows it as well.").color(t.palette().muted_foreground));
-            ui.add_space(brand::DIALOG_BUTTONS_GAP);
-            ui.horizontal(|ui| {
-                if ui.add(Button::new("Retry")).clicked() {
-                    chose = Some(true);
-                }
-                if ui.add(Button::new("Later").variant(ButtonVariant::Secondary)).clicked() {
-                    chose = Some(false);
-                }
-            });
-        });
-        return chose.map(UiEvent::Retry);
-    }
-    if menu.eject.panel_open {
-        return crate::eject_ui::show(ui, menu).map(UiEvent::Eject);
-    }
-    show_screen(ui, menu, icons, chrome, now)
+    // The question is modal: the grid under it takes no clicks.
+    let event = ui
+        .add_enabled_ui(menu.retry.is_none(), |ui| draw_grid(ui, menu, icons, chrome, now))
+        .inner;
+    retry_dialog(ui, menu).or(event)
 }
 
-/// The screen without a dialog: the grid, Settings or Upgrade, with the
-/// header, the log and the strip. A dialog freezes this, dimmed, behind it.
-pub fn show_screen(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, now: Instant) -> Option<UiEvent> {
+/// The retry question of a failed add-on install, as a card.
+pub(crate) fn retry_dialog(ui: &Ui, menu: &Menu) -> Option<UiEvent> {
+    let r = menu.retry.as_ref()?;
+    let mut chose = None;
+    let text = match &r.message {
+        Some(m) => format!("{} could not be installed: {m}", r.name),
+        None => format!("{} could not be installed.", r.name),
+    };
+    dialog(ui, "Add-on not installed", |ui, t| {
+        ui.label(egui::RichText::new(text).color(t.role(role::WARN)));
+        ui.label(egui::RichText::new("FloeStore shows it as well.").color(t.palette().muted_foreground));
+        ui.add_space(brand::DIALOG_BUTTONS_GAP);
+        ui.horizontal(|ui| {
+            if ui.add(Button::new("Retry")).clicked() {
+                chose = Some(true);
+            }
+            if ui.add(Button::new("Later").variant(ButtonVariant::Secondary)).clicked() {
+                chose = Some(false);
+            }
+        });
+    });
+    chose.map(UiEvent::Retry)
+}
+
+/// The grid window without a question over it.
+fn draw_grid(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, now: Instant) -> Option<UiEvent> {
     let shown = menu.visible_tiles();
     let sources = menu.status_sources();
     let short = short_screen(ui.max_rect().height());
@@ -858,21 +661,6 @@ pub fn show_screen(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Ch
         .strip
         .and_then(|r| show_strip(ui, menu, icons, r))
         .map(UiEvent::Unfold);
-    if menu.settings_open {
-        let preview = crate::statustab_ui::PreviewPlace {
-            cell: l.tile,
-            short,
-            covered: chrome.covered,
-        };
-        let event = show_settings(ui, menu, l.area, preview, now);
-        show_log(ui, &menu.log, l.log);
-        return event.map(UiEvent::Settings).or(unfold);
-    }
-    if menu.store_open {
-        let event = crate::floestore_ui::show(ui, menu, icons, l.area);
-        show_log(ui, &menu.log, l.log);
-        return event.or(unfold);
-    }
     let mut clicked = None;
     let mut grid_ui = ui.new_child(UiBuilder::new().max_rect(l.tiles));
     solid_scroll(
@@ -939,6 +727,387 @@ pub fn show_screen(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Ch
     }
     show_log(ui, &menu.log, l.log);
     clicked.or(unfold)
+}
+
+/// The room of a panel window: the area for the panel and the log at the
+/// foot, which has the grid window's height rule.
+pub fn panel_layout(rect: Rect) -> (Rect, Rect) {
+    let log_min = LOG_MIN_ROWS as f32 * LOG_ROW + 2.0 * LOG_PAD;
+    let log_h = (rect.height() * LOG_SHARE).max(log_min);
+    let log = Rect::from_min_max(
+        pos2(rect.left() + GAP, (rect.bottom() - GAP - log_h).max(rect.top())),
+        pos2(rect.right() - GAP, rect.bottom() - GAP),
+    );
+    let area = Rect::from_min_max(rect.min, pos2(rect.right(), log.top()));
+    (area, log)
+}
+
+/// The page colour under a panel window.
+fn fill_page(ui: &Ui, rect: Rect) {
+    let t = Theme::current(ui.ctx());
+    ui.painter().rect_filled(rect, 0.0, t.palette().background);
+}
+
+/// The Settings window: the panel with the log at its foot, and over it the
+/// Screen tab's *Keep this arrangement?* question.
+pub fn show_settings_window(
+    ui: &mut Ui,
+    menu: &Menu,
+    _icons: &[Option<Icon>],
+    chrome: &Chrome,
+    now: Instant,
+) -> Option<UiEvent> {
+    let rect = ui.max_rect();
+    fill_page(ui, rect);
+    let asking = crate::monitors_ui::dialog_open(&menu.monitors);
+    // The question is modal: the panel under it takes no clicks.
+    let event = ui
+        .add_enabled_ui(!asking, |ui| draw_settings_window(ui, menu, chrome, now))
+        .inner;
+    if asking {
+        return crate::monitors_ui::keep_dialog(ui, &menu.monitors, now)
+            .map(|e| UiEvent::Settings(SettingsEvent::Monitors(e)));
+    }
+    event
+}
+
+/// The Settings window without a question over it.
+fn draw_settings_window(ui: &mut Ui, menu: &Menu, chrome: &Chrome, now: Instant) -> Option<UiEvent> {
+    let rect = ui.max_rect();
+    let (area, log) = panel_layout(rect);
+    let short = short_screen(rect.height());
+    // The Status tab's preview shows cells of the size the grid window gives them.
+    let cell = layout(rect, menu.visible_tiles().len(), 0, 0, 0).tile;
+    let preview = crate::statustab_ui::PreviewPlace {
+        cell,
+        short,
+        covered: chrome.covered,
+    };
+    let event = show_settings(ui, menu, area, preview, now);
+    show_log(ui, &menu.log, log);
+    event.map(UiEvent::Settings)
+}
+
+/// The FloeStore window: the panel with the log at its foot.
+pub fn show_store_window(
+    ui: &mut Ui,
+    menu: &Menu,
+    icons: &[Option<Icon>],
+    _chrome: &Chrome,
+    _now: Instant,
+) -> Option<UiEvent> {
+    let rect = ui.max_rect();
+    fill_page(ui, rect);
+    draw_store_window(ui, menu, icons)
+}
+
+/// The FloeStore window without the page fill.
+fn draw_store_window(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>]) -> Option<UiEvent> {
+    let (area, log) = panel_layout(ui.max_rect());
+    let event = crate::floestore_ui::show(ui, menu, icons, area);
+    show_log(ui, &menu.log, log);
+    event
+}
+
+/// The heading of the dialog window, which is also its title: the question
+/// of the end of the session, or the Eject panel's. `None` when no dialog
+/// is wanted.
+pub fn dialog_title(menu: &Menu) -> Option<String> {
+    let (_, verbing) = ending_words(menu.ending);
+    if let Some(logout) = &menu.logout {
+        return Some(match logout {
+            Logout::Confirm if menu.jobs.is_empty() => RootWork::of(menu).title(),
+            Logout::Confirm => "Programs are still running".to_string(),
+            Logout::WaitAddons => format!("Waiting for {} before {verbing}", RootWork::of(menu).waits()),
+            Logout::StoppingAddons { .. } => RootWork::of(menu).stopping(),
+            Logout::Stopping { .. } => "Stopping programs".to_string(),
+            Logout::WaitSave | Logout::Saving { .. } => format!("Saving your home directory before {verbing}"),
+            Logout::Ejecting { .. } => format!("Writing to {} …", menu.flushing_names()),
+            Logout::EjectFailed { .. } => format!("{} was not released", menu.flushing_noun()),
+            Logout::Leaving { .. } => "Home directory saved".to_string(),
+            Logout::Failed { .. } => "Your home directory was not saved".to_string(),
+        });
+    }
+    menu.eject.panel_open.then(|| crate::eject_ui::TITLE.to_string())
+}
+
+/// The dialog window: the end-of-session question or the Eject panel, as a
+/// card in the middle of the window. No fill: the window is as big as the
+/// card, and in the one-window stand-in the canvas holds the frozen frame.
+pub fn show_dialog_window(
+    ui: &mut Ui,
+    menu: &Menu,
+    _icons: &[Option<Icon>],
+    _chrome: &Chrome,
+    now: Instant,
+) -> Option<UiEvent> {
+    let (verb, verbing) = ending_words(menu.ending);
+    let title = dialog_title(menu).unwrap_or_default();
+    // No background fill here: the canvas restores the page colour itself,
+    // and while the dialog is up it holds the frozen grid, which a fill
+    // would erase. Only the dialog is drawn then.
+    match &menu.logout {
+        Some(Logout::Confirm) => {
+            let mut chose = None;
+            let root_jobs = menu.root_jobs();
+            let work = RootWork::of(menu);
+            dialog(ui, &title, |ui, t| {
+                for job in &menu.jobs {
+                    ui.label(egui::RichText::new(&job.name).color(t.palette().foreground));
+                }
+                for job in &root_jobs {
+                    ui.label(egui::RichText::new(job).color(t.palette().foreground));
+                }
+                if !menu.jobs.is_empty() {
+                    ui.label(
+                        egui::RichText::new("They are stopped before the home directory is saved.")
+                            .color(t.palette().muted_foreground),
+                    );
+                }
+                if !root_jobs.is_empty() {
+                    let what = work.finished();
+                    ui.label(
+                        egui::RichText::new(format!("{what} before you {verb}.")).color(t.palette().muted_foreground),
+                    );
+                }
+                ui.add_space(brand::DIALOG_BUTTONS_GAP);
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new("Stay")).clicked() {
+                        chose = Some(Choice::Stay);
+                    }
+                    let leave = if menu.jobs.is_empty() {
+                        format!("{} when done", capitalized(verb))
+                    } else {
+                        format!("Stop them and {verb}")
+                    };
+                    if ui.add(Button::new(leave).variant(ButtonVariant::Destructive)).clicked() {
+                        chose = Some(Choice::StopAndLeave);
+                    }
+                });
+            });
+            return chose.map(UiEvent::Chose);
+        }
+        Some(Logout::WaitAddons) => {
+            let mut chose = None;
+            dialog(ui, &title, |ui, t| {
+                for job in menu.root_jobs() {
+                    ui.label(egui::RichText::new(job).color(t.palette().muted_foreground));
+                }
+                // Stopping a fresh install after its first byte leaves a
+                // stick that does not start; before it, the stick is as it was.
+                if menu.ending != Action::Logout
+                    && menu.upgrade.fresh_touched()
+                    && let Some(drive) = menu.upgrade.job_drive()
+                {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "If you {verb} anyway, {drive} will not start until it is written again."
+                        ))
+                        .color(t.role(role::WARN)),
+                    );
+                }
+                ui.add_space(brand::DIALOG_BUTTONS_GAP);
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new("Stay")).clicked() {
+                        chose = Some(Choice::Stay);
+                    }
+                    // Log out keeps the system running: a dpkg cut short
+                    // would stay half-installed, so it only waits.
+                    if menu.ending != Action::Logout
+                        && ui
+                            .add(
+                                Button::new(format!("{} anyway", capitalized(verb)))
+                                    .variant(ButtonVariant::Destructive),
+                            )
+                            .clicked()
+                    {
+                        chose = Some(Choice::LeaveAnyway);
+                    }
+                });
+            });
+            return chose.map(UiEvent::Chose);
+        }
+        Some(Logout::StoppingAddons { go_at }) => {
+            dialog(ui, &title, |ui, t| {
+                for job in menu.root_jobs() {
+                    ui.label(egui::RichText::new(job).color(t.palette().muted_foreground));
+                }
+            });
+            // Wake for the deadline; the jobs ending arrive as events.
+            ui.ctx()
+                .request_repaint_after(go_at.saturating_duration_since(now).min(Duration::from_secs(1)));
+            return None;
+        }
+        Some(Logout::Stopping { kill_at, killed }) => {
+            dialog(ui, &title, |ui, t| {
+                for job in &menu.jobs {
+                    ui.label(egui::RichText::new(&job.name).color(t.palette().muted_foreground));
+                }
+            });
+            // Wake for the SIGKILL deadline without any input. After it,
+            // every remaining step arrives as a job event, which redraws;
+            // asking here would redraw at full speed until then.
+            if !killed {
+                ui.ctx()
+                    .request_repaint_after(kill_at.saturating_duration_since(now).min(Duration::from_secs(1)));
+            }
+            return None;
+        }
+        Some(Logout::WaitSave) => {
+            dialog(ui, &title, |ui, t| {
+                ui.label(
+                    egui::RichText::new("Waiting for the backup that is running.").color(t.palette().muted_foreground),
+                );
+            });
+            return None;
+        }
+        Some(Logout::Saving { since }) => {
+            dialog(ui, &title, |ui, t| {
+                ui.label(
+                    egui::RichText::new(elapsed(now.duration_since(*since)))
+                        .size(brand::TIMER_PT)
+                        .monospace()
+                        .color(t.palette().ring),
+                );
+                ui.label(
+                    egui::RichText::new("On a network-booted machine this can take a minute.")
+                        .color(t.palette().muted_foreground),
+                );
+            });
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            return None;
+        }
+        Some(Logout::Ejecting { since }) => {
+            dialog(ui, &title, |ui, t| {
+                ui.label(
+                    egui::RichText::new(elapsed(now.duration_since(*since)))
+                        .size(brand::TIMER_PT)
+                        .monospace()
+                        .color(t.palette().ring),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{} released before {verbing}.", menu.flushing_subject()))
+                        .color(t.palette().muted_foreground),
+                );
+            });
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            return None;
+        }
+        Some(Logout::EjectFailed { message }) => {
+            let mut chose = None;
+            dialog(ui, &title, |ui, t| {
+                ui.label(egui::RichText::new(message).color(t.role(role::WARN)));
+                ui.label(
+                    egui::RichText::new(format!("If you {verb} now, data not yet written to it can be lost."))
+                        .color(t.palette().muted_foreground),
+                );
+                ui.add_space(brand::DIALOG_BUTTONS_GAP);
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new("Stay")).clicked() {
+                        chose = Some(Choice::EjectWait);
+                    }
+                    if ui
+                        .add(Button::new(format!("{} anyway", capitalized(verb))).variant(ButtonVariant::Destructive))
+                        .clicked()
+                    {
+                        chose = Some(Choice::EjectGoOn);
+                    }
+                });
+            });
+            return chose.map(UiEvent::Chose);
+        }
+        Some(Logout::Leaving { until }) => {
+            dialog(ui, &title, |ui, t| {
+                ui.label(egui::RichText::new(format!("{}.", capitalized(verbing))).color(t.palette().muted_foreground));
+            });
+            ui.ctx().request_repaint_after(until.saturating_duration_since(now));
+            return None;
+        }
+        Some(Logout::Failed { message }) => {
+            let mut chose = None;
+            dialog(ui, &title, |ui, t| {
+                ui.label(egui::RichText::new(message).color(t.role(role::WARN)));
+                ui.label(
+                    egui::RichText::new(format!("If you {verb} now, the changes since the last save are lost."))
+                        .color(t.palette().muted_foreground),
+                );
+                ui.add_space(brand::DIALOG_BUTTONS_GAP);
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new("Stay")).clicked() {
+                        chose = Some(Choice::Stay);
+                    }
+                    if ui
+                        .add(Button::new(format!("{} anyway", capitalized(verb))).variant(ButtonVariant::Destructive))
+                        .clicked()
+                    {
+                        chose = Some(Choice::LeaveAnyway);
+                    }
+                });
+            });
+            return chose.map(UiEvent::Chose);
+        }
+        None => {}
+    }
+    if menu.eject.panel_open {
+        return crate::eject_ui::show(ui, menu).map(UiEvent::Eject);
+    }
+    None
+}
+
+/// Stand-in until each window kind has a window of its own: the one
+/// window's kind by the state of `menu`, in the order the questions came
+/// before the split.
+pub(crate) fn single_window_kind(menu: &Menu) -> WinKind {
+    let want = menu.windows_wanted();
+    if menu.logout.is_some() {
+        WinKind::Dialog
+    } else if crate::monitors_ui::dialog_open(&menu.monitors) {
+        WinKind::Settings
+    } else if menu.retry.is_some() {
+        WinKind::Grid
+    } else if want.dialog {
+        WinKind::Dialog
+    } else if want.settings {
+        WinKind::Settings
+    } else if want.store {
+        WinKind::FloeStore
+    } else {
+        WinKind::Grid
+    }
+}
+
+/// Stand-in: one frame of the one window.
+pub fn show_single_window(
+    ui: &mut Ui,
+    menu: &Menu,
+    icons: &[Option<Icon>],
+    chrome: &Chrome,
+    now: Instant,
+) -> Option<UiEvent> {
+    pointing_hand(ui.ctx());
+    ui.ctx().request_repaint_after(until_next_minute(
+        chrome.wall.unwrap_or_else(std::time::SystemTime::now),
+    ));
+    let kind = single_window_kind(menu);
+    // Over the frozen frame only the question is drawn, as before.
+    if kind == WinKind::Grid && menu.retry.is_some() {
+        return retry_dialog(ui, menu);
+    }
+    show_window(kind, ui, menu, icons, chrome, now)
+}
+
+/// Stand-in: the window without a question, for the frame a dialog freezes.
+pub fn show_beneath(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, now: Instant) {
+    pointing_hand(ui.ctx());
+    if menu.settings_open {
+        fill_page(ui, ui.max_rect());
+        draw_settings_window(ui, menu, chrome, now);
+    } else if menu.store_open {
+        fill_page(ui, ui.max_rect());
+        draw_store_window(ui, menu, icons);
+    } else {
+        draw_grid(ui, menu, icons, chrome, now);
+    }
 }
 
 /// Where the status elements go: the top-left cell, the cell size, and
@@ -1996,11 +2165,8 @@ pub(crate) fn page_with_footer<F, P>(
 
 /// A centred card over the frozen grid.
 pub(crate) fn dialog(ui: &Ui, title: &str, body: impl FnOnce(&mut Ui, &Theme)) {
-    dialog_w(ui, title, DIALOG_W, body);
+    dialog_w(ui, title, brand::DIALOG_W, body);
 }
-
-/// The width of a dialog's content (points).
-const DIALOG_W: f32 = 460.0;
 
 /// `dialog` with its content `width` wide.
 pub(crate) fn dialog_w(ui: &Ui, title: &str, width: f32, body: impl FnOnce(&mut Ui, &Theme)) {
@@ -2608,6 +2774,146 @@ mod tests {
 
     fn screen(w: f32, h: f32) -> Rect {
         Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))
+    }
+
+    /// The window kind `menu`'s state shows today: a dialog first, then
+    /// the Screen tab's question (it lives in the Settings window), then
+    /// the panels; the retry question stands on the grid.
+    fn implied_kind(menu: &Menu) -> WinKind {
+        if menu.windows_wanted().dialog {
+            WinKind::Dialog
+        } else if crate::monitors_ui::dialog_open(&menu.monitors) || menu.settings_open {
+            WinKind::Settings
+        } else if menu.store_open {
+            WinKind::FloeStore
+        } else {
+            WinKind::Grid
+        }
+    }
+
+    /// One frame of the window the state of `menu` implies.
+    fn show(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, now: Instant) -> Option<UiEvent> {
+        show_window(implied_kind(menu), ui, menu, icons, chrome, now)
+    }
+
+    /// The shapes of the window `kind` of `menu` on a `w` x `h` screen.
+    fn window_shapes(menu: &Menu, kind: WinKind, w: f32, h: f32) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        crate::brand::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(screen(w, h)),
+            ..Default::default()
+        };
+        let icons: Vec<Option<Icon>> = menu.tiles.iter().map(|_| None).collect();
+        let mut shapes = vec![];
+        for _ in 0..3 {
+            let mut o = ctx.run_ui(input.clone(), |ui| {
+                show_window(kind, ui, menu, &icons, &Chrome::default(), Instant::now());
+            });
+            o.textures_delta.clear();
+            shapes = o.shapes;
+        }
+        shapes
+    }
+
+    /// Every text of `shapes` lies inside the `w` x `h` window.
+    fn assert_texts_inside(shapes: &[egui::epaint::ClippedShape], w: f32, h: f32, what: &str) {
+        let window = screen(w, h).expand(0.5);
+        for (text, rect) in text_rects(shapes) {
+            assert!(
+                window.contains_rect(rect),
+                "{what}: {text:?} at {rect:?} outside {w} x {h}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_fits_the_smallest_panel() {
+        let (w, h) = (brand::PANEL_MIN_W, brand::PANEL_MIN_H);
+        for tab in crate::settings::SettingsTab::ALL {
+            let mut menu = open_settings();
+            menu.settings_tab = tab;
+            let shapes = window_shapes(&menu, WinKind::Settings, w, h);
+            assert_texts_inside(&shapes, w, h, tab.label());
+            let texts = all_texts(&shapes);
+            for t in crate::settings::SettingsTab::ALL {
+                assert!(
+                    texts.iter().any(|x| x == t.label()),
+                    "{} tab label missing on {}",
+                    t.label(),
+                    tab.label()
+                );
+            }
+            assert!(texts.iter().any(|x| x == "Back"), "no Back on {}", tab.label());
+        }
+    }
+
+    #[test]
+    fn floestore_fits_the_smallest_panel() {
+        let (w, h) = (brand::PANEL_MIN_W, brand::PANEL_MIN_H);
+        for tab in crate::floestore::StoreTab::ALL {
+            let mut menu = open_apps();
+            menu.store_tab = tab;
+            let shapes = window_shapes(&menu, WinKind::FloeStore, w, h);
+            assert_texts_inside(&shapes, w, h, tab.label());
+            let texts = all_texts(&shapes);
+            for t in crate::floestore::StoreTab::ALL {
+                assert!(
+                    texts.iter().any(|x| x == t.label()),
+                    "{} tab label missing on {}",
+                    t.label(),
+                    tab.label()
+                );
+            }
+            assert!(texts.iter().any(|x| x == "Back"), "no Back on {}", tab.label());
+        }
+    }
+
+    #[test]
+    fn the_grid_draws_no_settings_and_no_dialog() {
+        let mut menu = open_settings();
+        menu.logout = Some(Logout::Confirm);
+        let texts = all_texts(&window_shapes(&menu, WinKind::Grid, 1280.0, 720.0));
+        assert!(texts.iter().any(|t| t == "Settings"), "the Settings tile: {texts:?}");
+        for gone in ["Back", "Stay", "Network"] {
+            assert!(!texts.iter().any(|t| t == gone), "{gone} in {texts:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_window_has_its_log_and_no_header() {
+        let mut menu = open_settings();
+        menu.log.push(crate::log::Line {
+            time: "12:34:56".into(),
+            source: Some("Tool".into()),
+            runs: vec![crate::log::Run::plain("a line for the log")],
+            kind: crate::log::Kind::Output,
+        });
+        let texts = all_texts(&window_shapes(&menu, WinKind::Settings, 1280.0, 720.0));
+        assert!(texts.iter().any(|t| t.contains("a line for the log")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == BYLINE), "the header is drawn: {texts:?}");
+        let grid = all_texts(&window_shapes(&menu, WinKind::Grid, 1280.0, 720.0));
+        assert!(grid.iter().any(|t| t == BYLINE), "{grid:?}");
+    }
+
+    #[test]
+    fn the_dialog_window_names_its_dialog() {
+        let mut menu = open_settings();
+        assert_eq!(dialog_title(&menu), None);
+        menu.logout = Some(Logout::Confirm);
+        let title = dialog_title(&menu).expect("a title");
+        assert_eq!(title, "Work is still running");
+        let texts = all_texts(&window_shapes(&menu, WinKind::Dialog, brand::DIALOG_W + 48.0, 400.0));
+        assert!(texts.contains(&title), "{texts:?}");
+    }
+
+    #[test]
+    fn the_panel_layout_puts_the_log_at_the_foot() {
+        let (area, log) = panel_layout(screen(900.0, 700.0));
+        assert_eq!(area.top(), 0.0);
+        assert_eq!(area.bottom(), log.top());
+        assert!(log.height() >= LOG_MIN_ROWS as f32 * LOG_ROW);
+        assert!(log.bottom() <= 700.0);
     }
 
     #[test]
@@ -8368,10 +8674,11 @@ mod tests {
                 }
             }
         }
-        // 1706 x 960: the page scrolls and its bar shows; the buttons stay
+        // 1706 x 800 (a window without the header, so shorter than the
+        // old screen): the page scrolls and its bar shows; the buttons stay
         // in view (the_main_buttons_stay_visible_above_the_log).
         let w = 3840.0 / 2.25;
-        let shapes = upgrade_shapes(&erase_chosen(), w, 2160.0 / 2.25);
+        let shapes = upgrade_shapes(&erase_chosen(), w, 800.0);
         assert_eq!(scroll_bar_fills(&shapes, w).len(), 2, "no scroll bar on {w} wide");
     }
 
@@ -8700,7 +9007,7 @@ mod tests {
                     if with_dialog {
                         show(ui, menu, &icons, &chrome, Instant::now());
                     } else {
-                        show_screen(ui, menu, &icons, &chrome, Instant::now());
+                        show_beneath(ui, menu, &icons, &chrome, Instant::now());
                     }
                 });
                 textures.apply_set(&out.textures_delta);

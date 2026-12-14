@@ -9,11 +9,14 @@ use crate::ui::dialog;
 use egui::Ui;
 use shadcn_egui::components::button::{Button, ButtonVariant};
 
+/// The panel's heading, also the title of its window.
+pub const TITLE: &str = "Eject a stick or card";
+
 /// Draw the panel over the frozen grid.
 pub fn show(ui: &Ui, menu: &Menu) -> Option<EjectEvent> {
     let mut chose = None;
     let idle = menu.eject.running.is_none();
-    dialog(ui, "Eject a stick or card", |ui, t| {
+    dialog(ui, TITLE, |ui, t| {
         for stick in &menu.removable {
             ui.horizontal(|ui| {
                 ui.label(stick.names.join(", "));
