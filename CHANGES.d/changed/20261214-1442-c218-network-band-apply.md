@@ -1,1 +1,0 @@
-- Settings → Network: adding or forgetting a WiFi network and choosing DHCP take effect at once, without Apply. A fixed address and the DNS servers have their own Apply in their band; the Apply at the foot of the tab is gone.
