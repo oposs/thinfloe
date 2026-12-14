@@ -4343,7 +4343,7 @@ mod tests {
         };
         let icons: Vec<Option<Icon>> = menu.tiles.iter().map(|_| None).collect();
         let mut shapes = vec![];
-        for _ in 0..2 {
+        for _ in 0..3 {
             let mut o = ctx.run_ui(input.clone(), |ui| {
                 show(ui, menu, &icons, &Chrome::default(), Instant::now());
             });
@@ -5840,7 +5840,7 @@ mod tests {
         net.status_done(Ok(lines.to_vec()), details);
         // The band closes the tab: a screen tall enough to show it whole.
         let tall = |menu: &Menu| -> Vec<String> {
-            text_rects(&settings_shapes(menu, 1920.0, 2400.0))
+            text_rects(&settings_shapes(menu, 1920.0, 3200.0))
                 .into_iter()
                 .map(|(t, _)| t)
                 .collect()
@@ -6254,8 +6254,8 @@ mod tests {
 
     /// On 1080p the bands of a full Network tab outgrow the panel: a
     /// kept hand-written WiFi setting beside a fixed address, both take-over buttons and
-    /// the DNS section. Every control scrolls into reach above the pinned
-    /// Apply, and a click there lands.
+    /// the DNS section. Every control scrolls into reach above the foot of
+    /// the screen, and a click there lands.
     #[test]
     fn every_network_control_scrolls_into_reach() {
         use crate::netfiles::FileState;
@@ -6310,8 +6310,7 @@ mod tests {
         // Before any scrolling something is out of reach: the tab does not
         // fit, so the scrolling below is what the test checks.
         let in_reach = |texts: &[(String, Rect)], want: &str| {
-            let apply = find(texts, "Apply").expect("Apply");
-            find(texts, want).is_some_and(|r| r.top() > top && r.bottom() < apply.top())
+            find(texts, want).is_some_and(|r| r.top() > top && r.bottom() < 1080.0)
         };
         assert!(
             !wanted.iter().all(|w| in_reach(&texts, w)),
@@ -6320,11 +6319,10 @@ mod tests {
         let mut seen = [false; 9];
         let mut clicked = None;
         for _ in 0..80 {
-            let apply = find(&texts, "Apply").expect("Apply");
             for (i, want) in wanted.iter().enumerate() {
                 if let Some(r) = find(&texts, want)
                     && r.top() > top
-                    && r.bottom() < apply.top()
+                    && r.bottom() < 1080.0
                 {
                     seen[i] = true;
                     if *want == "Let the menu manage it" && clicked.is_none() {
@@ -6383,19 +6381,31 @@ mod tests {
         assert_eq!(events, [ev(NetEvent::Forget("Home".into()))]);
         let (events, _) = net_clicks(&network_settings(two_networks()), &["Add network"]);
         assert_eq!(events, [ev(NetEvent::OpenAdd)]);
-        // Nothing changed: Apply does nothing.
+        // Nothing changed: no Apply does anything.
         let (events, _) = net_clicks(&network_settings(two_networks()), &["Apply"]);
         assert_eq!(events, [None]);
+        // Typed DNS servers: the DNS band's Apply (the last one drawn; the
+        // Wired band's is off).
+        let dhcp_dns = || {
+            let mut net = net_tab(
+                false,
+                (
+                    crate::netfiles::FileState::Menu,
+                    vec![saved_net("Home", Some("secret123"), false)],
+                    true,
+                ),
+                (crate::netfiles::FileState::Menu, crate::netfiles::Wired::dhcp()),
+            );
+            net.event(NetEvent::DnsText("8.8.8.8".into()), false);
+            network_settings(net)
+        };
+        let (events, _) = net_clicks(&dhcp_dns(), &["Apply"]);
+        assert_eq!(events, [ev(NetEvent::Apply(crate::network::NetBand::Dns))]);
+        // On a 720p screen the bands scroll; the band's Apply scrolls with it.
         let mut net = two_networks();
         net.event(NetEvent::DnsText("8.8.8.8".into()), false);
-        let menu = network_settings(net);
-        let (events, _) = net_clicks(&menu, &["Apply"]);
-        assert_eq!(events, [ev(NetEvent::Apply(crate::network::NetBand::Dns))]);
-        // On a 720p screen the bands scroll; Apply stays in view.
-        assert_eq!(
-            click_labels(&menu, &["Apply"]).0,
-            [ev(NetEvent::Apply(crate::network::NetBand::Dns))]
-        );
+        let (texts, _) = net_frames(&network_settings(net), vec![]);
+        assert_eq!(texts.iter().filter(|(t, _)| t == "Apply").count(), 2);
         // No adapter: Add network is greyed and says why.
         let mut net = crate::network::NetTab::new(false);
         net.loaded(
@@ -6434,20 +6444,152 @@ mod tests {
         assert!(has(&dialog, "weak · -75 dBm"), "{dialog:?}");
     }
 
-    /// Apply sits below the bands, as the Upgrade screen's footer, and is
-    /// pinned to the panel's foot only when the bands scroll.
-    #[test]
-    fn apply_follows_the_bands_on_a_tall_screen() {
-        let shapes = settings_shapes(&network_settings(two_networks()), 1920.0, 2400.0);
-        // "Connections now" is the last band.
-        let band = card_of(&shapes, "Connections now");
-        let apply = text_rects(&shapes)
+    /// The drawn "Apply" texts of the tab on a screen where nothing scrolls.
+    fn apply_rects(menu: &Menu) -> (Vec<Rect>, Vec<egui::epaint::ClippedShape>) {
+        let shapes = settings_shapes(menu, 1920.0, 3200.0);
+        let applies = text_rects(&shapes)
             .into_iter()
-            .rfind(|(t, _)| t == "Apply")
-            .expect("Apply drawn")
+            .filter(|(t, _)| t == "Apply")
+            .map(|(_, r)| r)
+            .collect();
+        (applies, shapes)
+    }
+
+    /// A fixed address and typed DNS servers each have an Apply in their
+    /// band; nothing sits below the last band and the WiFi band has none.
+    #[test]
+    fn each_network_band_has_its_own_apply() {
+        use crate::network::NetEvent;
+        let mut net = two_networks();
+        net.event(
+            NetEvent::WiredText {
+                address: "10.1.1.5/24".into(),
+                gateway: "10.1.1.1".into(),
+            },
+            false,
+        );
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
+        let (applies, shapes) = apply_rects(&network_settings(net));
+        let inside = |title: &str| {
+            let card = card_of(&shapes, title);
+            applies.iter().filter(|r| card.contains_rect(**r)).count()
+        };
+        assert_eq!(inside("Wired"), 1, "{applies:?}");
+        assert_eq!(inside("DNS"), 1, "{applies:?}");
+        assert_eq!(inside("WiFi networks"), 0, "{applies:?}");
+        assert_eq!(applies.len(), 2, "no pinned Apply below the bands: {applies:?}");
+        // DHCP: no address to apply.
+        let net = net_tab(
+            false,
+            (crate::netfiles::FileState::Menu, vec![], true),
+            (crate::netfiles::FileState::Menu, crate::netfiles::Wired::dhcp()),
+        );
+        let (applies, shapes) = apply_rects(&network_settings(net));
+        let wired = card_of(&shapes, "Wired");
+        assert!(applies.iter().all(|r| !wired.contains_rect(*r)), "{applies:?}");
+    }
+
+    #[test]
+    fn the_wifi_band_has_no_apply_unless_the_adapter_changed() {
+        let dhcp = || {
+            net_tab(
+                false,
+                (
+                    crate::netfiles::FileState::Menu,
+                    vec![saved_net("Home", None, false)],
+                    true,
+                ),
+                (crate::netfiles::FileState::Menu, crate::netfiles::Wired::dhcp()),
+            )
+        };
+        let count_in_wifi = |net: crate::network::NetTab| {
+            let (applies, shapes) = apply_rects(&network_settings(net));
+            let card = card_of(&shapes, "WiFi networks");
+            applies.iter().filter(|r| card.contains_rect(**r)).count()
+        };
+        assert_eq!(count_in_wifi(dhcp()), 0);
+        let mut net = dhcp();
+        net.loaded(
+            crate::netfiles::WifiFile {
+                state: crate::netfiles::FileState::Menu,
+                device: Some("wlp9".into()),
+                networks: vec![saved_net("Home", None, false)],
+                dns: Vec::new(),
+                manageable: true,
+                error: None,
+            },
+            crate::netfiles::WiredFile {
+                state: crate::netfiles::FileState::Menu,
+                wired: crate::netfiles::Wired::dhcp(),
+                manageable: true,
+                error: None,
+            },
+            vec!["wlp1".into()],
+        );
+        assert_eq!(count_in_wifi(net), 1);
+    }
+
+    /// Forget and the add dialog's Add act at once: the click starts the
+    /// write, no Apply follows.
+    #[test]
+    fn forget_and_add_start_the_write_without_apply() {
+        use crate::menu::{Effect, Job};
+        let mut menu = network_settings(two_networks());
+        let (texts, _) = net_frames(&menu, vec![]);
+        let forget = texts.iter().find(|(t, _)| t == "Forget").unwrap().1.center();
+        let effects = net_frames_live(&mut menu, vec![vec![], vec![], vec![], click_at(forget)]);
+        assert!(
+            matches!(effects[3], Some(Effect::Start(Job::NetApply { .. }))),
+            "{effects:?}"
+        );
+        assert!(menu.network.applying());
+        // The dialog: a typed name and password, then Add.
+        let mut net = two_networks();
+        net.event(crate::network::NetEvent::OpenAdd, false);
+        net.event(
+            crate::network::NetEvent::AddText {
+                ssid: "Office".into(),
+                password: "longenough".into(),
+                hidden: true,
+            },
+            false,
+        );
+        let mut menu = network_settings(net);
+        let (texts, _) = net_frames(&menu, vec![]);
+        let add = texts
+            .iter()
+            .rfind(|(t, _)| t == "Add")
+            .expect("the Add button")
+            .1
+            .center();
+        let effects = net_frames_live(&mut menu, vec![vec![], vec![], vec![], click_at(add)]);
+        assert!(
+            matches!(effects[3], Some(Effect::Start(Job::NetApply { .. }))),
+            "{effects:?}"
+        );
+        assert!(menu.network.add_view().is_none());
+    }
+
+    /// A failed change shows its reason under its own band's Apply.
+    #[test]
+    fn a_band_error_shows_under_its_band() {
+        use crate::network::NetEvent;
+        let mut net = two_networks();
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
+        assert!(
+            net.event(NetEvent::Apply(crate::network::NetBand::Dns), false)
+                .is_some()
+        );
+        net.apply_done(Err(crate::jobs::ApplyFailed::new("no link".into())));
+        assert_eq!(net.error().map(|(b, _)| b), Some(crate::network::NetBand::Dns));
+        let shapes = settings_shapes(&network_settings(net), 1920.0, 3200.0);
+        let err = text_rects(&shapes)
+            .into_iter()
+            .find(|(t, _)| t == "no link")
+            .expect("the error is drawn")
             .1;
-        let gap = apply.top() - band.bottom();
-        assert!(gap > 0.0 && gap < 3.0 * GAP, "Apply {apply:?}, band {band:?}");
+        assert!(card_of(&shapes, "DNS").contains_rect(err));
+        assert!(!card_of(&shapes, "Wired").contains_rect(err));
     }
 
     /// Ruling 21: one reason per cause on an unsupported row.
@@ -6690,7 +6832,8 @@ mod tests {
                 ev = show(ui, menu, &[None], &Chrome::default(), Instant::now());
             });
             o.textures_delta.clear();
-            if texts.is_empty() {
+            // The third frame: a dialog's area is hidden on its first.
+            if i == 2 {
                 texts = text_rects(&o.shapes);
             }
             events.push(ev);
@@ -6751,7 +6894,7 @@ mod tests {
         let mut menu = network_settings(net);
         let (texts, _) = net_frames(&menu, vec![]);
         assert!(texts.iter().any(|(t, _)| t == "no link"), "{texts:?}");
-        let at = |name: &str| texts.iter().find(|(t, _)| t == name).unwrap().1.center();
+        let at = |name: &str| texts.iter().rfind(|(t, _)| t == name).unwrap().1.center();
         let (field, apply) = (at(typed), at("Apply"));
         let effects = net_frames_live(
             &mut menu,
@@ -6793,7 +6936,7 @@ mod tests {
         );
         let menu = network_settings(net);
         let (texts, _) = net_frames(&menu, vec![]);
-        let at = |name: &str| texts.iter().find(|(t, _)| t == name).unwrap().1.center();
+        let at = |name: &str| texts.iter().rfind(|(t, _)| t == name).unwrap().1.center();
         let (field, apply, tab) = (at(typed), at("Apply"), at("Screen"));
         let (_, events) = net_frames(&menu, vec![click_at(field), click_at(apply), click_at(tab)]);
         assert_eq!(
@@ -6840,7 +6983,7 @@ mod tests {
         );
         let menu = network_settings(net);
         let (texts, _) = net_frames(&menu, vec![]);
-        let at = |name: &str| texts.iter().find(|(t, _)| t == name).unwrap().1.center();
+        let at = |name: &str| texts.iter().rfind(|(t, _)| t == name).unwrap().1.center();
         let (field, apply) = (at(typed), at("Apply"));
         let (_, events) = net_frames(&menu, vec![click_at(field), click_at(apply), vec![], vec![]]);
         let ev = |e| Some(UiEvent::Settings(SettingsEvent::Network(e)));

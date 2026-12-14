@@ -215,6 +215,19 @@ The monitors are a table (Monitor, Resolution, On, ⚙). ⚙, or a click on a mo
 
 ## Network tab: DNS servers
 
+  **What acts at once and what has an Apply.** A click acts at once: Add
+  and Forget of a WiFi network and the choice of DHCP in the Wired band
+  write the change without an Apply. Typed text has an Apply in its own
+  band: a fixed address in Wired, the servers in DNS, and in WiFi only
+  after the adapter changed (it sets the saved networks on the new
+  device). Each Apply reads "Applying…" while its change is written, is
+  off with nothing to apply, and shows its error under it; there is no
+  Apply at the foot of the tab. A band writes the other file from what is
+  saved, never from the other band's typed text. A refused Add keeps the
+  add dialog open with what was typed and the reason in it. Guards:
+  `each_network_band_has_its_own_apply`, `the_wifi_band_has_no_apply_unless_the_adapter_changed`,
+  `a_band_error_shows_under_its_band`, `forget_and_add_start_the_write_without_apply`.
+
   **DNS** (Settings → Network) is a band of its own below WiFi, with one
   row, "DNS servers", in either wired mode; the Wired band keeps the
   address mode, address and gateway. Empty means the servers DHCP gives
@@ -279,7 +292,7 @@ The monitors are a table (Monitor, Resolution, On, ⚙). ⚙, or a click on a mo
   since the menu would render it as version 2 for networkd (netplan's
   defaults, so either key may be left out). WiFi text with more than three
   DNS servers is not manageable, as the wired one. On 1080p a full tab scrolls; every
-  control scrolls into reach above the pinned Apply. A home in the 4.x layout
+  control scrolls into reach, each Apply with its band. A home in the 4.x layout
   opens Settings read-only: the Network, Screen, Status and Keyboard tabs are disabled.
   Guards: the `netfiles` and `network` tests,
   `every_network_control_scrolls_into_reach`,

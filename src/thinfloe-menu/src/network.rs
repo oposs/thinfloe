@@ -544,7 +544,6 @@ impl NetTab {
                         return None;
                     }
                 };
-                self.add = None;
                 // Plan call 6: one row per name.
                 let mut list = self.networks().to_vec();
                 match list.iter_mut().find(|n| n.ssid == net.ssid) {
@@ -648,6 +647,13 @@ impl NetTab {
     fn act(&mut self, band: NetBand, change: Result<Change, String>, remote: bool) -> Option<NetRequest> {
         self.error = None;
         match change {
+            // A refused Add keeps its dialog open with what was typed.
+            Err(e) if band == NetBand::Wifi && self.add.is_some() => {
+                if let Some(view) = self.add.as_mut() {
+                    view.error = Some(e);
+                }
+                None
+            }
             Err(e) => {
                 self.error = Some((band, e));
                 None
@@ -1164,6 +1170,30 @@ mod tests {
         );
         assert!(t.add_view().is_none());
         assert_eq!(t.applying_band(), Some(NetBand::Wifi));
+    }
+
+    /// A refused Add keeps the dialog open, with what was typed and the
+    /// reason in it; nothing shows in the band's own error line.
+    #[test]
+    fn a_refused_add_keeps_its_dialog_and_text() {
+        let mut t = NetTab::new(false);
+        t.loaded(
+            wifi(FileState::Menu, Some("wlp1"), vec![net("Old", Some("short"))]),
+            wired(FileState::Menu, Wired::dhcp()),
+            vec!["wlp1".to_string()],
+        );
+        t.event(NetEvent::OpenAdd, false);
+        t.event(add_text("Office", "longenough", false), false);
+        assert_eq!(t.event(NetEvent::Add, false), None);
+        let view = t.add_view().expect("the dialog stays open");
+        assert_eq!((view.ssid.as_str(), view.password.as_str()), ("Office", "longenough"));
+        assert!(
+            view.error.as_deref().is_some_and(|e| e.starts_with("Old: ")),
+            "{:?}",
+            view.error
+        );
+        assert_eq!(t.error(), None);
+        assert!(!t.applying());
     }
 
     #[test]

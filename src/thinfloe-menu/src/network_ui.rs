@@ -1,5 +1,5 @@
 //! Drawing the Settings screen's Network tab: the connections now, the
-//! wired address, the saved WiFi networks and Apply, the FloeDrop band,
+//! wired address, the saved WiFi networks, a band's Apply, the FloeDrop band,
 //! the Time band, the WireGuard VPN band, and
 //! the three dialogs
 //! over it (add a network, confirm an Apply during a remote session, edit
@@ -16,9 +16,9 @@ use crate::publicip;
 use crate::share_state::{self, ShareEvent};
 use crate::timeband::TimeEvent;
 use crate::timetab;
-use crate::ui::{self, GAP, ROW_LEFT, ROW_MARGIN_X, ROW_RIGHT, TILE_GAP};
+use crate::ui::{self, ROW_LEFT, ROW_MARGIN_X, ROW_RIGHT, TILE_GAP};
 use crate::wgband::{self, WgEvent};
-use egui::{Rect, RichText, Sense, Ui};
+use egui::{RichText, Sense, Ui};
 use shadcn_egui::Theme;
 use shadcn_egui::components::badge::{Badge, BadgeVariant};
 use shadcn_egui::components::button::{Button, ButtonVariant};
@@ -50,28 +50,11 @@ pub fn network_tab(ui: &mut Ui, net: &NetTab, probe: Option<&crate::probe::Snaps
     let t = Theme::current(ui.ctx());
     let pending = pending_url(ui.ctx());
     let mut url = None;
-    // Apply and its error follow the bands, as the Upgrade screen's footer;
-    // pinned to the foot of the panel only when the bands scroll.
-    let rect = Rect::from_min_max(ui.cursor().min, ui.max_rect().max);
-    let (apply, edit) = ui::page_with_footer(
+    let edit = crate::ui::solid_scroll(
         ui,
-        "network",
-        rect,
-        GAP,
-        |ui| {
-            let label = if net.applying() { "Applying…" } else { "Apply" };
-            // The band whose Apply this stands in for until the bands carry their own.
-            let band = [NetBand::Wired, NetBand::Dns, NetBand::Wifi]
-                .into_iter()
-                .find(|b| net.band_dirty(*b));
-            let clicked = ui
-                .add_enabled(band.is_some() && !net.applying(), Button::new(label))
-                .clicked();
-            if let Some((_, e)) = net.error() {
-                warn(ui, &t, e);
-            }
-            band.filter(|_| clicked).map(NetEvent::Apply)
-        },
+        egui::ScrollArea::vertical()
+            .id_salt("network")
+            .auto_shrink([false, false]),
         |ui| {
             let mut event = None;
             let inner = ui.available_width().min(width) - ROW_MARGIN_X;
@@ -105,12 +88,11 @@ pub fn network_tab(ui: &mut Ui, net: &NetTab, probe: Option<&crate::probe::Snaps
             });
             // The facts close the tab, as on the Screen tab.
             band(ui, &t, inner, between, "Connections now", |ui| connections(ui, &t, net));
-            // The footer's gap belongs to the page.
-            ui.add_space(GAP);
             event
         },
-    );
-    let mut event = edit.or(apply);
+    )
+    .inner;
+    let mut event = edit;
     if let Some(view) = net.add_view() {
         if let Some(e) = add_dialog(ui, view) {
             event = Some(e);
@@ -412,6 +394,31 @@ fn band(ui: &mut Ui, t: &Theme, width: f32, between: f32, title: &str, add: impl
         });
 }
 
+/// The band's Apply and, under it, the band's error. The button reads
+/// "Applying…" while this band's change is written, and is on when the band
+/// has something to apply.
+fn band_footer(ui: &mut Ui, t: &Theme, net: &NetTab, band: NetBand, label: &str, event: &mut Option<NetEvent>) {
+    let label = if net.applying_band() == Some(band) {
+        "Applying…"
+    } else {
+        label
+    };
+    let on = net.band_dirty(band) && !net.applying();
+    if ui.add_enabled(on, Button::new(label)).clicked() {
+        *event = Some(NetEvent::Apply(band));
+    }
+    band_error(ui, t, net, band);
+}
+
+/// The error of the band's last change, if it was this band's.
+fn band_error(ui: &mut Ui, t: &Theme, net: &NetTab, band: NetBand) {
+    if let Some((b, e)) = net.error()
+        && b == band
+    {
+        warn(ui, t, e);
+    }
+}
+
 fn muted(ui: &mut Ui, t: &Theme, text: impl Into<String>) {
     ui.label(RichText::new(text.into()).color(t.palette().muted_foreground));
 }
@@ -523,6 +530,12 @@ fn wired(ui: &mut Ui, t: &Theme, net: &NetTab, event: &mut Option<NetEvent>) {
     }
     if let Some(e) = &file.error {
         note(ui, indent, RichText::new(e).color(t.role(role::WARN)));
+    }
+    // Apply only for a fixed address: DHCP acts at once.
+    if form.fixed && editable {
+        band_footer(ui, t, net, NetBand::Wired, "Apply", event);
+    } else {
+        band_error(ui, t, net, NetBand::Wired);
     }
 }
 
@@ -642,6 +655,11 @@ fn dns(ui: &mut Ui, t: &Theme, net: &NetTab, event: &mut Option<NetEvent>) {
     if net.wifi_file().is_some_and(|w| w.state == FileState::Hand) {
         line(ui, "WiFi keeps the DNS servers from your old settings.");
     }
+    if editable {
+        band_footer(ui, t, net, NetBand::Dns, "Apply", event);
+    } else {
+        band_error(ui, t, net, NetBand::Dns);
+    }
 }
 
 /// The public IP switch and its lookup address. The address is saved when
@@ -742,6 +760,12 @@ fn wifi(ui: &mut Ui, t: &Theme, net: &NetTab, event: &mut Option<NetEvent>) {
     }
     if let Some(e) = &file.error {
         warn(ui, t, e);
+    }
+    // Add and Forget act at once; only a changed adapter has an Apply.
+    if net.adapter_changed() {
+        band_footer(ui, t, net, NetBand::Wifi, "Apply", event);
+    } else {
+        band_error(ui, t, net, NetBand::Wifi);
     }
 }
 
