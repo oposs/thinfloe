@@ -12,7 +12,7 @@ use crate::deskflowtab::DeskflowRequest;
 use crate::icons::IconRoots;
 use crate::jobs::{self, JobResult, Paths};
 use crate::log::Feed;
-use crate::menu::{Effect, Job, Menu, Screen};
+use crate::menu::{Effect, Job, Menu};
 use crate::menu_move::{self, MenuMove, Replace};
 use crate::netfiles;
 use crate::network;
@@ -707,31 +707,27 @@ fn watch_files(cfg: &Config, shown: &Arc<AtomicBool>, waker: EventLoopProxy<Wake
 /// person chooses a drive on a machine booted from a stick and the window
 /// is on screen.
 fn upgrade_wake(
-    screen: Screen,
+    store_open: bool,
     tab: crate::floestore::StoreTab,
     usb: bool,
     stage: &Stage,
     shown: bool,
 ) -> Option<Duration> {
-    (screen == Screen::FloeStore
-        && tab == crate::floestore::StoreTab::ThinFloe
-        && usb
-        && *stage == Stage::Choose
-        && shown)
+    (store_open && tab == crate::floestore::StoreTab::ThinFloe && usb && *stage == Stage::Choose && shown)
         .then_some(upgrade::POLL)
 }
 
 /// When the loop must wake for the Network tab's status poll: while the tab
 /// is open and the window is on screen.
-fn network_wake(screen: Screen, tab: SettingsTab, shown: bool) -> Option<Duration> {
-    (screen == Screen::Settings && tab == SettingsTab::Network && shown).then_some(network::POLL)
+fn network_wake(settings_open: bool, tab: SettingsTab, shown: bool) -> Option<Duration> {
+    (settings_open && tab == SettingsTab::Network && shown).then_some(network::POLL)
 }
 
 /// When the loop must wake for the Sound tab: its file read while the tab
 /// is open and the window is on screen, and a slider value the throttle
 /// holds back, open or not.
 fn sound_wake(menu: &Menu, now: Instant, shown: bool) -> Option<Duration> {
-    let open = menu.screen == Screen::Settings && menu.settings_tab == SettingsTab::Sound && shown;
+    let open = menu.settings_open && menu.settings_tab == SettingsTab::Sound && shown;
     menu.sound.next_wake(now, open)
 }
 
@@ -756,7 +752,7 @@ fn send_osd(a: crate::osd::Action, tab: &mut crate::soundtab::SoundTab) {
 /// the screen here, not of the tab: the tab hears it closed only at the next
 /// tick, and the frame before that would set a wake for nothing.
 fn machine_wake(menu: &Menu, now: Instant, shown: bool) -> Option<Duration> {
-    let open = menu.screen == Screen::Settings && menu.settings_tab == SettingsTab::Machine && shown;
+    let open = menu.settings_open && menu.settings_tab == SettingsTab::Machine && shown;
     open.then(|| menu.machine.next_change(now)).flatten()
 }
 
@@ -1435,6 +1431,8 @@ impl App {
                 self.cfg.menu.deskflow_sent(error);
             }
             Some(Effect::Osd(a)) => send_osd(a, &mut self.cfg.menu.sound),
+            // One window for now: Task 3 gives every kind its own.
+            Some(Effect::Raise(_)) => {}
             None => {}
         }
     }
@@ -1619,13 +1617,19 @@ impl App {
                 let menu = &self.cfg.menu;
                 let shown = self.shown.load(Ordering::Relaxed);
                 // The countdown of *Keep this arrangement?* runs, shown or not.
-                let poll = upgrade_wake(menu.screen, menu.store_tab, menu.usb_boot(), &menu.upgrade.stage, shown)
-                    .into_iter()
-                    .chain(network_wake(menu.screen, menu.settings_tab, shown))
-                    .chain(machine_wake(menu, now, shown))
-                    .chain(sound_wake(menu, now, shown))
-                    .chain(menu.monitors.next_wake(now))
-                    .min();
+                let poll = upgrade_wake(
+                    menu.store_open,
+                    menu.store_tab,
+                    menu.usb_boot(),
+                    &menu.upgrade.stage,
+                    shown,
+                )
+                .into_iter()
+                .chain(network_wake(menu.settings_open, menu.settings_tab, shown))
+                .chain(machine_wake(menu, now, shown))
+                .chain(sound_wake(menu, now, shown))
+                .chain(menu.monitors.next_wake(now))
+                .min();
                 let at = Instant::now();
                 live.frame_due = egui_wake.into_iter().chain(recheck).chain(poll).min().map(|d| at + d);
                 event_loop.set_control_flow(wake_flow(next_wake(live.frame_due, covered, at)));
@@ -2518,35 +2522,20 @@ esac"#;
     fn the_drive_poll_wakes_the_loop_only_while_choosing_on_screen() {
         use crate::floestore::StoreTab::{Apps, ThinFloe};
         assert_eq!(
-            upgrade_wake(Screen::FloeStore, ThinFloe, true, &Stage::Choose, true),
+            upgrade_wake(true, ThinFloe, true, &Stage::Choose, true),
             Some(upgrade::POLL)
         );
-        assert_eq!(
-            upgrade_wake(Screen::FloeStore, ThinFloe, true, &Stage::Choose, false),
-            None
-        );
-        assert_eq!(
-            upgrade_wake(Screen::FloeStore, ThinFloe, true, &Stage::Running, true),
-            None
-        );
-        assert_eq!(upgrade_wake(Screen::Grid, ThinFloe, true, &Stage::Choose, true), None);
-        assert_eq!(
-            upgrade_wake(Screen::Settings, ThinFloe, true, &Stage::Choose, true),
-            None
-        );
+        assert_eq!(upgrade_wake(true, ThinFloe, true, &Stage::Choose, false), None);
+        assert_eq!(upgrade_wake(true, ThinFloe, true, &Stage::Running, true), None);
+        assert_eq!(upgrade_wake(false, ThinFloe, true, &Stage::Choose, true), None);
+        assert_eq!(upgrade_wake(false, ThinFloe, true, &Stage::Choose, true), None);
         // Not on the Apps tab, and not on netboot.
-        assert_eq!(upgrade_wake(Screen::FloeStore, Apps, true, &Stage::Choose, true), None);
-        assert_eq!(
-            upgrade_wake(Screen::FloeStore, ThinFloe, false, &Stage::Choose, true),
-            None
-        );
-        assert_eq!(
-            network_wake(Screen::Settings, SettingsTab::Network, true),
-            Some(network::POLL)
-        );
-        assert_eq!(network_wake(Screen::Settings, SettingsTab::Network, false), None);
-        assert_eq!(network_wake(Screen::Settings, SettingsTab::Screen, true), None);
-        assert_eq!(network_wake(Screen::Grid, SettingsTab::Network, true), None);
+        assert_eq!(upgrade_wake(true, Apps, true, &Stage::Choose, true), None);
+        assert_eq!(upgrade_wake(true, ThinFloe, false, &Stage::Choose, true), None);
+        assert_eq!(network_wake(true, SettingsTab::Network, true), Some(network::POLL));
+        assert_eq!(network_wake(true, SettingsTab::Network, false), None);
+        assert_eq!(network_wake(true, SettingsTab::Screen, true), None);
+        assert_eq!(network_wake(false, SettingsTab::Network, true), None);
     }
 
     #[test]
@@ -2559,7 +2548,8 @@ esac"#;
             false,
         );
         let now = Instant::now();
-        menu.screen = Screen::Settings;
+        menu.settings_open = true;
+        menu.store_open = false;
         menu.settings_tab = SettingsTab::Machine;
         assert_eq!(menu.tick(now), Some(Effect::Start(Job::MachineFacts)));
         assert_eq!(machine_wake(&menu, now, true), None, "no reading yet");
@@ -2578,7 +2568,8 @@ esac"#;
         menu.settings_tab = SettingsTab::Sound;
         assert_eq!(machine_wake(&menu, now, true), None);
         menu.settings_tab = SettingsTab::Machine;
-        menu.screen = Screen::Grid;
+        menu.settings_open = false;
+        menu.store_open = false;
         assert_eq!(machine_wake(&menu, now, true), None);
     }
 

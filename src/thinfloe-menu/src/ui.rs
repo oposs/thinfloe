@@ -8,7 +8,7 @@ use crate::floestore::AppsEvent;
 use crate::header::{Header, header_text, until_next_minute};
 use crate::icons::{self, IconJob, IconRoots};
 use crate::log::{Ansi, Kind, Line, Log, Run};
-use crate::menu::{Choice, Logout, Menu, Screen};
+use crate::menu::{Choice, Logout, Menu};
 use crate::screentab;
 use crate::settings::{self, RowButton, SettingsEvent, SettingsTab};
 use crate::tiles::{Action, Origin, Tile};
@@ -858,7 +858,7 @@ pub fn show_screen(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Ch
         .strip
         .and_then(|r| show_strip(ui, menu, icons, r))
         .map(UiEvent::Unfold);
-    if menu.screen == Screen::Settings {
+    if menu.settings_open {
         let preview = crate::statustab_ui::PreviewPlace {
             cell: l.tile,
             short,
@@ -868,7 +868,7 @@ pub fn show_screen(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Ch
         show_log(ui, &menu.log, l.log);
         return event.map(UiEvent::Settings).or(unfold);
     }
-    if menu.screen == Screen::FloeStore {
+    if menu.store_open {
         let event = crate::floestore_ui::show(ui, menu, icons, l.area);
         show_log(ui, &menu.log, l.log);
         return event.or(unfold);
@@ -2900,6 +2900,8 @@ mod tests {
     fn the_apps_tab_draws_a_row_per_addon() {
         let mut menu = Menu::new(addon_grid(), false);
         menu.open_packages(Instant::now());
+        // The retry question would be a window of its own; hold it back.
+        menu.hold_retry(true);
         menu.set_addons(vec![failed()]);
         let texts = texts_of(&menu, &[None, None]);
         for want in [
@@ -4365,7 +4367,7 @@ mod tests {
     fn open_apps() -> Menu {
         let (mut menu, _) = four_addons();
         menu.open_packages(Instant::now());
-        assert_eq!(menu.screen, Screen::FloeStore);
+        assert!(menu.store_open);
         menu
     }
 
@@ -4590,7 +4592,8 @@ mod tests {
             t0,
         );
         m.set_clock(fixed_wall(), jiff::tz::TimeZone::UTC);
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         m.settings_tab = crate::settings::SettingsTab::Status;
         m
     }
@@ -4886,7 +4889,8 @@ mod tests {
         let mut layout = crate::status::layout::parse(text.as_bytes(), &crate::status::offered);
         crate::status::layout::complete(&mut layout, &crate::status::descriptors());
         menu.set_status_layout(layout);
-        menu.screen = Screen::Settings;
+        menu.settings_open = true;
+        menu.store_open = false;
         menu.settings_tab = crate::settings::SettingsTab::Status;
         let sources = menu.status_sources();
         let placed: Vec<&str> = menu
@@ -4916,7 +4920,8 @@ mod tests {
         crate::status::layout::complete(&mut layout, &crate::status::descriptors());
         menu.set_status_layout(layout);
         menu.set_network(crate::status::network::sample(120));
-        menu.screen = Screen::Settings;
+        menu.settings_open = true;
+        menu.store_open = false;
         menu.settings_tab = crate::settings::SettingsTab::Status;
         let sources = menu.status_sources();
         let notes = crate::statustab::rows(&menu.status, &sources, true)
@@ -5065,7 +5070,8 @@ mod tests {
             let log = layout(screen(w, h), 0, 0, 0, 0).log;
             let below = Rect::from_min_max(pos2(0.0, heading.bottom()), pos2(w, log.top()));
             let got = relative_cards(&preview, below);
-            menu.screen = Screen::Grid;
+            menu.settings_open = false;
+            menu.store_open = false;
             let main = settings_shapes(&menu, w, h);
             let short = short_screen(h);
             let sources = menu.status_sources();
@@ -7654,7 +7660,7 @@ mod tests {
         menu.set_installed(None);
         let tile = menu.tiles.iter().position(|t| t.action == Action::Upgrade).unwrap();
         menu.activate(tile, now);
-        assert_eq!(menu.screen, Screen::FloeStore);
+        assert!(menu.store_open);
         menu.finished(
             JobResult::Release {
                 custom: false,
@@ -8204,7 +8210,7 @@ mod tests {
     fn the_dialog_names_the_write_and_warns_on_fresh() {
         let mut menu = writing_at(1_000_000_000, Some(3_100_000_000));
         // Restart from the Upgrade screen: the dialog draws over it.
-        assert_eq!(menu.screen, Screen::FloeStore);
+        assert!(menu.store_open);
         menu.ending = Action::Reboot;
         menu.logout = Some(Logout::Confirm);
         let shapes = upgrade_shapes(&menu, 1280.0, 720.0);
