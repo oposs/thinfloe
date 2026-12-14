@@ -848,7 +848,7 @@ pub fn dialog_title(menu: &Menu) -> Option<String> {
 
 /// The dialog window: the end-of-session question or the Eject panel, as a
 /// card in the middle of the window. No fill: the window is as big as the
-/// card, and in the one-window stand-in the canvas holds the frozen frame.
+/// card, and the canvas restores the page colour under it.
 pub fn show_dialog_window(
     ui: &mut Ui,
     menu: &Menu,
@@ -858,9 +858,6 @@ pub fn show_dialog_window(
 ) -> Option<UiEvent> {
     let (verb, verbing) = ending_words(menu.ending);
     let title = dialog_title(menu).unwrap_or_default();
-    // No background fill here: the canvas restores the page colour itself,
-    // and while the dialog is up it holds the frozen grid, which a fill
-    // would erase. Only the dialog is drawn then.
     match &menu.logout {
         Some(Logout::Confirm) => {
             let mut chose = None;
@@ -1067,62 +1064,6 @@ pub fn show_dialog_window(
         return crate::eject_ui::show(ui, menu).map(UiEvent::Eject);
     }
     None
-}
-
-/// Stand-in until each window kind has a window of its own: the one
-/// window's kind by the state of `menu`, in the order the questions came
-/// before the split.
-pub(crate) fn single_window_kind(menu: &Menu) -> WinKind {
-    let want = menu.windows_wanted();
-    if menu.logout.is_some() {
-        WinKind::Dialog
-    } else if crate::monitors_ui::dialog_open(&menu.monitors) {
-        WinKind::Settings
-    } else if menu.retry.is_some() {
-        WinKind::Grid
-    } else if want.dialog {
-        WinKind::Dialog
-    } else if want.settings {
-        WinKind::Settings
-    } else if want.store {
-        WinKind::FloeStore
-    } else {
-        WinKind::Grid
-    }
-}
-
-/// Stand-in: one frame of the one window.
-pub fn show_single_window(
-    ui: &mut Ui,
-    menu: &Menu,
-    icons: &[Option<Icon>],
-    chrome: &Chrome,
-    now: Instant,
-) -> Option<UiEvent> {
-    pointing_hand(ui.ctx());
-    ui.ctx().request_repaint_after(until_next_minute(
-        chrome.wall.unwrap_or_else(std::time::SystemTime::now),
-    ));
-    let kind = single_window_kind(menu);
-    // Over the frozen frame only the question is drawn, as before.
-    if kind == WinKind::Grid && menu.retry.is_some() {
-        return retry_dialog(ui, menu);
-    }
-    show_window(kind, ui, menu, icons, chrome, now)
-}
-
-/// Stand-in: the window without a question, for the frame a dialog freezes.
-pub fn show_beneath(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, now: Instant) {
-    pointing_hand(ui.ctx());
-    if menu.settings_open {
-        fill_page(ui, ui.max_rect());
-        draw_settings_window(ui, menu, chrome, now);
-    } else if menu.store_open {
-        fill_page(ui, ui.max_rect());
-        draw_store_window(ui, menu, icons);
-    } else {
-        draw_grid(ui, menu, icons, chrome, now);
-    }
 }
 
 /// Where the status elements go: the top-left cell, the cell size, and
@@ -2178,7 +2119,7 @@ pub(crate) fn page_with_footer<F, P>(
     (f, out.inner)
 }
 
-/// A centred card over the frozen grid.
+/// A centred card over the window it stands in.
 pub(crate) fn dialog(ui: &Ui, title: &str, body: impl FnOnce(&mut Ui, &Theme)) {
     dialog_w(ui, title, brand::DIALOG_W, body);
 }
@@ -2791,13 +2732,19 @@ mod tests {
         Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))
     }
 
-    /// The window kind `menu`'s state shows today: a dialog first, then
-    /// the Screen tab's question (it lives in the Settings window), then
-    /// the panels; the retry question stands on the grid.
+    /// The window a test of `menu`'s state looks at: the window of the
+    /// question that is up, each in the window it belongs to (the end of the
+    /// session and Eject in the dialog, *Keep this arrangement?* in
+    /// Settings, the retry question on the grid), else the panel that is
+    /// open, else the grid.
     fn implied_kind(menu: &Menu) -> WinKind {
         if menu.windows_wanted().dialog {
             WinKind::Dialog
-        } else if crate::monitors_ui::dialog_open(&menu.monitors) || menu.settings_open {
+        } else if crate::monitors_ui::dialog_open(&menu.monitors) {
+            WinKind::Settings
+        } else if menu.retry.is_some() {
+            WinKind::Grid
+        } else if menu.settings_open {
             WinKind::Settings
         } else if menu.store_open {
             WinKind::FloeStore
@@ -9040,31 +8987,19 @@ mod tests {
             covered: false,
             wall: None,
         };
-        // As the app: a dialog stands on the screen under it, frozen and
-        // dimmed.
-        let passes: &[bool] = if menu.dialog() { &[false, true] } else { &[true] };
-        let mut frame = 0;
-        for &with_dialog in passes {
-            if with_dialog && passes.len() > 1 {
-                canvas.freeze_dimmed(crate::app::DIM_KEEP);
-            }
-            for _ in 0..12 {
-                let mut input = input.clone();
-                input.time = Some(frame as f64 * 0.1);
-                frame += 1;
-                let mut out = ctx.run_ui(input, |ui| {
-                    if with_dialog {
-                        show(ui, menu, &icons, &chrome, Instant::now());
-                    } else {
-                        show_beneath(ui, menu, &icons, &chrome, Instant::now());
-                    }
-                });
-                textures.apply_set(&out.textures_delta);
-                out.textures_delta.clear();
-                let prims = ctx.tessellate(out.shapes, s);
-                canvas.restore_background(canvas.bounds());
-                canvas.draw(&prims, &textures, s, canvas.bounds());
-            }
+        // The window the state implies, at the size of the screen (a dialog
+        // stands in its middle).
+        for frame in 0..12 {
+            let mut input = input.clone();
+            input.time = Some(frame as f64 * 0.1);
+            let mut out = ctx.run_ui(input, |ui| {
+                show(ui, menu, &icons, &chrome, Instant::now());
+            });
+            textures.apply_set(&out.textures_delta);
+            out.textures_delta.clear();
+            let prims = ctx.tessellate(out.shapes, s);
+            canvas.restore_background(canvas.bounds());
+            canvas.draw(&prims, &textures, s, canvas.bounds());
         }
         let mut ppm = format!("P6\n{} {}\n255\n", px.0, px.1).into_bytes();
         for px in &canvas.pixels {
@@ -10239,7 +10174,10 @@ mod tests {
     #[test]
     fn the_keep_dialog_counts_down_and_answers() {
         let menu = monitor_settings(asking());
-        assert!(menu.dialog(), "the question freezes and dims the screen behind it");
+        assert!(
+            menu.dialog(),
+            "the question is a dialog: tiles take no click while it is up"
+        );
         let texts = mon_texts(&menu);
         for want in ["Keep this arrangement?", "Going back in 15 seconds.", "Keep", "Go back"] {
             assert!(has(&texts, want), "{want} not in {texts:?}");

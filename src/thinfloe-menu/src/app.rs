@@ -9,6 +9,7 @@ use crate::battery;
 use crate::damage::Tracker;
 use crate::density::{self, OutputInfo};
 use crate::deskflowtab::DeskflowRequest;
+use crate::floestore::StoreEvent;
 use crate::icons::IconRoots;
 use crate::jobs::{self, JobResult, Paths};
 use crate::log::Feed;
@@ -16,13 +17,15 @@ use crate::menu::{Effect, Job, Menu};
 use crate::menu_move::{self, MenuMove, Replace};
 use crate::netfiles;
 use crate::network;
-use crate::raster::{Background, Canvas, Textures};
+use crate::raster::{Canvas, Textures};
 use crate::release;
 use crate::removable;
-use crate::settings::SettingsTab;
+use crate::settings::{SettingsEvent, SettingsTab};
 use crate::ui;
 use crate::upgrade::{self, Stage};
+use crate::winkind::{Wanted, WinKind};
 use egui::ViewportId;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -31,13 +34,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowId};
 
-/// How much of the grid's brightness survives behind the logout dialog.
-pub(crate) const DIM_KEEP: u32 = 90;
 /// The shortest time between two wake-ups for program output: a program
 /// that floods its output costs at most ten frames a second.
 const OUTPUT_PACE: Duration = Duration::from_millis(100);
@@ -133,52 +135,72 @@ pub struct ScreenFile {
     pub idle_pid: Option<i32>,
 }
 
-struct Live {
+/// One window of the menu: the grid, a panel or the dialog, with its
+/// surface, its input state and an egui context of its own.
+struct Win {
+    kind: WinKind,
+    /// Each window lays out in a context of its own, at its own zoom.
+    ctx: egui::Context,
     window: Rc<Window>,
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
     egui: egui_winit::State,
     canvas: Canvas,
     textures: Textures,
     tracker: Tracker,
+    /// The tile icons in this window's context; only the grid and FloeStore
+    /// draw them, the other windows have none.
     icons: Vec<Option<ui::Icon>>,
     /// What the header shows; the clock text is refreshed every frame.
     chrome: ui::Chrome,
     /// The scale the last frame was laid out and damaged at.
     ppp: f32,
-    /// The menu's own scale `s`: 1 point is `s` pixels, before the
+    /// The window's own scale `s`: 1 point is `s` pixels, before the
     /// compositor's scale factor.
     scale: f32,
     /// Name of the monitor `scale` was computed for.
     monitor: Option<String>,
+    /// The grid's monitor when this window was made: its scale stands in
+    /// until winit names this window's own.
+    hint: Option<String>,
     /// When the window was made.
     started: Instant,
     /// The outputs the compositor reported at the last read.
     outputs: Vec<OutputInfo>,
     /// Whether a frame reached the screen.
     presented: bool,
-    /// Whether the canvas holds a whole frame. A new canvas (a new window,
-    /// a resize) holds none, so there is nothing to freeze under a dialog.
-    painted: bool,
-    /// When the next frame is due; what a look at a covered menu must not
+    /// When the next frame is due; what a look at a covered window must not
     /// skip.
     frame_due: Option<Instant>,
+    /// Whether a window covered this one whole at its last frame.
+    covered: bool,
+    /// The title the window has; the dialog's follows its question.
+    title: String,
+    /// The size last asked of the compositor for the dialog, which fits its
+    /// card: asked once per change, whatever the compositor makes of it.
+    asked: Option<PhysicalSize<u32>>,
 }
 
 pub struct App {
     cfg: Config,
-    ctx: egui::Context,
     proxy: EventLoopProxy<Wake>,
     /// Program output on its way into the menu's log.
     feed: Arc<Feed>,
-    live: Option<Live>,
+    /// The open windows; the grid is the one of kind `WinKind::Grid`, the
+    /// others come and go as `reconcile` finds them wanted.
+    wins: Vec<Win>,
+    /// The size each panel had when last resized, for the next time it
+    /// opens in this session.
+    kept_sizes: HashMap<WinKind, (u32, u32)>,
+    /// Wanted windows that could not be opened; `reconcile` leaves them
+    /// until they are no longer wanted.
+    unopened: Vec<WinKind>,
     /// Set when the menu must end; `run` returns it as the process status.
     exit: Option<i32>,
-    /// Whether the canvas background is the frozen grid.
-    frozen: bool,
     addon_log: AddonLog,
     /// Whether the log was read once already.
     addon_log_read: bool,
-    /// Whether the window is on screen; the add-on poll rests when not.
+    /// Whether a window of the menu is on screen; the add-on poll rests
+    /// when none is.
     shown: Arc<AtomicBool>,
     /// Folded windows; `None` when the compositor cannot tell, then no strip.
     windows: Option<crate::windows::Windows>,
@@ -199,7 +221,7 @@ pub struct App {
     menu_move: MenuMove,
     /// The samplers of the status area, started when first needed.
     samplers: Samplers,
-    /// Whether a window covered the menu, and its height in points, at the
+    /// Whether a window covered the grid, and its height in points, at its
     /// last frame: what `sync_samplers` decides from.
     covered: bool,
     height: f32,
@@ -429,15 +451,6 @@ pub fn run(mut cfg: Config) -> Result<i32, String> {
         .build()
         .map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let ctx = egui::Context::default();
-    // Once per context, before the style writes below, which it would undo.
-    crate::brand::apply(&ctx);
-    // Feathering assumes coverage blending, which an integer rasteriser does
-    // not do: it shows up as fringes on rounded corners.
-    ctx.options_mut(|o| o.tessellation_options.feathering = false);
-    // An animated widget on a CPU rasteriser arrives as visibly staged full
-    // frames.
-    ctx.global_style_mut(|s| s.animation_time = 0.0);
     let feed = Arc::new(Feed::default());
     let waker = event_loop.create_proxy();
     let waiting = feed.clone();
@@ -577,12 +590,12 @@ pub fn run(mut cfg: Config) -> Result<i32, String> {
         addon_log_read: false,
         shown,
         cfg,
-        ctx,
         proxy: event_loop.create_proxy(),
         feed,
-        live: None,
+        wins: Vec::new(),
+        kept_sizes: HashMap::new(),
+        unopened: Vec::new(),
         exit: None,
-        frozen: false,
         output_file: menu_move::output_file_path(),
         menu_move: MenuMove::default(),
     };
@@ -1013,11 +1026,244 @@ fn job_result(
     }
 }
 
-impl Live {
+impl Win {
     /// Pixels per point the icons and the logo are rendered at.
     fn icon_ppp(&self) -> f32 {
         self.scale * self.window.scale_factor() as f32
     }
+
+    /// What the debug lines call this window.
+    fn tag(&self) -> &'static str {
+        kind_tag(self.kind)
+    }
+
+    /// Computes the window's scale again, on the monitor it is on. When it
+    /// changed, or with `force`, the zoom factor, the icons and the logo
+    /// follow, and the new scale is returned. A panel or the dialog takes
+    /// its monitor's scale; only the grid fits it to its width too.
+    fn apply_scale(
+        &mut self,
+        force: bool,
+        debug: bool,
+        tiles: &[crate::tiles::Tile],
+        roots: &IconRoots,
+    ) -> Option<f32> {
+        let monitor = self.window.current_monitor();
+        let seen = seen_monitor(monitor.as_ref().and_then(|m| m.name()), self.monitor.as_deref());
+        let px = monitor.as_ref().map(|m| (m.size().width, m.size().height));
+        // The first look at a monitor needs no second read of the outputs.
+        // A mode change on the same output (wlr-randr --mode, kanshi) needs one too.
+        if (self.monitor.is_some() && seen != self.monitor) || mode_changed(&self.outputs, seen.as_deref(), px) {
+            self.outputs = read_outputs(debug);
+        }
+        let name = seen.clone().or_else(|| self.hint.clone());
+        let width = if self.kind == WinKind::Grid {
+            self.window.inner_size().width
+        } else {
+            0
+        };
+        let (s, chosen) = pick_scale(&self.outputs, name.as_deref(), px, width);
+        let chosen = chosen.cloned();
+        self.monitor = seen;
+        if !force && (s - self.scale).abs() < f32::EPSILON {
+            return None;
+        }
+        self.scale = s;
+        let ppp = self.icon_ppp();
+        self.ctx.set_zoom_factor(s);
+        if matches!(self.kind, WinKind::Grid | WinKind::FloeStore) {
+            self.icons = ui::load_icons(&self.ctx, tiles, roots, ppp);
+        }
+        if self.kind == WinKind::Grid {
+            let logo_px = (ui::LOGO_H * ppp).round() as u32;
+            self.chrome.logo = Some(self.ctx.load_texture(
+                "thinfloe-logo",
+                crate::brand::logo(logo_px),
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+        if debug {
+            let (n, m, mm) = match &chosen {
+                Some(o) => (o.name.as_deref().unwrap_or("?").to_string(), o.mode_px, o.phys_mm),
+                None => ("?".to_string(), (0, 0), (0, 0)),
+            };
+            eprintln!(
+                "thinfloe-menu[{}]: scale {s} on {n} ({}x{} px, {}x{} mm)",
+                self.tag(),
+                m.0,
+                m.1,
+                mm.0,
+                mm.1
+            );
+        }
+        self.window.request_redraw();
+        Some(s)
+    }
+
+    /// A surface and canvas of `w` x `h` pixels; nothing when the canvas
+    /// has that size already.
+    fn resize(&mut self, w: u32, h: u32) {
+        let (Some(nw), Some(nh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) else {
+            return;
+        };
+        if self.canvas.width == w as usize && self.canvas.height == h as usize {
+            return;
+        }
+        if let Err(e) = self.surface.resize(nw, nh) {
+            eprintln!("thinfloe-menu[{}]: resize failed: {e}", self.tag());
+        }
+        let bg = crate::brand::theme().palette().background;
+        self.canvas = Canvas::new(w as usize, h as usize, bg);
+        self.tracker.reset();
+    }
+
+    /// Fit the dialog window to its card of `size` points at `ppp` pixels
+    /// per point. The size is asked once per change: a compositor that
+    /// gives another one is not asked again and again.
+    fn fit(&mut self, size: egui::Vec2, ppp: f32) {
+        let want = PhysicalSize::new(to_px(size.x, ppp), to_px(size.y, ppp));
+        if self.asked == Some(want) || want.width == 0 || want.height == 0 {
+            return;
+        }
+        self.asked = Some(want);
+        // The dialog is not resizable: its smallest and largest size move
+        // with it.
+        self.window.set_min_inner_size(Some(want));
+        self.window.set_max_inner_size(Some(want));
+        // Some: applied at once, and no Resized follows.
+        if let Some(now) = self.window.request_inner_size(want) {
+            self.resize(now.width, now.height);
+        }
+        self.window.request_redraw();
+    }
+}
+
+/// What the debug lines call a window of `kind`: `thinfloe-menu[grid]: …`.
+fn kind_tag(kind: WinKind) -> &'static str {
+    match kind {
+        WinKind::Grid => "grid",
+        WinKind::Settings => "settings",
+        WinKind::FloeStore => "floestore",
+        WinKind::Dialog => "dialog",
+    }
+}
+
+/// `points` at `ppp` pixels per point, whole pixels, rounded up.
+fn to_px(points: f32, ppp: f32) -> u32 {
+    (points * ppp).ceil().max(0.0) as u32
+}
+
+/// A new egui context with the menu's look and the settings a CPU
+/// rasteriser needs; every window has one.
+fn new_context() -> egui::Context {
+    let ctx = egui::Context::default();
+    // Once per context, before the style writes below, which it would undo.
+    crate::brand::apply(&ctx);
+    // Feathering assumes coverage blending, which an integer rasteriser does
+    // not do: it shows up as fringes on rounded corners.
+    ctx.options_mut(|o| o.tessellation_options.feathering = false);
+    // An animated widget on a CPU rasteriser arrives as visibly staged full
+    // frames.
+    ctx.global_style_mut(|s| s.animation_time = 0.0);
+    ctx
+}
+
+/// The share of the monitor a panel takes when it first opens.
+const FIRST_SHARE: f32 = 0.7;
+
+/// The windows to open and the windows to close so that the open ones are
+/// the wanted ones, each list in a fixed order: Settings, FloeStore, then
+/// the dialog, so the dialog opens last, above the panels. The grid is
+/// always there and in neither list.
+fn window_plan(wanted: Wanted, open: &[WinKind]) -> (Vec<WinKind>, Vec<WinKind>) {
+    let wants = |kind: WinKind| match kind {
+        WinKind::Grid => true,
+        WinKind::Settings => wanted.settings,
+        WinKind::FloeStore => wanted.store,
+        WinKind::Dialog => wanted.dialog,
+    };
+    let to_open = [WinKind::Settings, WinKind::FloeStore, WinKind::Dialog]
+        .into_iter()
+        .filter(|&k| wants(k) && !open.contains(&k))
+        .collect();
+    let to_close = open.iter().copied().filter(|&k| !wants(k)).collect();
+    (to_open, to_close)
+}
+
+/// The size in pixels a panel opens at on a monitor of `monitor_px` at
+/// `scale` pixels per point: the size it had when last closed in this
+/// session, else 70 % of each side, never below `PANEL_MIN_*` and never
+/// larger than the monitor. A client cannot place its window, only size it.
+fn first_size(monitor_px: (u32, u32), scale: f32, kept: Option<(u32, u32)>) -> (u32, u32) {
+    let side = |monitor: u32, min_pt: f32, kept: Option<u32>| {
+        let min = to_px(min_pt, scale);
+        kept.unwrap_or_else(|| ((monitor as f32 * FIRST_SHARE).round() as u32).max(min))
+            .min(monitor)
+    };
+    (
+        side(monitor_px.0, crate::brand::PANEL_MIN_W, kept.map(|k| k.0)),
+        side(monitor_px.1, crate::brand::PANEL_MIN_H, kept.map(|k| k.1)),
+    )
+}
+
+/// Whether input to a window of `kind` reaches egui: not while the end of
+/// the session refuses every answer, and, while the dialog is up, only in
+/// the dialog (it blocks the other menu windows; they keep drawing).
+fn takes_input(kind: WinKind, wanted: Wanted, refuses: bool) -> bool {
+    !refuses && (kind == WinKind::Dialog || !wanted.dialog)
+}
+
+/// Put `new` in the place of the grid's entry of `wins` and return the
+/// old entry; every other entry stays as and where it is. Without a grid
+/// `new` comes back as the error.
+fn replace_grid<W>(wins: &mut [W], kind: impl Fn(&W) -> WinKind, new: W) -> Result<W, W> {
+    match wins.iter().position(|w| kind(w) == WinKind::Grid) {
+        Some(i) => Ok(std::mem::replace(&mut wins[i], new)),
+        None => Err(new),
+    }
+}
+
+/// The size in points of what a pass drew: the dialog's card, which its
+/// window fits. `None` when nothing was drawn.
+fn drawn_size(shapes: &[egui::epaint::ClippedShape]) -> Option<egui::Vec2> {
+    shapes
+        .iter()
+        .map(|s| s.shape.visual_bounding_rect())
+        .filter(|r| r.is_positive())
+        .reduce(|a, b| a.union(b))
+        .map(|r| r.size())
+}
+
+/// The size in points of the dialog `menu` wants, laid out in `ctx` at
+/// `scale` in a room of `room` points before its window exists, so the
+/// window opens at the size of its card. The textures egui sends go into
+/// `textures`, which the window then takes: egui sends each one once.
+fn measure_dialog(
+    ctx: &egui::Context,
+    textures: &mut Textures,
+    menu: &Menu,
+    scale: f32,
+    room: egui::Vec2,
+) -> egui::Vec2 {
+    ctx.set_zoom_factor(scale);
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, room)),
+        ..Default::default()
+    };
+    let chrome = ui::Chrome::default();
+    let mut size = room;
+    // The first pass takes the zoom and is laid out at a guessed size; the
+    // second is laid out at the scale.
+    for _ in 0..2 {
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            ui::show_window(WinKind::Dialog, ui, menu, &[], &chrome, Instant::now());
+        });
+        textures.apply_set(&out.textures_delta);
+        textures.apply_free(&out.textures_delta);
+        out.textures_delta.clear();
+        size = drawn_size(&out.shapes).unwrap_or(size);
+    }
+    size
 }
 
 /// Whether egui has not yet taken the zoom factor `scale`: the pass that
@@ -1169,53 +1415,44 @@ fn hardware_wanted(status: &crate::status::Area, covered: bool, height: f32) -> 
 }
 
 impl App {
-    /// Computes the menu's scale again. When it changed, or with `force`,
-    /// the zoom factor, the icons, the logo and the scale file follow.
-    fn apply_scale(&mut self, force: bool) {
-        let Some(live) = self.live.as_mut() else { return };
-        let monitor = live.window.current_monitor();
-        let name = seen_monitor(monitor.as_ref().and_then(|m| m.name()), live.monitor.as_deref());
-        let px = monitor.as_ref().map(|m| (m.size().width, m.size().height));
-        // The first look at a monitor needs no second read of the outputs.
-        // A mode change on the same output (wlr-randr --mode, kanshi) needs one too.
-        if (live.monitor.is_some() && name != live.monitor) || mode_changed(&live.outputs, name.as_deref(), px) {
-            live.outputs = read_outputs(self.cfg.debug);
-        }
-        let (s, chosen) = pick_scale(&live.outputs, name.as_deref(), px, live.window.inner_size().width);
-        let chosen = chosen.cloned();
-        live.monitor = name;
-        // Without a menu monitor chosen, this one carries the menu and
-        // stays on in the Screen tab.
-        self.cfg.menu.monitors.menu_is_on(live.monitor.as_deref());
-        if !force && (s - live.scale).abs() < f32::EPSILON {
+    /// Computes the scale of window `i` again (`Win::apply_scale`). The
+    /// grid's scale is the menu's: the scale file follows it, and the
+    /// grid's monitor carries the menu in the Screen tab.
+    fn apply_scale(&mut self, i: usize, force: bool) {
+        let Some(win) = self.wins.get_mut(i) else { return };
+        let applied = win.apply_scale(force, self.cfg.debug, &self.cfg.menu.tiles, &self.cfg.icon_roots);
+        if win.kind != WinKind::Grid {
             return;
         }
-        live.scale = s;
-        let ppp = live.icon_ppp();
-        self.ctx.set_zoom_factor(s);
-        live.icons = ui::load_icons(&self.ctx, &self.cfg.menu.tiles, &self.cfg.icon_roots, ppp);
-        let logo_px = (ui::LOGO_H * ppp).round() as u32;
-        live.chrome.logo = Some(self.ctx.load_texture(
-            "thinfloe-logo",
-            crate::brand::logo(logo_px),
-            egui::TextureOptions::LINEAR,
-        ));
-        if let Some(path) = density::scale_file_path()
+        // Without a menu monitor chosen, this one carries the menu and
+        // stays on in the Screen tab.
+        self.cfg.menu.monitors.menu_is_on(win.monitor.as_deref());
+        if let Some(s) = applied
+            && let Some(path) = density::scale_file_path()
             && let Err(e) = density::write_scale_file(&path, s)
         {
             eprintln!("thinfloe-menu: cannot write the scale file: {e}");
         }
-        if self.cfg.debug {
-            let (n, m, mm) = match &chosen {
-                Some(o) => (o.name.as_deref().unwrap_or("?").to_string(), o.mode_px, o.phys_mm),
-                None => ("?".to_string(), (0, 0), (0, 0)),
-            };
-            eprintln!(
-                "thinfloe-menu: scale {s} on {n} ({}x{} px, {}x{} mm)",
-                m.0, m.1, mm.0, mm.1
-            );
+    }
+
+    /// The grid window; `None` only before the first `resumed`.
+    fn grid(&self) -> Option<&Win> {
+        self.wins.iter().find(|w| w.kind == WinKind::Grid)
+    }
+
+    /// Ask every window for a frame: the menu they all draw changed.
+    fn redraw_all(&self) {
+        for w in &self.wins {
+            w.window.request_redraw();
         }
-        live.window.request_redraw();
+    }
+
+    /// When the loop must wake for any window (`next_wake` of each).
+    fn next_wake_all(&self, now: Instant) -> Option<Instant> {
+        self.wins
+            .iter()
+            .filter_map(|w| next_wake(w.frame_due, w.covered, now))
+            .min()
     }
 
     /// Start and rest the samplers for the layout and the cover as they are
@@ -1312,20 +1549,16 @@ impl App {
         self.cfg.menu.last_check = addons::read_last_check(&self.cfg.addon_last_check);
         if !changed.is_empty() {
             self.cfg.menu.refresh_programs(&self.cfg.program_path);
-            if let Some(live) = self.live.as_mut() {
-                for i in changed {
+            // In each window that draws icons, in its own context.
+            for win in self.wins.iter_mut().filter(|w| !w.icons.is_empty()) {
+                for &i in &changed {
                     // A tile that is not drawn needs no icon.
                     let icon = if self.cfg.menu.visible(i) {
-                        ui::load_icon(
-                            &self.ctx,
-                            &self.cfg.menu.tiles[i],
-                            &self.cfg.icon_roots,
-                            live.icon_ppp(),
-                        )
+                        ui::load_icon(&win.ctx, &self.cfg.menu.tiles[i], &self.cfg.icon_roots, win.icon_ppp())
                     } else {
                         None
                     };
-                    if let Some(slot) = live.icons.get_mut(i) {
+                    if let Some(slot) = win.icons.get_mut(i) {
                         *slot = icon;
                     }
                 }
@@ -1431,38 +1664,271 @@ impl App {
                 self.cfg.menu.deskflow_sent(error);
             }
             Some(Effect::Osd(a)) => send_osd(a, &mut self.cfg.menu.sound),
-            // One window for now: Task 3 gives every kind its own.
-            Some(Effect::Raise(_)) => {}
+            Some(Effect::Raise(kind)) => self.raise(kind),
             None => {}
+        }
+        self.reconcile(event_loop);
+    }
+
+    /// Bring the open window of `kind` to the front through its
+    /// foreign-toplevel handle (unfolded and activated, as a chip on the
+    /// strip is), not by xdg-activation. A failure is a warning in the log.
+    fn raise(&mut self, kind: WinKind) {
+        let raised = match self.windows.as_ref() {
+            None => Err("the compositor lists no windows".to_string()),
+            Some(w) => w
+                .find_app_id(kind.app_id())
+                .ok_or_else(|| "it is not in the window list".to_string())
+                .and_then(|id| w.restore(id)),
+        };
+        if let Err(e) = raised {
+            self.cfg.menu.log.note(
+                crate::log::Kind::Warn,
+                format!("could not bring {} to the front: {e}", kind.title()),
+            );
         }
     }
 
-    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+    /// Open and close windows until the open ones are those the menu wants
+    /// (`window_plan`). Called after every `apply` and every frame.
+    fn reconcile(&mut self, event_loop: &ActiveEventLoop) {
+        if self.grid().is_none() {
+            return;
+        }
+        let open: Vec<WinKind> = self.wins.iter().map(|w| w.kind).collect();
+        let wanted = self.cfg.menu.windows_wanted();
+        let (to_open, to_close) = window_plan(wanted, &open);
+        // A window that could not be opened is tried again only once it was
+        // no longer wanted, so its warning is not repeated every frame.
+        let (still, _) = window_plan(wanted, &[]);
+        self.unopened.retain(|k| still.contains(k));
+        let to_open: Vec<WinKind> = to_open.into_iter().filter(|k| !self.unopened.contains(k)).collect();
+        if !to_close.is_empty() {
+            self.wins.retain(|w| !to_close.contains(&w.kind));
+            if self.cfg.debug {
+                for kind in &to_close {
+                    eprintln!("thinfloe-menu[{}]: closed", kind_tag(*kind));
+                }
+            }
+        }
+        for kind in to_open {
+            match self.create_win(kind, event_loop, None) {
+                Ok(win) => {
+                    self.wins.push(win);
+                    self.apply_scale(self.wins.len() - 1, true);
+                    if self.cfg.debug {
+                        eprintln!("thinfloe-menu[{}]: opened", kind_tag(kind));
+                    }
+                }
+                Err(e) => {
+                    self.unopened.push(kind);
+                    eprintln!("thinfloe-menu[{}]: {e}", kind_tag(kind));
+                    self.cfg.menu.log.note(
+                        crate::log::Kind::Warn,
+                        format!("The {} window could not be opened: {e}", kind_tag(kind)),
+                    );
+                }
+            }
+        }
+    }
+
+    fn redraw(&mut self, event_loop: &ActiveEventLoop, i: usize) {
+        let debug = self.cfg.debug;
         // The window moved to another monitor: lay out again for it.
         // Also a mode change on the same output, which need not resize the window.
-        let moved = self.live.as_ref().is_some_and(|l| {
-            let monitor = l.window.current_monitor();
+        let moved = {
+            let w = &self.wins[i];
+            let monitor = w.window.current_monitor();
             let name = monitor.as_ref().and_then(|m| m.name());
             let px = monitor.as_ref().map(|m| (m.size().width, m.size().height));
-            monitor_moved(&l.outputs, l.monitor.as_deref(), name.as_deref(), px)
-        });
+            monitor_moved(&w.outputs, w.monitor.as_deref(), name.as_deref(), px)
+        };
         if moved {
-            self.apply_scale(false);
+            self.apply_scale(i, false);
         }
-        let Some(live) = self.live.as_mut() else { return };
-        let covered = is_covered(live.window.current_monitor().is_some(), live.monitor.is_some());
-        if self.shown.swap(!covered, Ordering::Relaxed) == covered && self.cfg.debug {
-            eprintln!("thinfloe-menu: {}", if covered { "covered" } else { "uncovered" });
+        let kind = self.wins[i].kind;
+        let covered = {
+            let w = &mut self.wins[i];
+            let covered = is_covered(w.window.current_monitor().is_some(), w.monitor.is_some());
+            if w.covered != covered && debug {
+                eprintln!(
+                    "thinfloe-menu[{}]: {}",
+                    w.tag(),
+                    if covered { "covered" } else { "uncovered" }
+                );
+            }
+            w.covered = covered;
+            covered
+        };
+        self.shown
+            .store(self.wins.iter().any(|w| !w.covered), Ordering::Relaxed);
+        // The samplers follow the grid: its cover and its height.
+        if kind == WinKind::Grid {
+            let w = &self.wins[i];
+            self.covered = covered;
+            self.height = w.window.inner_size().height as f32 / w.ctx.pixels_per_point();
         }
-        let input = live.egui.take_egui_input(&live.window);
         let now = Instant::now();
         // One reading of the wall clock and one look at the zone per frame,
         // for the header and the clock element.
         let wall = std::time::SystemTime::now();
         let zone = crate::log::current_zone(std::path::Path::new("/etc/localtime"));
-        live.chrome.wall = Some(wall);
-        live.chrome.clock = crate::header::clock_text_in(wall, &zone);
-        live.chrome.covered = covered;
+        let clock = crate::header::clock_text_in(wall, &zone);
+        self.frame_state(wall, zone);
+        let grid_covered = self.covered;
+        let menu = &self.cfg.menu;
+        let win = &mut self.wins[i];
+        win.chrome.wall = Some(wall);
+        win.chrome.clock = clock;
+        win.chrome.covered = grid_covered;
+        if kind == WinKind::Dialog
+            && let Some(title) = ui::dialog_title(menu)
+            && title != win.title
+        {
+            win.window.set_title(&title);
+            win.title = title;
+        }
+        let input = win.egui.take_egui_input(&win.window);
+        // egui takes a new zoom factor at the start of the next pass and
+        // lays that pass out with a guessed screen rect.
+        let settling = settling(win.ctx.zoom_factor(), win.scale);
+        let (mut out, events) = run_passes(&win.ctx, input, |ui| {
+            ui::show_window(kind, ui, menu, &win.icons, &win.chrome, now)
+        });
+        win.egui.handle_platform_output(&win.window, out.platform_output);
+        // The dialog window is as big as its card.
+        if kind == WinKind::Dialog
+            && !settling
+            && let Some(size) = drawn_size(&out.shapes)
+        {
+            win.fit(size, out.pixels_per_point);
+        }
+
+        win.textures.apply_set(&out.textures_delta);
+        if settling {
+            // Nothing of this pass reaches the screen; the textures were
+            // taken above, so the font atlas upload is not lost.
+            win.textures.apply_free(&out.textures_delta);
+            out.textures_delta.clear();
+            win.window.request_redraw();
+            return;
+        }
+        let ppp = out.pixels_per_point;
+        // Fingerprint bounds are in pixels, so a scale change invalidates
+        // every one of them.
+        let mut force_full = false;
+        if (ppp - win.ppp).abs() > f32::EPSILON {
+            win.ppp = ppp;
+            win.tracker.reset();
+            force_full = true;
+        }
+        let prims = win.ctx.tessellate(out.shapes, ppp);
+        let tracked = win.tracker.damage(&prims, ppp);
+        let uploaded = !out.textures_delta.set.is_empty();
+        if let Some(rect) = crate::damage::frame_damage(force_full, uploaded, tracked, win.canvas.bounds()) {
+            let t0 = Instant::now();
+            win.canvas.restore_background(rect);
+            win.canvas.draw(&prims, &win.textures, ppp, rect);
+            match present(&mut win.surface, &win.canvas) {
+                Ok(()) => win.presented = true,
+                Err(e) => eprintln!("thinfloe-menu[{}]: present failed: {e}", win.tag()),
+            }
+            if debug {
+                eprintln!("thinfloe-menu[{}]: raster {:?} in {:?}", win.tag(), rect, t0.elapsed());
+            }
+        }
+        win.textures.apply_free(&out.textures_delta);
+        out.textures_delta.clear();
+
+        // Honour egui's own repaint requests. Ignoring them leaves the first
+        // screen in fallback fonts until the mouse moves, because the font
+        // atlas lands one frame late.
+        let delay = out.viewport_output.get(&ViewportId::ROOT).map(|v| v.repaint_delay);
+        // The retry question waits for a grid that is presented and settled
+        // (no repaint asked for at once: the font atlas lands one frame
+        // late), so it never stands on an empty window.
+        let settled = !delay.is_some_and(|d| d.is_zero());
+        let release_retry = kind == WinKind::Grid && menu.retry_held() && win.presented && settled;
+        // A wake-up redraws, and the redraw looks for the monitor again.
+        let recheck = monitor_recheck(win.monitor.is_some(), win.outputs.len(), win.started.elapsed());
+        let mut schedule = false;
+        match delay {
+            Some(d) if d.is_zero() => win.window.request_redraw(),
+            d => {
+                let egui_wake = d.filter(|d| *d < Duration::from_secs(3600));
+                // The drive list is polled from `tick`, which runs only in a frame.
+                // This is chosen before the frame's event below is handled; an
+                // event that moves the screen to or from Upgrade still gets its
+                // wake, because every handled event requests a redraw, and that
+                // frame chooses again. Each poll belongs to the window that
+                // shows what it reads.
+                let shown = !covered;
+                let poll = match kind {
+                    // The countdown of *Keep this arrangement?* runs, shown
+                    // or not, and so does a slider value the Sound tab's
+                    // throttle holds back: the grid is always there.
+                    WinKind::Grid => menu
+                        .monitors
+                        .next_wake(now)
+                        .into_iter()
+                        .chain(sound_wake(menu, now, false))
+                        .min(),
+                    WinKind::Settings => network_wake(menu.settings_open, menu.settings_tab, shown)
+                        .into_iter()
+                        .chain(machine_wake(menu, now, shown))
+                        .chain(sound_wake(menu, now, shown))
+                        .min(),
+                    WinKind::FloeStore => upgrade_wake(
+                        menu.store_open,
+                        menu.store_tab,
+                        menu.usb_boot(),
+                        &menu.upgrade.stage,
+                        shown,
+                    ),
+                    WinKind::Dialog => None,
+                };
+                let at = Instant::now();
+                win.frame_due = egui_wake.into_iter().chain(recheck).chain(poll).min().map(|d| at + d);
+                schedule = true;
+            }
+        }
+        if release_retry {
+            self.cfg.menu.hold_retry(false);
+            self.redraw_all();
+        }
+        if schedule {
+            let at = Instant::now();
+            event_loop.set_control_flow(wake_flow(self.next_wake_all(at)));
+        }
+
+        // Every pass's event, in order; a frame without one ticks once.
+        let mut applied = false;
+        let mut handle = |app: &mut Self, event: Option<ui::UiEvent>| {
+            let some = event.is_some();
+            let effect = app.handle(event, now);
+            if effect.is_some() || some {
+                app.apply(effect, event_loop);
+                applied = true;
+            }
+        };
+        if events.is_empty() {
+            handle(self, None);
+        }
+        for event in events {
+            handle(self, Some(event));
+        }
+        // A tick can change what is wanted without an effect.
+        self.reconcile(event_loop);
+        // Every window draws the one menu.
+        if applied {
+            self.redraw_all();
+        }
+    }
+
+    /// What every frame of every window takes first: the clock, the
+    /// daemons' state and the samplers' latest copies. The samplers then
+    /// follow the layout and the grid's cover and height.
+    fn frame_state(&mut self, wall: std::time::SystemTime, zone: jiff::tz::TimeZone) {
         self.cfg.menu.set_clock(wall, zone);
         // The Deskflow band says whether the daemon runs and why it stopped.
         self.cfg.menu.deskflow.running = self.deskflow.pid().is_some();
@@ -1493,168 +1959,7 @@ impl App {
             self.cfg.menu.set_hardware(snap);
         }
         self.cfg.menu.set_public_ip(self.samplers.public_answer());
-        self.covered = covered;
-        self.height = live.window.inner_size().height as f32 / self.ctx.pixels_per_point();
-        // `sync_samplers`, with the fields apart: `live` is borrowed.
-        let menu = &self.cfg.menu;
-        self.samplers
-            .sync(&menu.status, self.covered, self.height, menu.network_tab_open());
-        self.samplers.sync_public(
-            &menu.status,
-            menu.network.public_ip(),
-            self.height,
-            menu.netstat.as_ref(),
-        );
-        // egui takes a new zoom factor at the start of the next pass and
-        // lays that pass out with a guessed screen rect.
-        let settling = settling(self.ctx.zoom_factor(), live.scale);
-        // A dialog freezes the frame under it, dimmed. A new canvas (the
-        // window was replaced to move the menu, or resized by a new
-        // monitor mode while *Keep this arrangement?* is up) holds no frame:
-        // paint the screen without the dialog first, so the freeze below
-        // has it. No input reaches that pass.
-        // While the scale settles, egui lays the pass out with a guessed
-        // rect: neither that backdrop nor a freeze of it may stay up.
-        if needs_backdrop(self.cfg.menu.dialog(), self.frozen, live.painted, settling) {
-            let mut under = input.clone();
-            under.events.clear();
-            let mut out = self.ctx.run_ui(under, |ui| {
-                ui::show_beneath(ui, &self.cfg.menu, &live.icons, &live.chrome, now);
-            });
-            live.textures.apply_set(&out.textures_delta);
-            let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
-            let all = live.canvas.bounds();
-            live.canvas.restore_background(all);
-            live.canvas.draw(&prims, &live.textures, out.pixels_per_point, all);
-            live.textures.apply_free(&out.textures_delta);
-            out.textures_delta.clear();
-            live.painted = true;
-        }
-        let (mut out, events) = run_passes(&self.ctx, input, |ui| {
-            ui::show_single_window(ui, &self.cfg.menu, &live.icons, &live.chrome, now)
-        });
-        live.egui.handle_platform_output(&live.window, out.platform_output);
-
-        // The dialog dims the grid once, when it opens, and un-freezes it
-        // when it closes. Either way every pixel must be redrawn once. Not
-        // while the scale settles: that pass does not reach the screen, and
-        // the next one freezes a frame laid out at the right scale.
-        let saving = self.cfg.menu.dialog();
-        let mut force_full = false;
-        if freeze_changes(saving, self.frozen, settling) {
-            if saving {
-                live.canvas.freeze_dimmed(DIM_KEEP);
-            } else {
-                let bg = crate::brand::theme().palette().background;
-                live.canvas.background = Background::Solid(bg);
-            }
-            self.frozen = saving;
-            live.tracker.reset();
-            force_full = true;
-        }
-
-        live.textures.apply_set(&out.textures_delta);
-        if settling {
-            // Nothing of this pass reaches the screen; the textures were
-            // taken above, so the font atlas upload is not lost.
-            live.textures.apply_free(&out.textures_delta);
-            out.textures_delta.clear();
-            live.window.request_redraw();
-            return;
-        }
-        let ppp = out.pixels_per_point;
-        // Fingerprint bounds are in pixels, so a scale change invalidates
-        // every one of them.
-        if (ppp - live.ppp).abs() > f32::EPSILON {
-            live.ppp = ppp;
-            live.tracker.reset();
-            force_full = true;
-        }
-        let prims = self.ctx.tessellate(out.shapes, ppp);
-        let tracked = live.tracker.damage(&prims, ppp);
-        let uploaded = !out.textures_delta.set.is_empty();
-        if let Some(rect) = crate::damage::frame_damage(force_full, uploaded, tracked, live.canvas.bounds()) {
-            let t0 = Instant::now();
-            live.canvas.restore_background(rect);
-            live.canvas.draw(&prims, &live.textures, ppp, rect);
-            if rect == live.canvas.bounds() {
-                live.painted = true;
-            }
-            match present(&mut live.surface, &live.canvas) {
-                Ok(()) => live.presented = true,
-                Err(e) => eprintln!("thinfloe-menu: present failed: {e}"),
-            }
-            if self.cfg.debug {
-                eprintln!("thinfloe-menu: raster {:?} in {:?}", rect, t0.elapsed());
-            }
-        }
-        live.textures.apply_free(&out.textures_delta);
-        out.textures_delta.clear();
-
-        // Honour egui's own repaint requests. Ignoring them leaves the first
-        // screen in fallback fonts until the mouse moves, because the font
-        // atlas lands one frame late.
-        let delay = out.viewport_output.get(&ViewportId::ROOT).map(|v| v.repaint_delay);
-        // The retry question freezes what is on screen behind it, so it
-        // waits for a grid that is presented and settled (no repaint asked
-        // for at once: the font atlas lands one frame late).
-        let settled = !delay.is_some_and(|d| d.is_zero());
-        if self.cfg.menu.retry_held() && live.presented && settled {
-            self.cfg.menu.hold_retry(false);
-            live.window.request_redraw();
-        }
-        // A wake-up redraws, and the redraw looks for the monitor again.
-        let recheck = monitor_recheck(live.monitor.is_some(), live.outputs.len(), live.started.elapsed());
-        match delay {
-            Some(d) if d.is_zero() => live.window.request_redraw(),
-            d => {
-                let egui_wake = d.filter(|d| *d < Duration::from_secs(3600));
-                // The drive list is polled from `tick`, which runs only in a frame.
-                // This is chosen before the frame's event below is handled; an
-                // event that moves the screen to or from Upgrade still gets its
-                // wake, because every handled event requests a redraw, and that
-                // frame chooses again.
-                let menu = &self.cfg.menu;
-                let shown = self.shown.load(Ordering::Relaxed);
-                // The countdown of *Keep this arrangement?* runs, shown or not.
-                let poll = upgrade_wake(
-                    menu.store_open,
-                    menu.store_tab,
-                    menu.usb_boot(),
-                    &menu.upgrade.stage,
-                    shown,
-                )
-                .into_iter()
-                .chain(network_wake(menu.settings_open, menu.settings_tab, shown))
-                .chain(machine_wake(menu, now, shown))
-                .chain(sound_wake(menu, now, shown))
-                .chain(menu.monitors.next_wake(now))
-                .min();
-                let at = Instant::now();
-                live.frame_due = egui_wake.into_iter().chain(recheck).chain(poll).min().map(|d| at + d);
-                event_loop.set_control_flow(wake_flow(next_wake(live.frame_due, covered, at)));
-            }
-        }
-
-        // Every pass's event, in order; a frame without one ticks once.
-        let mut applied = false;
-        let mut handle = |app: &mut Self, event: Option<ui::UiEvent>| {
-            let some = event.is_some();
-            let effect = app.handle(event, now);
-            if effect.is_some() || some {
-                app.apply(effect, event_loop);
-                applied = true;
-            }
-        };
-        if events.is_empty() {
-            handle(self, None);
-        }
-        for event in events {
-            handle(self, Some(event));
-        }
-        if applied && let Some(live) = self.live.as_ref() {
-            live.window.request_redraw();
-        }
+        self.sync_samplers();
     }
 
     /// The effect of one event of a pass; `None` is a frame without one.
@@ -1704,19 +2009,6 @@ pub(crate) fn run_passes(
     (out, events)
 }
 
-/// Whether the screen under a dialog must be painted before it is frozen:
-/// the dialog is up, nothing is frozen yet, the canvas holds no frame, and
-/// the scale has settled (else the pass is laid out with a guessed rect).
-fn needs_backdrop(dialog: bool, frozen: bool, painted: bool, settling: bool) -> bool {
-    dialog && !frozen && !painted && !settling
-}
-
-/// Whether the canvas freezes (or thaws) in this pass: the dialog opened
-/// (or closed), and the scale has settled.
-fn freeze_changes(dialog: bool, frozen: bool, settling: bool) -> bool {
-    dialog != frozen && !settling
-}
-
 /// The outputs the compositor reports; none when it cannot be asked.
 fn read_outputs(debug: bool) -> Vec<OutputInfo> {
     match crate::outputs::read() {
@@ -1744,15 +2036,60 @@ fn present(surface: &mut softbuffer::Surface<Rc<Window>, Rc<Window>>, canvas: &C
 }
 
 impl App {
-    /// A new window with its surface and input state.
-    fn create_live(&self, event_loop: &ActiveEventLoop) -> Result<Live, String> {
-        // The app_id labwc's window rule in /etc/thinfloe/labwc/rc.xml matches
-        // to keep the menu at the bottom and out of the window list.
-        let attrs = Window::default_attributes()
-            .with_title("thinfloe-menu")
-            .with_name("thinfloe-menu", "")
-            .with_decorations(false)
-            .with_maximized(true);
+    /// A new window of `kind` with its surface and input state, in
+    /// `ctx` (the grid that replaces the grid keeps its context) or a new
+    /// context. A panel opens at `first_size` on the grid's monitor, the
+    /// dialog at the size of its card.
+    fn create_win(
+        &self,
+        kind: WinKind,
+        event_loop: &ActiveEventLoop,
+        ctx: Option<egui::Context>,
+    ) -> Result<Win, String> {
+        let ctx = ctx.unwrap_or_else(new_context);
+        let mut textures = Textures::default();
+        // Where a new window most likely opens: on the grid's monitor.
+        let grid = self.grid();
+        let hint = grid.and_then(|g| g.monitor.clone());
+        let grid_scale = grid.map_or(1.0, |g| g.scale);
+        let grid_ppp = grid.map_or(1.0, Win::icon_ppp);
+        let monitor_px = grid.map_or((1920, 1080), |g| {
+            g.window.current_monitor().map_or_else(
+                || (g.window.inner_size().width, g.window.inner_size().height),
+                |m| (m.size().width, m.size().height),
+            )
+        });
+        let mut title = kind.title().to_string();
+        // The app_id labwc's window rules in /etc/thinfloe/labwc/rc.xml match:
+        // the grid stays at the bottom and out of the window list.
+        let attrs = Window::default_attributes().with_name(kind.app_id(), "");
+        let attrs = match kind {
+            WinKind::Grid => attrs
+                .with_title(kind.title())
+                .with_decorations(false)
+                .with_maximized(true),
+            // labwc draws the title bar to move, fold and close them.
+            WinKind::Settings | WinKind::FloeStore => {
+                let (w, h) = first_size(monitor_px, grid_ppp, self.kept_sizes.get(&kind).copied());
+                let min = (
+                    to_px(crate::brand::PANEL_MIN_W, grid_ppp).min(w),
+                    to_px(crate::brand::PANEL_MIN_H, grid_ppp).min(h),
+                );
+                attrs
+                    .with_title(kind.title())
+                    .with_inner_size(PhysicalSize::new(w, h))
+                    .with_min_inner_size(PhysicalSize::new(min.0, min.1))
+            }
+            WinKind::Dialog => {
+                title = ui::dialog_title(&self.cfg.menu).unwrap_or_default();
+                let room = egui::vec2(monitor_px.0 as f32, monitor_px.1 as f32) / grid_ppp;
+                let size = measure_dialog(&ctx, &mut textures, &self.cfg.menu, grid_scale, room);
+                attrs
+                    .with_title(title.clone())
+                    .with_inner_size(PhysicalSize::new(to_px(size.x, grid_ppp), to_px(size.y, grid_ppp)))
+                    .with_resizable(false)
+            }
+        };
         let window = event_loop
             .create_window(attrs)
             .map(Rc::new)
@@ -1761,7 +2098,7 @@ impl App {
             .and_then(|c| softbuffer::Surface::new(&c, window.clone()))
             .map_err(|e| format!("cannot create a drawing surface: {e}"))?;
         let egui = egui_winit::State::new(
-            self.ctx.clone(),
+            ctx.clone(),
             ViewportId::ROOT,
             &window,
             Some(window.scale_factor() as f32),
@@ -1775,60 +2112,68 @@ impl App {
             covered: false,
             wall: None,
         };
+        // A new grid reads the outputs; another window starts from the grid's.
+        let outputs = match grid {
+            Some(g) if kind != WinKind::Grid => g.outputs.clone(),
+            _ => read_outputs(self.cfg.debug),
+        };
         let bg = crate::brand::theme().palette().background;
-        Ok(Live {
+        let asked = (kind == WinKind::Dialog).then(|| window.inner_size());
+        Ok(Win {
+            kind,
+            ctx,
             window,
             surface,
             egui,
             canvas: Canvas::new(1, 1, bg),
-            textures: Textures::default(),
+            textures,
             tracker: Tracker::default(),
             icons: Vec::new(),
             chrome,
             ppp: 0.0,
-            scale: 1.0,
+            scale: grid_scale,
             monitor: None,
+            hint: hint.filter(|_| kind != WinKind::Grid),
             started: Instant::now(),
-            outputs: read_outputs(self.cfg.debug),
+            outputs,
             presented: false,
-            painted: false,
             frame_due: None,
+            covered: false,
+            title,
+            asked,
         })
     }
 
-    /// Replace the window by a new one, which labwc places by its window
-    /// rules: the way the menu moves to another monitor. The old window
-    /// goes only once the new one exists, so a failure keeps the menu on
-    /// screen. Everything but the window lives in `App` and stays: the
+    /// Replace the grid window by a new one, which labwc places by its
+    /// window rules: the way the menu moves to another monitor. The old
+    /// window goes only once the new one exists, so a failure keeps the menu
+    /// on screen. Everything but the window lives in `App` and stays: the
     /// menu, its log, running jobs, the countdown of *Keep this
-    /// arrangement?*, the Settings tab.
+    /// arrangement?*, the panels and their windows.
     fn replace_window(&mut self, event_loop: &ActiveEventLoop) {
-        if self.live.is_none() {
+        let Some(gi) = self.wins.iter().position(|w| w.kind == WinKind::Grid) else {
             return;
-        }
-        let mut live = match self.create_live(event_loop) {
-            Ok(live) => live,
+        };
+        let ctx = self.wins[gi].ctx.clone();
+        let mut win = match self.create_win(WinKind::Grid, event_loop, Some(ctx)) {
+            Ok(win) => win,
             Err(e) => {
-                eprintln!("thinfloe-menu: the window stays where it is: {e}");
+                eprintln!("thinfloe-menu[grid]: the window stays where it is: {e}");
                 return;
             }
         };
-        // egui sends each texture once: the new window takes over the
-        // rasteriser's copies.
-        if let Some(old) = self.live.as_mut() {
-            live.textures = std::mem::take(&mut old.textures);
-        }
+        // egui sends each texture once: the new window keeps the context
+        // and takes over the rasteriser's copies.
+        win.textures = std::mem::take(&mut self.wins[gi].textures);
         // The old window goes here, after the new one exists.
-        self.live = Some(live);
+        if let Ok(old) = replace_grid(&mut self.wins, |w| w.kind, win) {
+            drop(old);
+        }
         if self.cfg.debug {
-            eprintln!("thinfloe-menu: window replaced");
+            eprintln!("thinfloe-menu[grid]: window replaced");
         }
-        // A new canvas: the dialog's dimmed grid is frozen again from it.
-        self.frozen = false;
-        self.apply_scale(true);
-        if let Some(live) = self.live.as_ref() {
-            live.window.request_redraw();
-        }
+        self.apply_scale(gi, true);
+        self.wins[gi].window.request_redraw();
     }
 
     /// Ask labwc-scale for the monitor the menu belongs on when that
@@ -1838,7 +2183,7 @@ impl App {
     /// The file is a few bytes in `XDG_RUNTIME_DIR`, a tmpfs, written like
     /// the scale file beside it: on the UI thread, a temp file and a rename.
     fn sync_menu_output(&mut self, event_loop: &ActiveEventLoop) {
-        if self.live.is_none() {
+        if self.grid().is_none() {
             return;
         }
         let Some(path) = self.output_file.clone() else { return };
@@ -1884,8 +2229,8 @@ impl App {
         let Some(w) = self.windows.as_ref() else { return };
         let now = w.folded();
         self.cfg.menu.folded = now.clone();
-        if let Some(live) = self.live.as_ref() {
-            live.window.request_redraw();
+        if let Some(grid) = self.grid() {
+            grid.window.request_redraw();
         }
         if self.cfg.debug {
             for f in now.iter().filter(|f| !self.folded_seen.contains(f)) {
@@ -1901,11 +2246,11 @@ impl App {
 
 impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.live.is_some() {
+        if !self.wins.is_empty() {
             return;
         }
-        match self.create_live(event_loop) {
-            Ok(live) => self.live = Some(live),
+        match self.create_win(WinKind::Grid, event_loop, None) {
+            Ok(win) => self.wins.push(win),
             Err(e) => {
                 eprintln!("thinfloe-menu: {e}");
                 self.exit = Some(1);
@@ -1915,17 +2260,18 @@ impl ApplicationHandler<Wake> for App {
         }
         // Icons and logo are drawn at the scale, so it comes first. Forced,
         // so the scale file exists even at 1.
-        self.apply_scale(true);
-        if let Some(live) = self.live.as_ref() {
-            if self.cfg.debug {
-                // Hidden add-on tiles too: the Settings screen shows their icon
-                // when it renders.
-                let shown = self.cfg.menu.visible_tiles();
-                let drawn = shown.iter().filter(|&&i| live.icons[i].is_some()).count();
-                eprintln!("thinfloe-menu: {drawn} of {} tile icons drawn", shown.len());
-            }
-            live.window.request_redraw();
+        self.apply_scale(0, true);
+        if self.cfg.debug
+            && let Some(grid) = self.grid()
+        {
+            // Hidden add-on tiles too: the Settings screen shows their icon
+            // when it renders.
+            let shown = self.cfg.menu.visible_tiles();
+            let drawn = shown.iter().filter(|&&i| grid.icons[i].is_some()).count();
+            eprintln!("thinfloe-menu: {drawn} of {} tile icons drawn", shown.len());
         }
+        self.reconcile(event_loop);
+        self.redraw_all();
     }
 
     // After every batch of events: whatever changed the monitor the menu
@@ -1948,19 +2294,23 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-        if !wake_needs_frame(&cause) {
+        if !wake_needs_frame(&cause) || self.wins.is_empty() {
             return;
         }
-        let Some(live) = self.live.as_ref() else { return };
-        let covered = is_covered(live.window.current_monitor().is_some(), live.monitor.is_some());
         let now = Instant::now();
-        if frame_wanted(covered, live.frame_due, now) {
-            live.window.request_redraw();
-        } else {
-            // No frame follows to set the next wake, and a deadline already
-            // past would spin the loop.
-            event_loop.set_control_flow(wake_flow(next_wake(live.frame_due, covered, now)));
+        // The windows that draw set the next wake themselves; the others'
+        // wake is set here, since no frame follows to set it, and a deadline
+        // already past would spin the loop.
+        let mut rest: Option<Instant> = None;
+        for w in &self.wins {
+            let covered = is_covered(w.window.current_monitor().is_some(), w.monitor.is_some());
+            if frame_wanted(covered, w.frame_due, now) {
+                w.window.request_redraw();
+            } else {
+                rest = rest.into_iter().chain(next_wake(w.frame_due, covered, now)).min();
+            }
         }
+        event_loop.set_control_flow(wake_flow(rest));
     }
 
     // A finished job and program output arrive here through the proxy,
@@ -2006,44 +2356,52 @@ impl ApplicationHandler<Wake> for App {
             Wake::ShareState => self.refresh_share_state(),
             Wake::Output | Wake::Network | Wake::Hardware | Wake::PublicIp | Wake::Probe | Wake::Remote => {}
         }
-        if let Some(live) = self.live.as_ref() {
-            live.window.request_redraw();
-        }
+        self.redraw_all();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        // An event still queued for a window the menu replaced is dropped.
-        if self.live.as_ref().is_none_or(|l| l.window.id() != id) {
+        // An event still queued for a window the menu replaced or closed is
+        // dropped.
+        let Some(i) = self.wins.iter().position(|w| w.window.id() == id) else {
             return;
-        }
+        };
+        let kind = self.wins[i].kind;
         match &event {
             WindowEvent::RedrawRequested => {
-                self.redraw(event_loop);
+                self.redraw(event_loop, i);
                 return;
             }
             WindowEvent::Resized(size) => {
+                let win = &mut self.wins[i];
                 if self.cfg.debug {
-                    eprintln!("thinfloe-menu: configure {}x{}", size.width, size.height);
+                    eprintln!("thinfloe-menu[{}]: configure {}x{}", win.tag(), size.width, size.height);
                 }
-                if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-                    && let Some(live) = self.live.as_mut()
-                {
-                    if let Err(e) = live.surface.resize(w, h) {
-                        eprintln!("thinfloe-menu: resize failed: {e}");
-                    }
-                    let bg = crate::brand::theme().palette().background;
-                    live.canvas = Canvas::new(size.width as usize, size.height as usize, bg);
-                    live.painted = false;
-                    self.frozen = false;
-                    live.tracker.reset();
+                win.resize(size.width, size.height);
+                // A panel opens again at the size it was given.
+                if matches!(kind, WinKind::Settings | WinKind::FloeStore) && size.width > 0 && size.height > 0 {
+                    self.kept_sizes.insert(kind, (size.width, size.height));
                 }
-                // The fit to the window width depends on the width.
-                self.apply_scale(false);
+                // The grid's fit to the window width depends on the width.
+                self.apply_scale(i, false);
             }
-            // labwc draws no close button and has no keybindings, so this
-            // only comes from a client asking. Ending here would be exit 0,
-            // which thinfloe-session reads as logout.
-            WindowEvent::CloseRequested => return,
+            // A panel's close button is its Back. labwc draws no button on
+            // the grid and has no keybindings, so there this only comes
+            // from a client asking: ending here would be exit 0, which
+            // thinfloe-session reads as logout. The dialog's buttons decide
+            // for it.
+            WindowEvent::CloseRequested => {
+                let back = match kind {
+                    WinKind::Settings => Some(ui::UiEvent::Settings(SettingsEvent::Back)),
+                    WinKind::FloeStore => Some(ui::UiEvent::Store(StoreEvent::Back)),
+                    WinKind::Grid | WinKind::Dialog => None,
+                };
+                if let Some(back) = back {
+                    let effect = self.handle(Some(back), Instant::now());
+                    self.apply(effect, event_loop);
+                    self.redraw_all();
+                }
+                return;
+            }
             _ => {}
         }
         // The press that wakes a dark screen is not a click. Before the
@@ -2060,14 +2418,16 @@ impl ApplicationHandler<Wake> for App {
             }
             crate::power::Verdict::Drop => return,
         }
-        // While the dialog is up, input is refused rather than handled.
-        if self.cfg.menu.refuses_input() && is_input(&event) {
+        // While the dialog is up the other windows take no input, and some
+        // steps of the end take none at all: refused rather than handled.
+        let menu = &self.cfg.menu;
+        if is_input(&event) && !takes_input(kind, menu.windows_wanted(), menu.refuses_input()) {
             return;
         }
-        let Some(live) = self.live.as_mut() else { return };
-        let resp = live.egui.on_window_event(&live.window, &event);
+        let win = &mut self.wins[i];
+        let resp = win.egui.on_window_event(&win.window, &event);
         if resp.repaint {
-            live.window.request_redraw();
+            win.window.request_redraw();
         }
     }
 }
@@ -2169,27 +2529,90 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
-    fn a_dialog_on_a_new_canvas_paints_its_backdrop_first() {
-        // A replaced or resized window while the dialog is up.
-        assert!(needs_backdrop(true, false, false, false));
-        // The usual case: the frame under the dialog is on the canvas.
-        assert!(!needs_backdrop(true, false, true, false));
-        // Frozen already, or no dialog: nothing to paint.
-        assert!(!needs_backdrop(true, true, false, false));
-        assert!(!needs_backdrop(false, false, false, false));
-        // A new scale still settles: wait for the pass laid out at it.
-        assert!(!needs_backdrop(true, false, false, true));
+    fn window_plan_opens_and_closes_what_is_wanted() {
+        let w = Wanted {
+            settings: true,
+            store: false,
+            dialog: true,
+        };
+        assert_eq!(
+            window_plan(w, &[WinKind::Grid, WinKind::FloeStore]),
+            (vec![WinKind::Settings, WinKind::Dialog], vec![WinKind::FloeStore])
+        );
+        assert_eq!(window_plan(Wanted::default(), &[WinKind::Grid]), (vec![], vec![]));
+        // What is open and wanted stays; the grid is never opened or closed.
+        let all = Wanted {
+            settings: true,
+            store: true,
+            dialog: false,
+        };
+        assert_eq!(
+            window_plan(all, &[WinKind::Grid, WinKind::Settings]),
+            (vec![WinKind::FloeStore], vec![])
+        );
+        assert_eq!(window_plan(Wanted::default(), &[]), (vec![], vec![]));
     }
 
     #[test]
-    fn the_freeze_waits_for_a_settled_scale() {
-        assert!(freeze_changes(true, false, false), "a dialog opens");
-        assert!(freeze_changes(false, true, false), "a dialog closes");
-        assert!(!freeze_changes(true, true, false));
-        assert!(!freeze_changes(false, false, false));
-        // Settling: the guessed layout is never frozen; the next pass is.
-        assert!(!freeze_changes(true, false, true));
-        assert!(!freeze_changes(false, true, true));
+    fn first_size_is_seventy_percent_within_bounds() {
+        assert_eq!(first_size((1920, 1080), 1.0, None), (1344, 756));
+        assert_eq!(first_size((1920, 1080), 1.0, Some((800, 600))), (800, 600));
+        // A small monitor: never below PANEL_MIN × scale, never above the
+        // monitor.
+        let min_w = (crate::brand::PANEL_MIN_W * 1.5).ceil() as u32;
+        let min_h = (crate::brand::PANEL_MIN_H * 1.5).ceil() as u32;
+        assert_eq!(first_size((1280, 1024), 1.5, None), (min_w.max(896), min_h.min(1024)));
+        assert_eq!(first_size((640, 480), 1.0, None), (520, 480));
+        // A kept size larger than the monitor it opens on now is cut to it.
+        assert_eq!(first_size((1024, 768), 1.0, Some((1600, 1000))), (1024, 768));
+    }
+
+    #[test]
+    fn replacing_the_grid_keeps_the_panels() {
+        let mut menu = screen_menu();
+        menu.settings_open = true;
+        menu.settings_tab = SettingsTab::Screen;
+        let mut wins = vec![(WinKind::Grid, 1), (WinKind::Settings, 2), (WinKind::Dialog, 3)];
+        let old = replace_grid(&mut wins, |w| w.0, (WinKind::Grid, 9));
+        assert_eq!(old, Ok((WinKind::Grid, 1)));
+        assert_eq!(
+            wins,
+            vec![(WinKind::Grid, 9), (WinKind::Settings, 2), (WinKind::Dialog, 3)]
+        );
+        // The menu is not asked: Settings stays open on its tab, and the
+        // plan neither opens nor closes it.
+        assert!(menu.settings_open);
+        assert_eq!(menu.settings_tab, SettingsTab::Screen);
+        let kinds: Vec<WinKind> = wins.iter().map(|w| w.0).filter(|&k| k != WinKind::Dialog).collect();
+        assert_eq!(window_plan(menu.windows_wanted(), &kinds), (vec![], vec![]));
+        // Without a grid nothing is replaced.
+        let mut panels = vec![(WinKind::Settings, 2)];
+        assert_eq!(
+            replace_grid(&mut panels, |w| w.0, (WinKind::Grid, 9)),
+            Err((WinKind::Grid, 9))
+        );
+        assert_eq!(panels, vec![(WinKind::Settings, 2)]);
+    }
+
+    #[test]
+    fn input_is_dropped_beside_a_dialog() {
+        let dialog = Wanted {
+            dialog: true,
+            ..Wanted::default()
+        };
+        let panels = Wanted {
+            settings: true,
+            store: true,
+            dialog: false,
+        };
+        for kind in [WinKind::Grid, WinKind::Settings, WinKind::FloeStore] {
+            assert!(!takes_input(kind, dialog, false), "{kind:?}");
+            assert!(takes_input(kind, panels, false), "{kind:?}");
+            assert!(!takes_input(kind, panels, true), "{kind:?}");
+        }
+        assert!(takes_input(WinKind::Dialog, dialog, false));
+        // The steps of the end that take no answer refuse it in the dialog too.
+        assert!(!takes_input(WinKind::Dialog, dialog, true));
     }
 
     #[test]
