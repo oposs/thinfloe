@@ -6,6 +6,28 @@ This note covers how the tile menu works: the window rules, tiles and icons, Flo
   `rc.xml` also holds the window rule that keeps the window with app_id
   `thinfloe-menu` at the bottom (`ToggleAlwaysOnBottom`) and out of the
   window list that feeds the menu's folded-window strip (`skipTaskbar`).
+- The menu has four kinds of window, each a labwc toplevel with its own
+  app_id: the grid (`thinfloe-menu`), Settings (`thinfloe-settings`),
+  FloeStore (`thinfloe-floestore`) and the dialog (`thinfloe-dialog`) that
+  asks before Restart, Power off, Log out and Eject. The dialog has a rule of
+  its own: `ToggleAlwaysOnTop`, `skipTaskbar` and no title bar
+  (`serverDecoration="no"`), so it stays above every window, also one that
+  takes the focus, and never shows in the folded-window strip; while it is
+  open the other menu windows take no input. Settings and FloeStore have no
+  rule: ordinary windows with a title bar to move, resize, minimize and close
+  them, and a minimized one shows as a chip in the strip like any program.
+- A menu window maps only in answer to input in a menu window (a tile, a
+  button), never on its own: labwc gives every new window the focus, and
+  patch 0003 keeps it with a fullscreen window only for the bottom grid. A
+  tile whose window is open brings that window to the front through its
+  foreign-toplevel handle (unminimized and activated) instead of opening a
+  second one. Restart, Power off and Log out close Settings and FloeStore
+  before the dialog opens.
+- A panel opens at 70 % of each side of its monitor, never below
+  `PANEL_MIN_W` x `PANEL_MIN_H` (`brand.rs`) and never larger than the
+  monitor; one closed and opened again in the same session takes its last
+  size. Nothing is stored across sessions. The client cannot place a window:
+  labwc centres it on the output under the pointer.
 - No window list: waybar and GTK 3 left the image. labwc draws an iconify button
   and, with no keybinding but the optional media keys, a minimized window
   needs a way back: it shows as a chip in the folded-window strip at the
@@ -20,7 +42,7 @@ This note covers how the tile menu works: the window rules, tiles and icons, Flo
   `50-upgrade-image.desktop`, shipped files only, icon Lucide
   `circle-fading-arrow-up`, shown on USB and netboot; until 2026-12 the
   Upgrade tile, hidden on netboot, with Settings → Packages beside it)
-  swaps the grid for one screen with two tabs (`floestore.rs`,
+  opens the FloeStore window with two tabs (`floestore.rs`,
   `floestore_ui.rs`): ThinFloe, the stick writer below, and Apps, the
   add-on rows (install, update, remove, Check now; see
   [add-ons.md](add-ons.md)). It opens on ThinFloe, or on Apps when no newer

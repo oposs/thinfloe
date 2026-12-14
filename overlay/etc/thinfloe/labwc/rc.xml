@@ -62,10 +62,17 @@
     thinfloe-menu is the desktop: always the bottom window, so a program
     window can never go behind it, and never in the window list, where it could
     be minimised. The menu sets this app_id in src/thinfloe-menu/src/app.rs.
+    Its Restart, Power off, Log out and Eject dialogs are a window of their
+    own (thinfloe-dialog): above every window, without a title bar and not in
+    the window list. Settings (thinfloe-settings) and FloeStore
+    (thinfloe-floestore) are ordinary windows and need no rule.
   -->
   <windowRules>
     <windowRule identifier="thinfloe-menu" skipTaskbar="yes">
       <action name="ToggleAlwaysOnBottom" />
+    </windowRule>
+    <windowRule identifier="thinfloe-dialog" skipTaskbar="yes" serverDecoration="no">
+      <action name="ToggleAlwaysOnTop" />
     </windowRule>
   </windowRules>
 </labwc_config>

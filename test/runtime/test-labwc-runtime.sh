@@ -7,7 +7,9 @@
 # Finally asserts that thinfloe-menu, a native Wayland client, maps at the full
 # output size, rasterises on the CPU and keeps running, and that a fullscreen
 # window keeps the keyboard focus when the menu replaces its window behind it,
-# and that labwc loads no keybindings: Alt-Tab and its kin reach the focused
+# that Settings and the end-of-session dialog are windows of their own (a
+# tile raises its open window, the dialog stays on top), and that labwc
+# loads no keybindings: Alt-Tab and its kin reach the focused
 # window, and that a keybinding marked allowWhenInhibited passes an X11
 # keyboard grab while an unmarked one does not, and that the OSD of the
 # volume and brightness keys shows above a fullscreen window on every
@@ -354,14 +356,14 @@ if [[ $menu_rc -eq 124 || $menu_rc -eq 137 ]]; then
     exit 1
 fi
 
-if grep -q 'thinfloe-menu: configure 1280x720' <<<"$menu_out"; then
+if grep -qF 'thinfloe-menu[grid]: configure 1280x720' <<<"$menu_out"; then
     echo "ok   - thinfloe-menu maps at the full output size (1280x720)"
 else
     echo "FAIL - thinfloe-menu did not configure at 1280x720"
     echo "$menu_out"
     fail=1
 fi
-if grep -q 'thinfloe-menu: raster' <<<"$menu_out"; then
+if grep -qF 'thinfloe-menu[grid]: raster' <<<"$menu_out"; then
     echo "ok   - thinfloe-menu rasterised a frame on the CPU"
 else
     echo "FAIL - thinfloe-menu never rasterised a frame"
@@ -613,7 +615,7 @@ foot --fullscreen sleep 5 &
 sleep 3
 echo "scale-covered=$(cat "$XDG_RUNTIME_DIR/thinfloe-scale")"
 wait
-grep -xE "thinfloe-menu: (un)?covered" /tmp/cover-menu.log'
+grep -xE "thinfloe-menu\\[grid\\]: (un)?covered" /tmp/cover-menu.log'
 
 cover_out=$(timeout --kill-after=10 "$RUNTIME_TIMEOUT" podman run --rm --log-driver=none --name "$COVER_CONTAINER_NAME" \
     -e WLR_BACKENDS=headless \
@@ -642,8 +644,8 @@ else
     fail=1
 fi
 
-cover_seen=$(echo "$cover_out" | grep -xE 'thinfloe-menu: (un)?covered' | tr '\n' ' ')
-if [[ "$cover_seen" == "thinfloe-menu: covered thinfloe-menu: uncovered " ]]; then
+cover_seen=$(echo "$cover_out" | grep -xE 'thinfloe-menu\[grid\]: (un)?covered' | tr '\n' ' ')
+if [[ "$cover_seen" == "thinfloe-menu[grid]: covered thinfloe-menu[grid]: uncovered " ]]; then
     echo "ok   - the menu sees a fullscreen window cover it, and its end uncover it"
 else
     echo "FAIL - covered/uncovered lines were '$cover_seen'"
@@ -853,18 +855,18 @@ true'
         exit 1
     fi
     MM_RESULT=$(echo "$out" | grep -E '^menu .*(configure |window|moved)|^(scale|output-file|applied):|panicked')
-    MM_CONFIGURES=$(echo "$out" | grep -E '^menu .*: thinfloe-menu: configure ' | grep -o '[0-9]*x[0-9]*$' | tr '\n' ' ')
-    MM_FIRST=$(echo "$out" | grep -E '^menu .*: thinfloe-menu: configure ' | head -1 | grep -o '[0-9]*x[0-9]*$')
-    MM_LAST=$(echo "$out" | grep -E '^menu .*: thinfloe-menu: configure ' | tail -1 | grep -o '[0-9]*x[0-9]*$')
+    MM_CONFIGURES=$(echo "$out" | grep -E '^menu .*: thinfloe-menu\[grid\]: configure ' | grep -o '[0-9]*x[0-9]*$' | tr '\n' ' ')
+    MM_FIRST=$(echo "$out" | grep -E '^menu .*: thinfloe-menu\[grid\]: configure ' | head -1 | grep -o '[0-9]*x[0-9]*$')
+    MM_LAST=$(echo "$out" | grep -E '^menu .*: thinfloe-menu\[grid\]: configure ' | tail -1 | grep -o '[0-9]*x[0-9]*$')
     # One line per window replacement (TF_MENU_DEBUG): a replace loop that
     # ends on the right output must still fail.
-    MM_REPLACES=$(echo "$out" | grep -cE '^menu .*: thinfloe-menu: window replaced$')
+    MM_REPLACES=$(echo "$out" | grep -cE '^menu .*: thinfloe-menu\[grid\]: window replaced$')
     MM_OUTPUT_FILE=$(echo "$out" | sed -n 's/^output-file: //p')
     MM_APPLIED=$(echo "$out" | sed -n 's/^applied: //p')
     # The seconds of the warning, and whether a configure came after it,
     # which only a new window gets: nothing else resizes the menu here.
     MM_WARN_AT=$(echo "$out" | grep -F 'The menu could not be moved to HEADLESS-1.' | head -1 | sed -n 's/^menu \([0-9.]*\): .*/\1/p')
-    MM_CONF_AFTER_WARN=$(echo "$out" | awk '/The menu could not be moved to HEADLESS-1\./ { w = 1 } w && /thinfloe-menu: configure / { n++ } END { print n + 0 }')
+    MM_CONF_AFTER_WARN=$(echo "$out" | awk '/The menu could not be moved to HEADLESS-1\./ { w = 1 } w && /thinfloe-menu\[grid\]: configure / { n++ } END { print n + 0 }')
 }
 
 # Control: no move asked. The menu stays where labwc puts it, so the moves
@@ -1835,6 +1837,154 @@ mk_check $? "without a sound server pactl subscribe starts again after 1 s, then
 mk_check $? "once pactl subscribe runs again, a speaker that drifted is put back at the shared state" \
     "resync '$(mk_val resync)', subscribe left '$(mk_val subscribe_left)'"
 
+
+# Settings and FloeStore are windows of their own (thinfloe-settings,
+# thinfloe-floestore), the end-of-session and Eject dialogs one more
+# (thinfloe-dialog), which rc.xml keeps above every window. Three shipped
+# tiles in a row at 1280x720 (centres 417, 640 and 863 on y 240): Foot, a
+# program the menu starts, so that Restart asks before it ends the session;
+# Settings; Restart. foot is small and magenta and sits in the middle of
+# HEADLESS-1, below the tiles. A client cannot place its window and labwc
+# centres a new one, so Settings (70 % of the output) would cover the very
+# tile that must raise it again: a rule in a copy of rc.xml moves it to
+# HEADLESS-2. Windowed: the tile opens Settings active; with foot focused the
+# tile brings the same window back (no second one); minimised, Settings is a
+# folded window that --unfold brings back; Restart closes Settings and opens
+# the dialog, which stays above foot when foot is focused (no magenta where
+# foot is) and closes on Stay (432,405: the dialog is 510x173, centred).
+# Fullscreen: Settings is open when the unanswered TF_MENU_DEBUG_MOVE
+# replaces the grid behind a fullscreen foot, which keeps the keyboard;
+# Settings is neither closed nor opened again. TF_RUNTIME_MENU names a
+# host-built thinfloe-menu to use instead of the image's (iteration only).
+# shellcheck disable=SC2016 # expands inside the container
+panel_script='export TF_CONFIG_DIR=/tmp/tfcfg TF_MENU_SHIPPED_DIR=/tmp/tiles TF_MENU_USER_DIR=/tmp/utiles TF_SAVE_HOME=/bin/true TF_STATE_DIR=/tmp/state TF_MENU_DEBUG=1
+mkdir -p $TF_CONFIG_DIR /tmp/tiles /tmp/utiles /tmp/state
+printf "[Desktop Entry]\nType=Application\nName=Foot\nIcon=utilities-terminal\nExec=foot -o colors.background=ff00ff --window-size-pixels=300x150 sleep 60\n" >/tmp/tiles/10-foot.desktop
+printf "[Desktop Entry]\nType=Application\nName=Settings\nIcon=preferences-system\nX-TF-Action=settings\n" >/tmp/tiles/20-settings.desktop
+printf "[Desktop Entry]\nType=Application\nName=Restart\nIcon=system-reboot\nX-TF-Action=reboot\n" >/tmp/tiles/30-restart.desktop
+wlr-randr --output HEADLESS-1 --pos 0,0 --output HEADLESS-2 --pos 1280,0
+click() { wlrctl pointer move -5000 -5000; wlrctl pointer move "$1" "$2"; wlrctl pointer click left; }
+# upto S CMD...: run CMD every 0.1 s until it succeeds, at most S seconds.
+upto() { local n=$(($1 * 10)); shift; while [ $n -gt 0 ]; do "$@" && return 0; sleep 0.1; n=$((n - 1)); done; return 1; }
+active() { wlrctl toplevel find "app_id:$1" state:active; }
+logged() { grep -qxF "$1" /tmp/m.err; }
+count() { grep -cxF "$1" /tmp/m.err; }
+wlrctl pointer move -5000 -5000; wlrctl pointer move 100 100
+if [ "$PN_MODE" = fullscreen ]; then
+    export TF_MENU_DEBUG_MOVE=HEADLESS-1 TF_MENU_OUTPUT_FILE=/tmp/xdg/test-menu-output
+    timeout 9 thinfloe-menu >/tmp/m.err 2>&1 &
+    sleep 1
+    click 640 240
+    sleep 0.3
+    foot -F sleep 20 &
+    sleep 1.2
+    active foot && echo before=active || echo before=inactive
+    sleep 4
+    active foot && echo after=active || echo after=inactive
+    echo "replaced=$(count "thinfloe-menu[grid]: window replaced")"
+    echo "settings_opened=$(count "thinfloe-menu[settings]: opened")"
+    echo "settings_closed=$(count "thinfloe-menu[settings]: closed")"
+    wlrctl toplevel find app_id:thinfloe-settings && echo settings_open=yes || echo settings_open=no
+    wait
+else
+    thinfloe-menu >/tmp/m.err 2>&1 &
+    mpid=$!
+    upto 10 grep -q "^thinfloe-menu\[grid\]: configure " /tmp/m.err
+    sleep 1
+    click 417 240
+    upto 5 active foot && echo foot_up=yes || echo foot_up=no
+    sleep 0.5
+    python3 /tmp/px.py alone foot=500,300,780,440#ff00ff
+    click 640 240
+    upto 5 logged "thinfloe-menu[settings]: opened" && echo settings_opened=yes || echo settings_opened=no
+    upto 5 active thinfloe-settings && echo settings_first=active || echo settings_first=inactive
+    wlrctl toplevel focus app_id:foot
+    upto 3 active foot && echo foot_focused=yes || echo foot_focused=no
+    click 640 240
+    upto 3 active thinfloe-settings && echo settings_again=active || echo settings_again=inactive
+    echo "settings_windows=$(thinfloe-menu --windows | grep -c "^thinfloe-settings	")"
+    echo "settings_opens=$(count "thinfloe-menu[settings]: opened")"
+    wlrctl toplevel minimize app_id:thinfloe-settings
+    upto 3 logged "thinfloe-menu: folded: thinfloe-settings Settings" && echo folded=yes || echo folded=no
+    thinfloe-menu --unfold thinfloe-settings; echo "unfold_rc=$?"
+    upto 3 logged "thinfloe-menu: unfolded: thinfloe-settings Settings" && echo unfolded=yes || echo unfolded=no
+    wlrctl toplevel find app_id:thinfloe-settings state:minimized && echo minimized=yes || echo minimized=no
+    click 863 240
+    upto 5 logged "thinfloe-menu[dialog]: opened" && echo dialog_opened=yes || echo dialog_opened=no
+    upto 3 logged "thinfloe-menu[settings]: closed" && echo settings_closed=yes || echo settings_closed=no
+    wlrctl toplevel find app_id:thinfloe-settings && echo settings_left=yes || echo settings_left=no
+    wlrctl toplevel focus app_id:foot
+    upto 3 active foot && echo foot_over=active || echo foot_over=inactive
+    sleep 0.5
+    python3 /tmp/px.py dialog foot=500,300,780,440#ff00ff
+    click 432 405
+    upto 3 logged "thinfloe-menu[dialog]: closed" && echo dialog_closed=yes || echo dialog_closed=no
+    kill -0 $mpid && echo menu_alive=yes || echo menu_alive=no
+    kill $mpid
+    wait $mpid
+fi
+sed "s/^/merr: /" /tmp/m.err | grep -vE "raster|: icon " | tail -30
+exit 0'
+run_panel_case() {
+    local mode="$1" name="thinfloe-runtime-test-panel-$$-$1" rc out mount=()
+    [[ -n "${TF_RUNTIME_MENU:-}" ]] && mount=(-v "$TF_RUNTIME_MENU:/usr/bin/thinfloe-menu:ro")
+    out=$(timeout --kill-after=10 "$RUNTIME_TIMEOUT" podman run --rm --log-driver=none --name "$name" \
+        "${mount[@]}" \
+        -e WLR_BACKENDS=headless \
+        -e WLR_HEADLESS_OUTPUTS=2 \
+        -e WLR_RENDERER=pixman \
+        -e XDG_RUNTIME_DIR=/tmp/xdg \
+        -e PN_MODE="$mode" \
+        -e PN_SCRIPT="$panel_script" \
+        -e PN_PX="$mk_px" \
+        "$IMAGE" \
+        sh -c 'mkdir -p /tmp/xdg && chmod 700 /tmp/xdg &&
+               printf "%s\n" "$PN_SCRIPT" >/tmp/panel.sh && printf "%s\n" "$PN_PX" >/tmp/px.py &&
+               cp -r /etc/thinfloe/labwc /tmp/lw &&
+               sed -i "s|</windowRules>|  <windowRule identifier=\"thinfloe-settings\"><action name=\"MoveToOutput\" output=\"HEADLESS-2\" /></windowRule>\n  &|" /tmp/lw/rc.xml &&
+               grep -q "identifier=\"thinfloe-dialog\"" /tmp/lw/rc.xml && echo rule=inserted &&
+               labwc -C /tmp/lw -S "bash /tmp/panel.sh"' 2>&1)
+    rc=$?
+    if [[ $rc -eq 124 || $rc -eq 137 ]]; then
+        echo "FAIL - podman run timed out after ${RUNTIME_TIMEOUT}s (labwc hang during the $mode panel case)"
+        grep -E '^merr: |^px |^[a-z_]+=' <<<"$out"
+        podman rm -f "$name" >/dev/null 2>&1
+        fail=1
+        return
+    fi
+    local diag
+    diag="$(grep -E '^merr: |^px |^[a-z_]+=' <<<"$out" | tr '\n' '|')"
+    pn_ok() { grep -qx "$1" <<<"$out"; }
+    pn_check() {
+        if [[ $1 -eq 0 ]]; then
+            echo "ok   - $2"
+        else
+            echo "FAIL - $2: $diag"
+            fail=1
+        fi
+    }
+    if [[ $mode == fullscreen ]]; then
+        pn_ok rule=inserted && pn_ok before=active && pn_ok after=active && pn_ok replaced=1
+        pn_check $? "panels: a fullscreen window keeps the keyboard when the menu replaces its grid while Settings is open"
+        pn_ok settings_opened=1 && pn_ok settings_closed=0 && pn_ok settings_open=yes
+        pn_check $? "panels: replacing the grid leaves the Settings window as it is"
+        return
+    fi
+    pn_ok rule=inserted && pn_ok foot_up=yes && pn_ok 'px alone foot=found' && pn_ok settings_opened=yes && pn_ok settings_first=active
+    pn_check $? "panels: the Settings tile opens Settings in a window of its own, which takes the focus"
+    pn_ok foot_focused=yes && pn_ok settings_again=active && pn_ok settings_windows=1 && pn_ok settings_opens=1
+    pn_check $? "panels: with another window focused, the Settings tile brings the open Settings window back, no second one"
+    pn_ok folded=yes && pn_ok unfold_rc=0 && pn_ok unfolded=yes && pn_ok minimized=no
+    pn_check $? "panels: a minimised Settings window is a folded window, and --unfold brings it back"
+    pn_ok dialog_opened=yes && pn_ok settings_closed=yes && pn_ok settings_left=no
+    pn_check $? "panels: Restart closes Settings and opens the dialog in a window of its own"
+    pn_ok foot_over=active && pn_ok 'px dialog foot=none'
+    pn_check $? "panels: the dialog stays above a window that takes the focus"
+    pn_ok dialog_closed=yes && pn_ok menu_alive=yes
+    pn_check $? "panels: Stay closes the dialog and the menu goes on"
+}
+run_panel_case windowed
+run_panel_case fullscreen
 
 # Deskflow edge capture over a fullscreen X11 window holding a keyboard grab,
 # as ThinLinc does (the spec's Risk 1). 'thinfloe-menu --deskflow
