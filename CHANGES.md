@@ -5,6 +5,19 @@ pull request adds its entry as a file in `CHANGES.d/new/`,
 `CHANGES.d/changed/` or `CHANGES.d/fixed/`. The release pull request moves
 the entries into this file.
 
+## 4.18.0 - 2026-12-14
+
+### Changed
+
+- Settings → Network: adding or forgetting a WiFi network and choosing DHCP take effect at once, without Apply. A fixed address and the DNS servers have their own Apply in their band; the Apply at the foot of the tab is gone.
+- Settings and FloeStore open in windows of their own above the other
+  programs, with a title bar to move, resize, minimize and close them; the
+  other windows stay visible, and a tile whose window is already open brings
+  that window back to the front. The Restart, Power off, Log out and Eject
+  dialogs stay above every window. Restart, Power off and Log out close an
+  open Settings or FloeStore window, and values typed there but not applied
+  are dropped.
+
 ## 4.17.0 - 2026-12-10
 
 ### Changed
