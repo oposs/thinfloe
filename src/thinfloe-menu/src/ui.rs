@@ -657,7 +657,7 @@ fn draw_grid(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, 
         menu.status.planned_rows(short),
     );
     // The Settings window's Status preview takes its cell and mode from here.
-    ui.ctx().data_mut(|d| d.insert_temp(grid_preview_id(), (l.tile, short)));
+    menu.grid_preview.set(Some((l.tile, short)));
     show_header(ui, chrome, l.header);
     let unfold = l
         .strip
@@ -773,26 +773,19 @@ pub fn show_settings_window(
     event
 }
 
-/// Where the grid window keeps the cell size and the short flag of its last draw.
-fn grid_preview_id() -> egui::Id {
-    egui::Id::unique("thinfloe-grid-preview")
-}
-
 /// The Status tab's preview shows the status area as the grid window lays
 /// it out, not as this window's size would: the grid's last draw left its
-/// cell and short flag in the context. Before the grid has drawn once, the
+/// cell and short flag in the menu (each window has a context of its own).
+/// Before the grid has drawn once, the
 /// layout of a grid window of this window's size stands in.
 fn preview_place(ui: &Ui, menu: &Menu, chrome: &Chrome) -> crate::statustab_ui::PreviewPlace {
     let rect = ui.max_rect();
-    let (cell, short) = ui
-        .ctx()
-        .data(|d| d.get_temp::<(Vec2, bool)>(grid_preview_id()))
-        .unwrap_or_else(|| {
-            (
-                layout(rect, menu.visible_tiles().len(), 0, 0, 0).tile,
-                short_screen(rect.height()),
-            )
-        });
+    let (cell, short) = menu.grid_preview.get().unwrap_or_else(|| {
+        (
+            layout(rect, menu.visible_tiles().len(), 0, 0, 0).tile,
+            short_screen(rect.height()),
+        )
+    });
     crate::statustab_ui::PreviewPlace {
         cell,
         short,
@@ -2932,9 +2925,10 @@ mod tests {
     #[test]
     fn the_preview_takes_its_cell_from_the_grid_not_the_panel() {
         let menu = open_settings();
-        let ctx = egui::Context::default();
-        crate::brand::apply(&ctx);
+        // Every window has a context of its own.
         let run = |w: f32, h: f32, f: &mut dyn FnMut(&mut Ui)| {
+            let ctx = egui::Context::default();
+            crate::brand::apply(&ctx);
             let input = egui::RawInput {
                 screen_rect: Some(screen(w, h)),
                 ..Default::default()

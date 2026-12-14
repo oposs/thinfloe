@@ -322,6 +322,10 @@ pub struct EjectState {
 }
 
 pub struct Menu {
+    /// The tile cell and the short flag of the grid window's last draw, for
+    /// the Status tab's preview in the Settings window (a window of its own,
+    /// with a context of its own). `None` before the grid has drawn.
+    pub grid_preview: std::cell::Cell<Option<(egui::Vec2, bool)>>,
     pub tiles: Vec<Tile>,
     pub banner: Vec<String>,
     pub jobs: Vec<Running>,
@@ -454,6 +458,7 @@ impl Menu {
             log.note(Kind::Warn, line.clone());
         }
         Menu {
+            grid_preview: std::cell::Cell::new(None),
             tiles,
             banner: grid.banner,
             jobs: Vec::new(),
