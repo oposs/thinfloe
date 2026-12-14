@@ -38,6 +38,7 @@ use crate::settings::{RetryMarker, SettingsEvent, SettingsTab};
 use crate::statustab::StatusEvent;
 use crate::tiles::{Action, Grid, Origin, Tile};
 use crate::upgrade::{Request, Upgrade, UpgradeEvent};
+use crate::winkind::{Wanted, WinKind};
 use std::time::{Duration, Instant};
 
 /// How long "Home directory saved. Logging out." stays on screen.
@@ -239,15 +240,6 @@ pub enum Job {
     },
 }
 
-/// What fills the space above the log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Screen {
-    Grid,
-    Settings,
-    /// The FloeStore tile's screen: the ThinFloe and Apps tabs.
-    FloeStore,
-}
-
 /// The question over the grid: a ticked add-on that has no copy, because
 /// its install or its check failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +273,9 @@ pub enum Effect {
     Osd(crate::osd::Action),
     /// Keep the `[share]` table, then report with `share_written`.
     Share(crate::config::ShareCfg),
+    /// Bring this window of the menu to the front (its tile was clicked
+    /// while it is open).
+    Raise(crate::winkind::WinKind),
 }
 
 /// What the Settings screen tells about the config directory, in the order
@@ -327,6 +322,10 @@ pub struct EjectState {
 }
 
 pub struct Menu {
+    /// The tile cell and the short flag of the grid window's last draw, for
+    /// the Status tab's preview in the Settings window (a window of its own,
+    /// with a context of its own). `None` before the grid has drawn.
+    pub grid_preview: std::cell::Cell<Option<(egui::Vec2, bool)>>,
     pub tiles: Vec<Tile>,
     pub banner: Vec<String>,
     pub jobs: Vec<Running>,
@@ -342,7 +341,10 @@ pub struct Menu {
     /// The last status of the add-ons. An add-on tile with no line here is
     /// not drawn.
     addons: Vec<AddonStatus>,
-    pub screen: Screen,
+    /// The Settings window is open.
+    pub settings_open: bool,
+    /// The FloeStore window is open.
+    pub store_open: bool,
     pub retry: Option<Retry>,
     /// Each add-on job that runs.
     addon_runs: Vec<AddonRun>,
@@ -456,6 +458,7 @@ impl Menu {
             log.note(Kind::Warn, line.clone());
         }
         Menu {
+            grid_preview: std::cell::Cell::new(None),
             tiles,
             banner: grid.banner,
             jobs: Vec::new(),
@@ -466,7 +469,8 @@ impl Menu {
             restore_failed,
             next_id: 1,
             addons: Vec::new(),
-            screen: Screen::Grid,
+            settings_open: false,
+            store_open: false,
             retry: None,
             addon_runs: Vec::new(),
             battery: Vec::new(),
@@ -764,7 +768,7 @@ impl Menu {
 
     /// A click on the FloeStore screen.
     pub fn store_event(&mut self, e: StoreEvent, now: Instant) -> Option<Effect> {
-        if self.dialog() || self.screen != Screen::FloeStore {
+        if self.dialog() || !self.store_open {
             return None;
         }
         match e {
@@ -802,7 +806,7 @@ impl Menu {
     /// A click on the ThinFloe tab of FloeStore. On netboot the tab only
     /// says where the system comes from.
     pub fn upgrade_event(&mut self, e: UpgradeEvent, now: Instant) -> Option<Effect> {
-        if self.dialog() || self.screen != Screen::FloeStore || self.store_tab != StoreTab::ThinFloe || !self.usb_boot {
+        if self.dialog() || !self.store_open || self.store_tab != StoreTab::ThinFloe || !self.usb_boot {
             return None;
         }
         let r = self.upgrade.event(e, self.restore_failed, now)?;
@@ -820,7 +824,7 @@ impl Menu {
             Request::Stop => self.upgrade.pgid().map(|p| Effect::Signal(vec![p], Signal::Term)),
             Request::Restart => self.begin_ending(Action::Reboot, now),
             Request::Leave => {
-                self.screen = Screen::Grid;
+                self.store_open = false;
                 self.offer_retry();
                 None
             }
@@ -1049,7 +1053,7 @@ impl Menu {
     /// The Settings screen shows the Network tab (its VPN band wants the
     /// probe).
     pub fn network_tab_open(&self) -> bool {
-        self.logout.is_none() && self.screen == Screen::Settings && self.settings_tab == SettingsTab::Network
+        self.logout.is_none() && self.settings_open && self.settings_tab == SettingsTab::Network
     }
 
     /// Take the hardware sampler's copy.
@@ -1076,9 +1080,27 @@ impl Menu {
         Some(Effect::Start(Job::Addon { args }))
     }
 
+    /// Close the Settings window: what was not applied goes with it. A
+    /// running network change keeps its job.
+    fn close_settings(&mut self) {
+        if self.network.drop_draft() {
+            self.log.note(Kind::Warn, NET_DROPPED);
+        }
+        self.settings_open = false;
+    }
+
+    /// Which windows beside the grid the state asks for.
+    pub fn windows_wanted(&self) -> Wanted {
+        Wanted {
+            settings: self.settings_open,
+            store: self.store_open,
+            dialog: self.logout.is_some() || self.eject.panel_open,
+        }
+    }
+
     /// A click on the Settings screen.
     pub fn settings(&mut self, event: SettingsEvent) -> Option<Effect> {
-        if self.logout.is_some() || self.screen != Screen::Settings {
+        if self.logout.is_some() || !self.settings_open {
             return None;
         }
         // The migration failed this boot: Network, Screen, Keyboard and Status show the
@@ -1100,11 +1122,7 @@ impl Menu {
         }
         match event {
             SettingsEvent::Back => {
-                // Plan call 5: what was not applied goes with the screen.
-                if self.network.drop_draft() {
-                    self.log.note(Kind::Warn, NET_DROPPED);
-                }
-                self.screen = Screen::Grid;
+                self.close_settings();
                 self.offer_retry();
                 None
             }
@@ -1161,12 +1179,12 @@ impl Menu {
 
     /// Put up the retry question for the first ticked add-on without a copy
     /// whose install or check failed and that was not offered in this boot.
-    /// On the Apps tab of FloeStore the row shows the same, so it is only
-    /// noted. On Settings and the ThinFloe tab nothing is recorded: the
-    /// question waits for the grid.
+    /// The grid draws the question, and so does FloeStore while it is open
+    /// (it covers the grid's copy); an answer in either window answers it.
+    /// No window opens for it. It holds back the clicks of the windows that
+    /// draw it, never those of Settings.
     fn offer_retry(&mut self) {
-        let apps = self.screen == Screen::FloeStore && self.store_tab == StoreTab::Apps;
-        if self.retry_held || self.retry.is_some() || self.logout.is_some() || (self.screen != Screen::Grid && !apps) {
+        if self.retry_held || self.retry.is_some() || self.logout.is_some() {
             return;
         }
         let failed: Vec<Retry> = self
@@ -1185,12 +1203,6 @@ impl Menu {
                     })
             })
             .collect();
-        if apps {
-            for r in &failed {
-                self.retry_marker.record(&r.id);
-            }
-            return;
-        }
         if let Some(r) = failed.into_iter().next() {
             self.retry_marker.record(&r.id);
             self.retry = Some(r);
@@ -1259,7 +1271,10 @@ impl Menu {
         }
     }
 
-    /// Whether a dialog is up, so the grid behind it is frozen and dimmed.
+    /// Whether a question is up that holds back the clicks of the grid and
+    /// FloeStore: the end of the session, the Eject panel, the retry
+    /// question and *Keep this arrangement?*. They keep drawing; only the
+    /// window that shows the question takes an answer.
     pub fn dialog(&self) -> bool {
         self.logout.is_some() || self.retry.is_some() || self.monitors.question_up() || self.eject.panel_open
     }
@@ -1292,7 +1307,7 @@ impl Menu {
         let Some(tile) = self.tiles.get(index) else {
             return false;
         };
-        if self.dialog() || self.screen != Screen::Grid || !tile.usable() || !self.visible(index) {
+        if self.dialog() || !tile.usable() || !self.visible(index) {
             return false;
         }
         match tile.action {
@@ -1323,9 +1338,10 @@ impl Menu {
     }
 
     /// A click on a tile's update mark: FloeStore at Apps, where the
-    /// update is applied. Only from the grid, and not under a dialog.
+    /// update is applied; an open FloeStore is switched to Apps and raised.
+    /// Not under a dialog.
     pub fn open_packages(&mut self, now: Instant) -> Option<Effect> {
-        if self.dialog() || self.screen != Screen::Grid {
+        if self.dialog() {
             return None;
         }
         self.open_store(Some(StoreTab::Apps), now)
@@ -1333,8 +1349,15 @@ impl Menu {
 
     /// Show FloeStore at `tab`, or at the tab `first_store_tab` picks. On a
     /// stick the ThinFloe tab's release check and drive poll start.
+    /// An open FloeStore only changes tab (when asked) and is raised.
     fn open_store(&mut self, tab: Option<StoreTab>, now: Instant) -> Option<Effect> {
-        self.screen = Screen::FloeStore;
+        if self.store_open {
+            if let Some(tab) = tab {
+                self.store_tab = tab;
+            }
+            return Some(Effect::Raise(WinKind::FloeStore));
+        }
+        self.store_open = true;
         self.store_tab = tab.unwrap_or_else(|| self.first_store_tab());
         if !self.usb_boot {
             return None;
@@ -1354,9 +1377,14 @@ impl Menu {
         }
     }
 
-    fn show_settings(&mut self) {
-        self.screen = Screen::Settings;
+    /// Open Settings at the Network tab, or raise it when it is open.
+    fn show_settings(&mut self) -> Option<Effect> {
+        if self.settings_open {
+            return Some(Effect::Raise(WinKind::Settings));
+        }
+        self.settings_open = true;
         self.settings_tab = SettingsTab::Network;
+        None
     }
 
     pub fn activate(&mut self, index: usize, now: Instant) -> Option<Effect> {
@@ -1383,10 +1411,7 @@ impl Menu {
                 }))
             }
             Action::SaveHome => self.request_save(),
-            Action::Settings => {
-                self.show_settings();
-                None
-            }
+            Action::Settings => self.show_settings(),
             Action::Upgrade => self.open_store(None, now),
             Action::Eject => match self.removable.as_slice() {
                 [only] => {
@@ -1609,6 +1634,8 @@ impl Menu {
     /// else save at once.
     fn begin_ending(&mut self, action: Action, now: Instant) -> Option<Effect> {
         self.ending = action;
+        self.close_settings();
+        self.store_open = false;
         if self.jobs.is_empty() && self.root_idle() {
             self.logout_after_jobs(now)
         } else {
@@ -2208,7 +2235,7 @@ impl Menu {
         if let Some(r) = self.monitors.tick(now) {
             return Some(Menu::mon_request(r));
         }
-        let on_tab = |tab| self.logout.is_none() && self.screen == Screen::Settings && self.settings_tab == tab;
+        let on_tab = |tab| self.logout.is_none() && self.settings_open && self.settings_tab == tab;
         let (net_open, machine_open, screen_open, sound_open) = (
             on_tab(SettingsTab::Network),
             on_tab(SettingsTab::Machine),
@@ -2238,11 +2265,7 @@ impl Menu {
         if let Some(r) = self.network.poll(now, view) {
             return self.net_request(r);
         }
-        if self.logout.is_none()
-            && self.screen == Screen::FloeStore
-            && self.store_tab == StoreTab::ThinFloe
-            && self.usb_boot
-        {
+        if self.logout.is_none() && self.store_open && self.store_tab == StoreTab::ThinFloe && self.usb_boot {
             let r = self.upgrade.poll(now)?;
             return self.upgrade_request(r, now);
         }
@@ -2774,13 +2797,14 @@ mod tests {
         assert_eq!(net(&mut m, NetEvent::PublicIp(true)), None);
         assert_eq!(m.finished(JobResult::PublicIpSaved(Ok(())), now), save(true));
         // Restart while that one runs: the home is saved after it.
-        m.screen = Screen::Grid;
+        m.settings_open = false;
+        m.store_open = false;
         assert_eq!(m.activate(4, now), None);
         assert_eq!(
             m.finished(JobResult::PublicIpSaved(Err("disk full".into())), now),
             Some(Effect::Start(Job::Save))
         );
-        assert_eq!(m.network.error(), Some("disk full"));
+        assert_eq!(m.network.error(), Some((crate::network::NetBand::Wired, "disk full")));
     }
 
     #[test]
@@ -2841,7 +2865,8 @@ mod tests {
         );
         assert!(m.network.wireguard().enabled());
         // A restart while it runs saves the home once it has ended.
-        m.screen = Screen::Grid;
+        m.settings_open = false;
+        m.store_open = false;
         assert_eq!(m.activate(4, now), None);
         assert_eq!(
             m.finished(
@@ -3258,17 +3283,18 @@ mod tests {
         m.set_addons(vec![st(AddonState::Pending, Some("4.21.0"))]);
         m.store_tab = StoreTab::ThinFloe;
         assert_eq!(m.open_packages(Instant::now()), None);
-        assert_eq!(m.screen, Screen::FloeStore);
+        assert!(m.store_open);
         assert_eq!(m.store_tab, StoreTab::Apps);
         assert!(m.jobs.is_empty(), "nothing started");
-        // Only from the grid, and not under a dialog.
+        // An open FloeStore is switched to Apps and raised; a dialog blocks it.
         m.store_tab = StoreTab::ThinFloe;
-        m.open_packages(Instant::now());
-        assert_eq!(m.store_tab, StoreTab::ThinFloe);
-        m.screen = Screen::Grid;
+        assert_eq!(m.open_packages(Instant::now()), Some(Effect::Raise(WinKind::FloeStore)));
+        assert_eq!(m.store_tab, StoreTab::Apps);
+        m.settings_open = false;
+        m.store_open = false;
         m.eject.panel_open = true;
         m.open_packages(Instant::now());
-        assert_eq!(m.screen, Screen::Grid);
+        assert!(!m.settings_open && !m.store_open);
     }
 
     #[test]
@@ -3318,7 +3344,8 @@ mod tests {
 
     /// An event on the Apps tab of FloeStore.
     fn apps(m: &mut Menu, e: AppsEvent) -> Option<Effect> {
-        m.screen = Screen::FloeStore;
+        m.store_open = true;
+        m.settings_open = false;
         m.store_tab = StoreTab::Apps;
         m.store_event(StoreEvent::Apps(e), Instant::now())
     }
@@ -3337,9 +3364,9 @@ mod tests {
             )
             .remove(0),
         );
-        assert_eq!(m.screen, Screen::Grid);
+        assert!(!m.settings_open && !m.store_open);
         assert_eq!(m.activate(2, Instant::now()), None);
-        assert_eq!(m.screen, Screen::Settings);
+        assert!(m.settings_open);
         (bin, m)
     }
 
@@ -3424,7 +3451,7 @@ mod tests {
         assert_eq!(addon_done(&mut m, &["check"], 75), None);
         assert_eq!(log(&m).len(), lines, "nothing logged for exit 75");
         assert_eq!(m.store_event(StoreEvent::Back, Instant::now()), None);
-        assert_eq!(m.screen, Screen::Grid);
+        assert!(!m.settings_open && !m.store_open);
     }
 
     #[test]
@@ -3549,15 +3576,17 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_seen_on_the_apps_tab_asks_no_more() {
-        // The row shows the same state (on Settings → Packages until 2026-12-04).
+    fn a_failure_seen_on_the_apps_tab_is_asked_at_once() {
+        // The grid is always shown, so the question needs no wait for it.
         let (_d, mut m, i) = store_menu("seen");
         m.activate(i, Instant::now());
         m.store_tab = StoreTab::Apps;
         m.set_addons(vec![failed_install("x")]);
-        assert_eq!(m.retry, None);
+        assert!(m.retry.is_some());
+        assert!(m.store_open, "the store stays open under the question");
+        assert_eq!(m.answer_retry(false), None);
         m.store_event(StoreEvent::Back, Instant::now());
-        assert_eq!(m.screen, Screen::Grid);
+        assert!(!m.store_open);
         assert_eq!(m.retry, None);
     }
 
@@ -3590,7 +3619,8 @@ mod tests {
             },
             false,
         );
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         let rows = crate::settings::rows(&m);
         let usable: Vec<(&str, bool)> = rows.iter().map(|r| (r.id.as_str(), !r.unusable)).collect();
         let x64 = "x".repeat(64);
@@ -3649,7 +3679,7 @@ mod tests {
         assert_eq!(m.settings_tab, SettingsTab::Screen);
         assert_eq!(m.settings(SettingsEvent::Back), None);
         assert_eq!(m.activate(2, Instant::now()), None);
-        assert_eq!(m.screen, Screen::Settings);
+        assert!(m.settings_open);
         assert_eq!(m.settings_tab, SettingsTab::Network);
     }
 
@@ -3749,7 +3779,7 @@ mod tests {
             addon(&["install", "10-thinlinc"])
         );
         m.store_event(StoreEvent::Back, Instant::now());
-        assert_eq!(m.screen, Screen::Grid);
+        assert!(!m.settings_open && !m.store_open);
         (d, m)
     }
 
@@ -3996,7 +4026,8 @@ mod tests {
     fn net_menu(restore_failed: bool) -> Menu {
         let mut m = Menu::new(grid(), restore_failed);
         m.set_usb_boot(true);
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         m.settings_tab = SettingsTab::Network;
         assert_eq!(m.finished(net_loaded(), Instant::now()), None);
         m
@@ -4008,9 +4039,8 @@ mod tests {
 
     /// Forget the saved network and Apply.
     fn net_apply(m: &mut Menu) {
-        assert_eq!(net(m, NetEvent::Forget("Home".into())), None);
         assert_eq!(
-            net(m, NetEvent::Apply),
+            net(m, NetEvent::Forget("Home".into())),
             Some(Effect::Start(Job::NetApply {
                 change: netfiles::Change {
                     wifi: Some(Vec::new()),
@@ -4077,7 +4107,8 @@ mod tests {
 
     fn kb_menu() -> Menu {
         let mut m = Menu::new(grid(), false);
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         m.keyboard = KeyboardTab::new(crate::config::Keyboard::default(), Err("no list".into()));
         m
     }
@@ -4159,15 +4190,15 @@ mod tests {
     fn back_drops_the_draft_with_a_line() {
         let mut m = net_menu(false);
         net(&mut m, NetEvent::WiredMode(true));
-        net(&mut m, NetEvent::Forget("Home".into()));
         // Another tab keeps the draft.
         m.settings(SettingsEvent::Tab(SettingsTab::Screen));
-        assert!(m.network.dirty());
+        assert!(m.network.band_dirty(crate::network::NetBand::Wired));
         m.settings(SettingsEvent::Back);
-        assert!(!m.network.dirty());
+        assert!(!m.network.band_dirty(crate::network::NetBand::Wired));
         assert_eq!(log(&m), [warn(DROPPED)]);
         // Nothing to drop: no line.
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         m.settings(SettingsEvent::Back);
         assert_eq!(log(&m), [warn(DROPPED)]);
     }
@@ -4175,24 +4206,27 @@ mod tests {
     #[test]
     fn network_events_only_on_the_settings_screen() {
         let mut m = net_menu(false);
-        m.screen = Screen::Grid;
+        m.settings_open = false;
+        m.store_open = false;
         assert_eq!(net(&mut m, NetEvent::Forget("Home".into())), None);
-        assert!(!m.network.dirty());
-        m.screen = Screen::Settings;
+        assert!(!m.network.applying());
+        m.settings_open = true;
+        m.store_open = false;
         m.logout = Some(Logout::Confirm);
         assert_eq!(net(&mut m, NetEvent::Forget("Home".into())), None);
-        assert!(!m.network.dirty());
+        assert!(!m.network.applying());
     }
 
     #[test]
     fn apply_while_thinlinc_runs_asks_first() {
         let mut m = net_menu(false);
         let now = Instant::now();
-        m.screen = Screen::Grid;
+        m.settings_open = false;
+        m.store_open = false;
         started(&mut m, 0, now);
-        m.screen = Screen::Settings;
-        net(&mut m, NetEvent::Forget("Home".into()));
-        assert_eq!(net(&mut m, NetEvent::Apply), None);
+        m.settings_open = true;
+        m.store_open = false;
+        assert_eq!(net(&mut m, NetEvent::Forget("Home".into())), None);
         assert!(m.network.confirm_open());
         assert!(matches!(
             net(&mut m, NetEvent::ConfirmApply),
@@ -4200,12 +4234,13 @@ mod tests {
         ));
         // A Terminal is no remote session.
         let mut m = net_menu(false);
-        m.screen = Screen::Grid;
+        m.settings_open = false;
+        m.store_open = false;
         started(&mut m, 1, now);
-        m.screen = Screen::Settings;
-        net(&mut m, NetEvent::Forget("Home".into()));
+        m.settings_open = true;
+        m.store_open = false;
         assert!(matches!(
-            net(&mut m, NetEvent::Apply),
+            net(&mut m, NetEvent::Forget("Home".into())),
             Some(Effect::Start(Job::NetApply { .. }))
         ));
     }
@@ -4214,7 +4249,8 @@ mod tests {
     fn the_machine_tab_reads_its_facts_when_it_opens() {
         let mut m = Menu::new(grid(), false);
         let now = Instant::now();
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         m.settings_tab = SettingsTab::Sound;
         assert_eq!(m.tick(now), None, "Sound tab");
         assert_eq!(m.settings(SettingsEvent::Tab(SettingsTab::Machine)), None);
@@ -4243,9 +4279,11 @@ mod tests {
         m.settings(SettingsEvent::Tab(SettingsTab::Machine));
         assert_eq!(m.tick(now), Some(Effect::Start(Job::MachineFacts)));
         // And when the Settings screen opens again on it.
-        m.screen = Screen::Grid;
+        m.settings_open = false;
+        m.store_open = false;
         assert_eq!(m.tick(now), None);
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         assert_eq!(m.tick(now), Some(Effect::Start(Job::MachineFacts)));
     }
 
@@ -4253,7 +4291,8 @@ mod tests {
     fn the_machine_tab_follows_the_network_status_but_never_reads_its_files() {
         let mut m = Menu::new(grid(), false);
         let now = Instant::now();
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         m.settings(SettingsEvent::Tab(SettingsTab::Machine));
         let mut seen = Vec::new();
         for i in 0..6 {
@@ -4286,7 +4325,8 @@ mod tests {
             version: Some("4.4.0".into()),
         });
         m.set_addons(vec![st(AddonState::Installed, Some("4.19.0"))]);
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         m.settings(SettingsEvent::Tab(SettingsTab::Machine));
         let now = Instant::now();
         // Nothing read yet: nothing to copy.
@@ -4368,7 +4408,8 @@ mod tests {
     fn a_second_copy_click_waits_for_the_running_copy() {
         let mut m = Menu::new(grid(), false);
         let now = Instant::now();
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         m.settings(SettingsEvent::Tab(SettingsTab::Machine));
         assert_eq!(m.tick(now), Some(Effect::Start(Job::MachineFacts)));
         m.finished(JobResult::MachineFacts(crate::machine::Facts::default()), now);
@@ -4391,7 +4432,8 @@ mod tests {
         use crate::graphics::{Info, Vaapi};
         let mut m = Menu::new(grid(), false);
         let now = Instant::now();
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         m.settings_tab = SettingsTab::Sound;
         assert_eq!(m.tick(now), None, "Sound tab");
         assert_eq!(m.settings(SettingsEvent::Tab(SettingsTab::Screen)), None);
@@ -4426,8 +4468,10 @@ mod tests {
         m.settings(SettingsEvent::Tab(SettingsTab::Screen));
         assert_eq!(m.tick(now), None);
         // Nor once the Settings screen opens again.
-        m.screen = Screen::Grid;
-        m.screen = Screen::Settings;
+        m.settings_open = false;
+        m.store_open = false;
+        m.settings_open = true;
+        m.store_open = false;
         m.settings_tab = SettingsTab::Screen;
         assert_eq!(m.tick(now), None);
         // The This machine tab shares the one reading.
@@ -4444,7 +4488,8 @@ mod tests {
     fn tick_polls_only_on_the_network_tab() {
         let mut m = Menu::new(grid(), false);
         let now = Instant::now();
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         m.settings_tab = SettingsTab::Sound;
         assert_eq!(m.tick(now), None, "Sound tab");
         m.settings_tab = SettingsTab::Network;
@@ -4454,7 +4499,8 @@ mod tests {
         m.finished(JobResult::NetStatus(Ok(Vec::new()), Default::default()), now);
         assert_eq!(m.tick(now + NET_POLL), Some(Effect::Start(Job::NetStatus)));
         m.finished(JobResult::NetStatus(Ok(Vec::new()), Default::default()), now);
-        m.screen = Screen::Grid;
+        m.settings_open = false;
+        m.store_open = false;
         assert_eq!(m.tick(now + NET_POLL * 2), None);
     }
 
@@ -4585,7 +4631,7 @@ mod tests {
             None
         );
         assert!(!m.save.running);
-        assert_eq!(m.network.error(), Some("no link"));
+        assert_eq!(m.network.error(), Some((crate::network::NetBand::Wifi, "no link")));
         assert_eq!(log(&m), [warn("Network settings not applied: no link")]);
         // An answer nobody asked for is dropped.
         assert_eq!(m.finished(JobResult::NetApplied(Ok(())), now), None);
@@ -4649,14 +4695,18 @@ mod tests {
     #[test]
     fn netboot_offers_no_fixed_address() {
         let mut m = Menu::new(grid(), false);
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         m.finished(net_loaded(), Instant::now());
         net(&mut m, NetEvent::WiredMode(true));
-        assert!(!m.network.dirty(), "netboot is the default");
+        assert!(
+            !m.network.band_dirty(crate::network::NetBand::Wired),
+            "netboot is the default"
+        );
         m.set_usb_boot(true);
         m.finished(net_loaded(), Instant::now());
         net(&mut m, NetEvent::WiredMode(true));
-        assert!(m.network.dirty());
+        assert!(m.network.band_dirty(crate::network::NetBand::Wired));
     }
 
     // The Upgrade screen and its write job.
@@ -4740,7 +4790,7 @@ mod tests {
             m.activate(UPGRADE, now),
             Some(Effect::Start(Job::UpgradeCheck { source: None }))
         );
-        assert_eq!(m.screen, Screen::FloeStore);
+        assert!(m.store_open);
         let rel = JobResult::Release {
             custom: false,
             result: Ok(release()),
@@ -4840,8 +4890,8 @@ mod tests {
             m.activate(UPGRADE, now),
             Some(Effect::Start(Job::UpgradeCheck { source: None }))
         );
-        assert_eq!(m.screen, Screen::FloeStore);
-        assert!(!m.can_activate(0), "the grid is not on screen");
+        assert!(m.store_open);
+        assert!(m.can_activate(0), "the grid stays usable beside the panel");
         assert_eq!(m.tick(now), Some(Effect::Start(Job::Drives { all: false })));
         assert_eq!(m.tick(now), None, "one list at a time");
         let list = JobResult::Drives {
@@ -4854,7 +4904,7 @@ mod tests {
         assert_eq!(m.tick(now + POLL), Some(Effect::Start(Job::Drives { all: false })));
         // Back on the grid nothing is polled.
         assert_eq!(m.upgrade_event(UpgradeEvent::Back, now), None);
-        assert_eq!(m.screen, Screen::Grid);
+        assert!(!m.settings_open && !m.store_open);
         let list = JobResult::Drives {
             all: false,
             result: Ok(vec![]),
@@ -4956,7 +5006,7 @@ mod tests {
         let now = Instant::now();
         fresh_write(&mut m, now);
         assert_eq!(m.upgrade_event(UpgradeEvent::Back, now), None);
-        assert_eq!(m.screen, Screen::Grid);
+        assert!(!m.settings_open && !m.store_open);
         let prog = started(&mut m, 1, now);
         assert_eq!(m.activate(REBOOT, now), None);
         assert_eq!(m.logout, Some(Logout::Confirm));
@@ -5101,13 +5151,13 @@ mod tests {
         fresh_write(&mut m, now);
         assert_eq!(m.upgrade.stage, Stage::Running);
         assert_eq!(m.upgrade_event(UpgradeEvent::Back, now), None);
-        assert_eq!(m.screen, Screen::Grid);
+        assert!(!m.settings_open && !m.store_open);
         assert!(m.upgrade.writing());
         assert_eq!(m.upgrade.pgid(), Some(4242));
         assert!(m.active(UPGRADE));
         assert!(m.can_activate(UPGRADE));
         m.activate(UPGRADE, now);
-        assert_eq!(m.screen, Screen::FloeStore);
+        assert!(m.store_open);
         assert_eq!(m.upgrade.stage, Stage::Running);
         assert_eq!(m.tick(now + POLL), None, "no drive list while writing");
     }
@@ -5143,19 +5193,17 @@ mod tests {
     }
 
     #[test]
-    fn no_retry_dialog_over_the_upgrade_screen() {
+    fn the_retry_dialog_is_offered_beside_the_open_store() {
         let d = crate::testdir::TestDir::new("menu", "upgrade-retry");
         let mut m = addon_menu(&d);
         let up = push_tile(&mut m, "50-upgrade-image.desktop", &shipped_upgrade_text());
         m.set_usb_boot(true);
         let now = Instant::now();
         assert!(m.activate(up, now).is_some());
-        assert_eq!(m.screen, Screen::FloeStore);
+        assert!(m.store_open);
         m.set_addons(vec![failed_install("HTTP 404")]);
-        assert_eq!(m.retry, None);
-        assert_eq!(m.upgrade_event(UpgradeEvent::Back, now), None);
-        assert_eq!(m.screen, Screen::Grid);
         assert_eq!(m.retry.as_ref().map(|r| r.id.as_str()), Some("10-thinlinc"));
+        assert!(m.store_open);
     }
 
     fn mon_head(name: &str, x: i32) -> crate::heads::Head {
@@ -5197,7 +5245,8 @@ mod tests {
     fn the_monitor_apply_runs_as_jobs_and_reverts_from_the_tick() {
         let now = Instant::now();
         let mut m = mon_menu();
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         m.settings_tab = SettingsTab::Screen;
         m.monitors_event(MonEvent::Select("DP-2".into()), now);
         assert_eq!(m.monitors_event(MonEvent::MenuHere, now), None);
@@ -5211,7 +5260,8 @@ mod tests {
         assert_eq!(menu_output.as_deref(), Some("DP-2"));
         assert_eq!(m.finished(JobResult::MonApplied(Ok(())), now), None);
         // The countdown runs on whatever the screen shows.
-        m.screen = Screen::Grid;
+        m.settings_open = false;
+        m.store_open = false;
         assert_eq!(m.tick(now + Duration::from_secs(14)), None);
         assert_eq!(
             m.tick(now + Duration::from_secs(15)),
@@ -5243,7 +5293,8 @@ mod tests {
     fn a_kept_monitor_layout_saves_the_home() {
         let now = Instant::now();
         let mut m = mon_menu();
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         assert!(matches!(
             m.settings(SettingsEvent::Monitors(MonEvent::Apply)),
             Some(Effect::Start(Job::MonApply { .. }))
@@ -5386,7 +5437,8 @@ mod tests {
     fn status_settings() -> Menu {
         let mut m = Menu::new(grid(), false);
         m.set_status_layout(crate::status::layout_from(&crate::config::StatusCfg::default()));
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         m.settings_tab = SettingsTab::Status;
         m
     }
@@ -5413,7 +5465,8 @@ mod tests {
         m.finished(JobResult::StatusSaved(Ok(())), Instant::now());
         assert_eq!(m.status_event(StatusEvent::Up("battery".into())), None);
         // Not from another screen.
-        m.screen = Screen::Grid;
+        m.settings_open = false;
+        m.store_open = false;
         assert_eq!(m.settings(SettingsEvent::Status(StatusEvent::Reset)), None);
     }
 
@@ -5499,7 +5552,8 @@ mod tests {
         use crate::deskflowtab::DeskflowEvent;
         use crate::monitors::MonEvent;
         let mut m = mon_menu();
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         m.settings(SettingsEvent::Monitors(MonEvent::Select("DP-1".into())));
         assert_eq!(m.monitors.dialog_monitor(), Some("DP-1"));
         m.settings(SettingsEvent::Deskflow(DeskflowEvent::Select("laptop".into())));
@@ -5630,7 +5684,7 @@ mod tests {
         m.set_usb_boot(false);
         let now = Instant::now();
         assert_eq!(m.activate(UPGRADE, now), None);
-        assert_eq!(m.screen, Screen::FloeStore);
+        assert!(m.store_open);
         assert_eq!(m.store_tab, StoreTab::ThinFloe);
         // No drive poll either.
         assert_eq!(m.tick(now + Duration::from_secs(10)), None);
@@ -5644,7 +5698,7 @@ mod tests {
             m.activate(i, Instant::now()),
             Some(Effect::Start(Job::UpgradeCheck { source: None }))
         );
-        assert_eq!(m.screen, Screen::FloeStore);
+        assert!(m.store_open);
         assert_eq!(m.store_tab, StoreTab::ThinFloe);
     }
 
@@ -5653,7 +5707,7 @@ mod tests {
         let (_d, mut m, i) = store_menu("store-apps");
         m.set_addons(vec![st(AddonState::Pending, Some("4.21.0"))]);
         m.activate(i, Instant::now());
-        assert_eq!(m.screen, Screen::FloeStore);
+        assert!(m.store_open);
         assert_eq!(m.store_tab, StoreTab::Apps);
     }
 
@@ -5673,7 +5727,7 @@ mod tests {
         assert_eq!(m.store_event(StoreEvent::Tab(StoreTab::Apps), Instant::now()), None);
         assert_eq!(m.store_tab, StoreTab::Apps);
         assert_eq!(m.store_event(StoreEvent::Back, Instant::now()), None);
-        assert_eq!(m.screen, Screen::Grid);
+        assert!(!m.settings_open && !m.store_open);
     }
 
     #[test]
@@ -5718,26 +5772,142 @@ mod tests {
         assert_eq!(a.or(b), Some(Effect::Signal(vec![4242], Signal::Term)));
     }
 
-    // Settings has no add-on rows since FloeStore (2026-12-04): a failure seen
-    // there was only noted and its question never came (review, finding 1).
     #[test]
-    fn the_retry_waits_on_the_settings_screen() {
+    fn the_retry_question_is_offered_while_settings_is_open() {
         let (_d, mut m) = settings_menu("retry-settings");
         m.set_addons(vec![st(AddonState::InstallFailed, None)]);
-        assert!(m.retry.is_none());
-        assert_eq!(m.settings(SettingsEvent::Back), None);
+        assert!(m.settings_open);
         assert_eq!(m.retry.as_ref().map(|r| r.id.as_str()), Some("10-thinlinc"));
     }
 
     #[test]
-    fn the_retry_waits_on_the_thinfloe_tab() {
+    fn the_retry_question_is_offered_while_the_thinfloe_tab_is_open() {
         let (_d, mut m, i) = store_menu("store-retry");
         m.activate(i, Instant::now());
         m.store_tab = StoreTab::ThinFloe;
         m.set_addons(vec![st(AddonState::InstallFailed, None)]);
-        assert!(m.retry.is_none());
-        m.store_event(StoreEvent::Back, Instant::now());
         assert_eq!(m.retry.as_ref().map(|r| r.id.as_str()), Some("10-thinlinc"));
+    }
+
+    #[test]
+    fn the_retry_question_beside_the_open_store_holds_the_store_until_answered() {
+        let (_d, mut m, i) = store_menu("store-retry-answer");
+        let now = Instant::now();
+        m.activate(i, now);
+        m.set_addons(vec![st(AddonState::InstallFailed, None)]);
+        assert!(m.retry.is_some() && m.store_open);
+        // FloeStore draws the question; its panel waits for the answer.
+        assert_eq!(m.store_event(StoreEvent::Back, now), None);
+        assert!(m.store_open);
+        assert_eq!(m.answer_retry(false), None);
+        assert_eq!(m.retry, None);
+        assert_eq!(m.store_event(StoreEvent::Back, now), None);
+        assert!(!m.store_open, "the store acts again once the question is answered");
+    }
+
+    #[test]
+    fn settings_takes_clicks_while_the_retry_question_is_up() {
+        use crate::settings::SettingsTab;
+        let (_d, mut m) = settings_menu("retry-settings-input");
+        m.set_addons(vec![st(AddonState::InstallFailed, None)]);
+        assert!(m.retry.is_some());
+        m.settings(SettingsEvent::Tab(SettingsTab::Keyboard));
+        assert_eq!(m.settings_tab, SettingsTab::Keyboard);
+    }
+
+    #[test]
+    fn a_second_click_raises_and_never_opens_twice() {
+        let (_d, mut m) = settings_menu("raise-settings");
+        let now = Instant::now();
+        // settings_menu opened Settings with its first click.
+        assert_eq!(
+            m.windows_wanted(),
+            Wanted {
+                settings: true,
+                ..Wanted::default()
+            }
+        );
+        assert_eq!(m.activate(2, now), Some(Effect::Raise(WinKind::Settings)));
+        assert_eq!(
+            m.windows_wanted(),
+            Wanted {
+                settings: true,
+                ..Wanted::default()
+            }
+        );
+        // The same for the FloeStore tile.
+        let (_d, mut m, i) = store_menu("raise-store");
+        assert_eq!(m.windows_wanted(), Wanted::default());
+        m.activate(i, now);
+        assert_eq!(
+            m.windows_wanted(),
+            Wanted {
+                store: true,
+                ..Wanted::default()
+            }
+        );
+        assert_eq!(m.activate(i, now), Some(Effect::Raise(WinKind::FloeStore)));
+        assert_eq!(
+            m.windows_wanted(),
+            Wanted {
+                store: true,
+                ..Wanted::default()
+            }
+        );
+    }
+
+    #[test]
+    fn tiles_work_while_a_panel_is_open() {
+        let (_d, m) = settings_menu("tiles-beside");
+        assert!(m.settings_open);
+        assert!(m.can_activate(1));
+        let (_d, mut m, i) = store_menu("tiles-beside-store");
+        m.activate(i, Instant::now());
+        assert!(m.store_open && m.can_activate(1));
+    }
+
+    #[test]
+    fn a_dialog_wants_the_dialog_window_and_blocks_tiles() {
+        let mut m = Menu::new(grid(), false);
+        assert!(!m.windows_wanted().dialog);
+        m.logout = Some(Logout::Confirm);
+        assert!(m.windows_wanted().dialog);
+        assert!(!m.can_activate(0));
+        m.logout = None;
+        m.eject.panel_open = true;
+        assert!(m.windows_wanted().dialog);
+        assert!(!m.can_activate(0));
+    }
+
+    #[test]
+    fn ending_closes_the_panels_and_drops_drafts() {
+        let mut m = net_menu(false);
+        m.store_open = true;
+        let saved = m.network.wired_form();
+        net(&mut m, NetEvent::WiredMode(true));
+        assert_ne!(m.network.wired_form(), saved);
+        // Restart is tile 4 of the test grid; a program runs, so it asks.
+        started(&mut m, 0, Instant::now());
+        m.activate(4, Instant::now());
+        assert!(!m.settings_open && !m.store_open);
+        assert_eq!(m.network.wired_form(), saved);
+        assert_eq!(m.logout, Some(Logout::Confirm));
+        assert_eq!(
+            m.windows_wanted(),
+            Wanted {
+                dialog: true,
+                ..Wanted::default()
+            }
+        );
+    }
+
+    #[test]
+    fn closing_settings_while_applying_keeps_the_job() {
+        let mut m = net_menu(false);
+        net_apply(&mut m);
+        assert_eq!(m.settings(SettingsEvent::Back), None);
+        assert!(!m.settings_open);
+        assert!(m.network.applying());
     }
 }
 

@@ -33,7 +33,7 @@ None of that is in the code any more.
   too: the surface leaves the powered-off output. Uncovering sends no event either, so a covered
   menu looks again once a second (`COVERED_LOOK`) and draws nothing unless a
   frame is due. `test/runtime/test-labwc-runtime.sh` covers the menu with a
-  fullscreen foot and requires the `thinfloe-menu: covered` and `uncovered`
+  fullscreen foot and requires the `thinfloe-menu[grid]: covered` and `uncovered`
   lines under `TF_MENU_DEBUG`.
 
 ## Elements

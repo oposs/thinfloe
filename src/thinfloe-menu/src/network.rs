@@ -30,6 +30,15 @@ pub enum NetView {
     Facts,
 }
 
+/// The bands of the Network tab that change a file; a change names the
+/// one it came from, so its error shows under that band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetBand {
+    Wired,
+    Wifi,
+    Dns,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetEvent {
     /// The wired select: `true` is a fixed address.
@@ -53,7 +62,9 @@ pub enum NetEvent {
         hidden: bool,
     },
     Add,
-    Apply,
+    /// The Apply of one band: the typed Wired fields, the DNS servers, or
+    /// the WiFi adapter.
+    Apply(NetBand),
     ConfirmApply,
     CancelApply,
     /// *Let the menu manage it*: `"wifi"` or `"wired"`.
@@ -196,18 +207,19 @@ pub struct NetTab {
     status_known: bool,
     status_error: Option<String>,
     /// `None`: unchanged.
-    draft_wifi: Option<Vec<Net>>,
     draft_wired: Option<WiredForm>,
     draft_dns: Option<String>,
     add: Option<AddView>,
-    confirm: bool,
-    error: Option<String>,
+    /// A change held back until the person confirms it (a remote session runs).
+    confirm: Option<(NetBand, Change)>,
+    error: Option<(NetBand, String)>,
     load_due: bool,
     loading: bool,
     status_busy: bool,
     status_at: Option<Instant>,
     scan_busy: bool,
-    applying: bool,
+    /// The band whose change runs.
+    applying: Option<NetBand>,
     pgid: Option<i32>,
     /// The file a take-over runs for: `"wifi"` or `"wired"`.
     taking_over: Option<&'static str>,
@@ -240,18 +252,17 @@ impl NetTab {
             details: Details::default(),
             status_known: false,
             status_error: None,
-            draft_wifi: None,
             draft_wired: None,
             draft_dns: None,
             add: None,
-            confirm: false,
+            confirm: None,
             error: None,
             load_due: true,
             loading: false,
             status_busy: false,
             status_at: None,
             scan_busy: false,
-            applying: false,
+            applying: None,
             pgid: None,
             taking_over: None,
             public_ip: PublicIpPrefs::default(),
@@ -316,7 +327,9 @@ impl NetTab {
         match r {
             Ok(()) => {
                 self.public_ip_stored = prefs.clone();
-                if self.public_ip_error.is_some() && self.error == self.public_ip_error {
+                if self.public_ip_error.is_some()
+                    && self.error.as_ref().map(|(_, e)| e) == self.public_ip_error.as_ref()
+                {
                     self.error = None;
                 }
                 self.public_ip_error = None;
@@ -328,7 +341,8 @@ impl NetTab {
                 if self.public_ip_url_text == prefs.url {
                     self.public_ip_url_text = self.public_ip_stored.url.clone();
                 }
-                self.error = Some(e.clone());
+                // No band of its own: the line shows under the Wired band.
+                self.error = Some((NetBand::Wired, e.clone()));
                 self.public_ip_error = Some(e);
             }
         }
@@ -375,11 +389,6 @@ impl NetTab {
         self.wired.as_ref().map(|w| WiredForm::of(&w.wired)).unwrap_or_default()
     }
 
-    /// The WiFi list the person changed, if it differs from the file.
-    fn wifi_changed(&self) -> bool {
-        self.draft_wifi.as_deref().is_some_and(|d| d != self.saved_networks())
-    }
-
     fn wired_changed(&self) -> bool {
         self.draft_wired.as_ref().is_some_and(|d| !d.same(&self.saved_form()))
     }
@@ -413,7 +422,7 @@ impl NetTab {
         if let NetEvent::Wireguard(w) = e {
             return self.wireguard.event(w).map(NetRequest::Wireguard);
         }
-        if self.applying || self.taking_over.is_some() || self.wifi.is_none() || self.wired.is_none() {
+        if self.applying.is_some() || self.taking_over.is_some() || self.wifi.is_none() || self.wired.is_none() {
             return None;
         }
         match e {
@@ -421,10 +430,24 @@ impl NetTab {
                 if !self.wired_editable() || (fixed && self.netboot) {
                     return None;
                 }
-                let mut form = self.wired_form();
-                form.fixed = fixed;
-                self.draft_wired = Some(form);
-                None
+                if fixed {
+                    let mut form = self.wired_form();
+                    form.fixed = true;
+                    self.draft_wired = Some(form);
+                    return None;
+                }
+                self.draft_wired = None;
+                if !self.saved_form().fixed {
+                    return None;
+                }
+                // DHCP is one click: it applies at once, with the saved servers.
+                let mut form = self.saved_form();
+                form.fixed = false;
+                let change = form.wired(&self.saved_dns(), self.netboot).map(|w| Change {
+                    wifi: None,
+                    wired: Some(w),
+                });
+                self.act(NetBand::Wired, change, remote)
             }
             NetEvent::WiredText { address, gateway } => {
                 // Netboot has no address fields to type in.
@@ -448,12 +471,16 @@ impl NetTab {
                 None
             }
             NetEvent::Forget(ssid) => {
-                if self.wifi_editable() {
-                    let mut list = self.networks().to_vec();
-                    list.retain(|n| n.ssid != ssid);
-                    self.draft_wifi = Some(list);
+                if !self.wifi_editable() {
+                    return None;
                 }
-                None
+                let mut list = self.networks().to_vec();
+                list.retain(|n| n.ssid != ssid);
+                if list.len() == self.networks().len() {
+                    return None;
+                }
+                let change = Self::wifi_change(list);
+                self.act(NetBand::Wifi, change, remote)
             }
             NetEvent::OpenAdd => {
                 if !self.wifi_editable() || self.add.is_some() {
@@ -517,34 +544,28 @@ impl NetTab {
                         return None;
                     }
                 };
-                self.add = None;
                 // Plan call 6: one row per name.
                 let mut list = self.networks().to_vec();
                 match list.iter_mut().find(|n| n.ssid == net.ssid) {
                     Some(old) => *old = net,
                     None => list.push(net),
                 }
-                self.draft_wifi = Some(list);
-                None
+                let change = Self::wifi_change(list);
+                self.act(NetBand::Wifi, change, remote)
             }
-            NetEvent::Apply => {
-                let change = self.checked_change()?;
-                if remote {
-                    self.confirm = true;
+            NetEvent::Apply(band) => {
+                if !self.band_dirty(band) {
                     return None;
                 }
-                Some(self.send(change))
+                let change = self.band_change(band);
+                self.act(band, change, remote)
             }
             NetEvent::ConfirmApply => {
-                if !self.confirm {
-                    return None;
-                }
-                self.confirm = false;
-                let change = self.checked_change()?;
-                Some(self.send(change))
+                let (band, change) = self.confirm.take()?;
+                Some(self.send(band, change))
             }
             NetEvent::CancelApply => {
-                self.confirm = false;
+                self.confirm = None;
                 None
             }
             NetEvent::TakeOver(which) => {
@@ -577,35 +598,9 @@ impl NetTab {
         Some(NetRequest::Scan)
     }
 
-    /// The change of the draft, checked; `None` with the reason in
-    /// `error()` when a part fails, or when nothing changed.
-    fn checked_change(&mut self) -> Option<Change> {
-        if !self.dirty() {
-            return None;
-        }
-        match self.change() {
-            Ok(c) => Some(c),
-            Err(e) => {
-                self.error = Some(e);
-                None
-            }
-        }
-    }
-
-    fn change(&self) -> Result<Change, String> {
-        let wired = if self.wired_changed() || self.dns_changed() {
-            Some(self.wired_form().wired(&self.dns_text(), self.netboot)?)
-        } else if self.wifi_dns_out_of_step() {
-            // Nothing typed, but WiFi has other servers: the saved wired
-            // setting goes out again and carries them to generated/wifi.yaml.
-            self.wired.as_ref().map(|w| w.wired.clone())
-        } else {
-            None
-        };
-        // A swapped adapter: the same list goes out, under the new name.
-        let adapter = self.adapter_changed();
-        let wifi = (self.wifi_changed() || adapter).then(|| self.networks().to_vec());
-        for n in wifi.iter().flatten() {
+    /// The WiFi list as a change, every network checked.
+    fn wifi_change(list: Vec<Net>) -> Result<Change, String> {
+        for n in &list {
             // Named, as take-over does, so the person knows which to forget.
             let named = |e: String| format!("{}: {e}", n.ssid);
             netfiles::check_ssid(&n.ssid).map_err(named)?;
@@ -613,12 +608,68 @@ impl NetTab {
                 netfiles::check_password(p).map_err(named)?;
             }
         }
-        Ok(Change { wifi, wired })
+        Ok(Change {
+            wifi: Some(list),
+            wired: None,
+        })
     }
 
-    fn send(&mut self, change: Change) -> NetRequest {
+    /// The change a band's Apply sends. A band writes the other file from
+    /// what is saved, never from the other band's typed text.
+    fn band_change(&self, band: NetBand) -> Result<Change, String> {
+        match band {
+            NetBand::Wifi => Self::wifi_change(self.saved_networks().to_vec()),
+            NetBand::Wired => Ok(Change {
+                wifi: None,
+                wired: Some(self.wired_form().wired(&self.saved_dns(), self.netboot)?),
+            }),
+            NetBand::Dns => {
+                let wired = if self.dns_changed() {
+                    self.saved_form().wired(&self.dns_text(), self.netboot)?
+                } else if let Some(w) = &self.wired {
+                    // Nothing typed, but WiFi has other servers: the saved
+                    // wired setting goes out again and carries them to
+                    // generated/wifi.yaml.
+                    w.wired.clone()
+                } else {
+                    return Err("The wired settings are not read yet".into());
+                };
+                Ok(Change {
+                    wifi: None,
+                    wired: Some(wired),
+                })
+            }
+        }
+    }
+
+    /// A checked change of `band`: sent, or held for the confirmation
+    /// while a remote session runs, or refused with the reason in `error()`.
+    fn act(&mut self, band: NetBand, change: Result<Change, String>, remote: bool) -> Option<NetRequest> {
         self.error = None;
-        self.applying = true;
+        match change {
+            // A refused Add keeps its dialog open with what was typed.
+            Err(e) if band == NetBand::Wifi && self.add.is_some() => {
+                if let Some(view) = self.add.as_mut() {
+                    view.error = Some(e);
+                }
+                None
+            }
+            Err(e) => {
+                self.error = Some((band, e));
+                None
+            }
+            Ok(c) if remote => {
+                self.add = None;
+                self.confirm = Some((band, c));
+                None
+            }
+            Ok(c) => Some(self.send(band, c)),
+        }
+    }
+
+    fn send(&mut self, band: NetBand, change: Change) -> NetRequest {
+        self.error = None;
+        self.applying = Some(band);
         self.add = None;
         NetRequest::Apply(change)
     }
@@ -649,7 +700,6 @@ impl NetTab {
     pub fn loaded(&mut self, wifi: WifiFile, wired: WiredFile, devices: Vec<String>) {
         self.loading = false;
         if wifi.state == FileState::Hand {
-            self.draft_wifi = None;
             self.add = None;
         }
         if wired.state == FileState::Hand {
@@ -701,7 +751,7 @@ impl NetTab {
     }
 
     pub fn apply_started(&mut self, pgid: i32) {
-        if self.applying {
+        if self.applying.is_some() {
             self.pgid = Some(pgid);
         }
     }
@@ -709,23 +759,25 @@ impl NetTab {
     /// The Apply ended. `true`: the home changed and is to be saved, after
     /// a success or when a failed Apply could not put the home back.
     pub fn apply_done(&mut self, r: Result<(), ApplyFailed>) -> bool {
-        if !self.applying {
+        let Some(band) = self.applying.take() else {
             return false;
-        }
-        self.applying = false;
+        };
         self.pgid = None;
         match r {
             Ok(()) => {
-                self.draft_wifi = None;
-                self.draft_wired = None;
-                self.draft_dns = None;
+                // Only the applied band's text is spent.
+                match band {
+                    NetBand::Wired => self.draft_wired = None,
+                    NetBand::Dns => self.draft_dns = None,
+                    NetBand::Wifi => {}
+                }
                 self.load_due = true;
                 true
             }
             // The home was put back, or names what could not be: read
             // it again; the draft stays for another try.
             Err(e) => {
-                self.error = Some(e.reason);
+                self.error = Some((band, e.reason));
                 self.load_due = true;
                 e.home_changed
             }
@@ -734,9 +786,9 @@ impl NetTab {
 
     /// The take-over ended. `true`: the home changed and is to be saved.
     pub fn take_over_done(&mut self, r: Result<(), String>) -> bool {
-        if self.taking_over.take().is_none() {
+        let Some(which) = self.taking_over.take() else {
             return false;
-        }
+        };
         match r {
             Ok(()) => {
                 self.load_due = true;
@@ -745,22 +797,32 @@ impl NetTab {
             Err(e) => {
                 // It may have failed after the rename: read the files again.
                 self.load_due = true;
-                self.error = Some(e);
+                let band = if which == "wired" {
+                    NetBand::Wired
+                } else {
+                    NetBand::Wifi
+                };
+                self.error = Some((band, e));
                 false
             }
         }
     }
 
-    /// Apply has something to do.
-    pub fn dirty(&self) -> bool {
-        self.wifi_changed()
-            || self.wired_changed()
-            || self.dns_changed()
-            || self.adapter_changed()
-            || self.wifi_dns_out_of_step()
+    /// The band's Apply has something to do.
+    pub fn band_dirty(&self, band: NetBand) -> bool {
+        match band {
+            NetBand::Wired => self.wired_changed() && self.wired_form().fixed,
+            NetBand::Dns => self.dns_changed() || self.wifi_dns_out_of_step(),
+            NetBand::Wifi => self.adapter_changed(),
+        }
     }
 
     pub fn applying(&self) -> bool {
+        self.applying.is_some()
+    }
+
+    /// The band whose change runs.
+    pub fn applying_band(&self) -> Option<NetBand> {
         self.applying
     }
 
@@ -784,15 +846,14 @@ impl NetTab {
     /// *Back*: forget what was not applied. `true`: something typed was
     /// dropped. A draft that is being applied is kept.
     pub fn drop_draft(&mut self) -> bool {
-        if self.applying {
+        if self.applying.is_some() {
             return false;
         }
-        let dropped = self.wifi_changed() || self.wired_changed() || self.dns_changed();
-        self.draft_wifi = None;
+        let dropped = self.wired_changed() || self.dns_changed();
         self.draft_wired = None;
         self.draft_dns = None;
         self.add = None;
-        self.confirm = false;
+        self.confirm = None;
         self.error = None;
         // A lookup address typed and not taken goes too; it was never saved.
         self.public_ip_url_text = self.public_ip.url.clone();
@@ -838,21 +899,22 @@ impl NetTab {
     }
 
     pub fn confirm_open(&self) -> bool {
-        self.confirm
+        self.confirm.is_some()
     }
 
-    /// Why the last Apply or take-over did not happen.
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+    /// Why the last change or take-over did not happen, and the band it
+    /// came from.
+    pub fn error(&self) -> Option<(NetBand, &str)> {
+        self.error.as_ref().map(|(b, e)| (*b, e.as_str()))
     }
 
     pub fn add_view(&self) -> Option<&AddView> {
         self.add.as_ref()
     }
 
-    /// The saved WiFi networks with the draft's changes.
+    /// The saved WiFi networks.
     pub fn networks(&self) -> &[Net] {
-        self.draft_wifi.as_deref().unwrap_or_else(|| self.saved_networks())
+        self.saved_networks()
     }
 
     /// The wired form with the draft's changes.
@@ -985,15 +1047,43 @@ mod tests {
         let mut t = tab();
         assert_eq!(t.event(NetEvent::WiredMode(true), false), None);
         assert_eq!(t.event(fixed("192.168.1.10/24", "192.168.1.1"), false), None);
-        assert_eq!(t.event(NetEvent::DnsText("1.1.1.1".into()), false), None);
         t
     }
 
     fn fixed_change() -> Change {
         Change {
             wifi: None,
-            wired: Some(nettab::parse_wired_form("192.168.1.10/24", "192.168.1.1", "1.1.1.1").unwrap()),
+            wired: Some(nettab::parse_wired_form("192.168.1.10/24", "192.168.1.1", "").unwrap()),
         }
+    }
+
+    /// Two saved networks, for the Forget tests.
+    fn tab_with_two() -> NetTab {
+        let mut t = NetTab::new(false);
+        t.loaded(
+            wifi(
+                FileState::Menu,
+                Some("wlp1"),
+                vec![net("Home", Some("secret123")), net("Lab", Some("secret12"))],
+            ),
+            wired(FileState::Menu, Wired::dhcp()),
+            vec!["wlp1".to_string()],
+        );
+        t
+    }
+
+    /// A tab whose saved wired setting is a fixed address with the server 9.9.9.9.
+    fn tab_saved_fixed(netboot: bool) -> NetTab {
+        let mut t = NetTab::new(netboot);
+        t.loaded(
+            wifi(FileState::Menu, Some("wlp1"), vec![net("Home", Some("secret123"))]),
+            wired(
+                FileState::Menu,
+                nettab::parse_wired_form("192.168.1.10/24", "192.168.1.1", "9.9.9.9").unwrap(),
+            ),
+            vec!["wlp1".to_string()],
+        );
+        t
     }
 
     #[test]
@@ -1035,27 +1125,221 @@ mod tests {
     #[test]
     fn apply_sends_the_change() {
         let mut t = with_fixed_draft();
-        assert!(t.dirty());
-        assert_eq!(t.event(NetEvent::Apply, false), Some(NetRequest::Apply(fixed_change())));
+        assert!(t.band_dirty(NetBand::Wired));
+        assert_eq!(
+            t.event(NetEvent::Apply(NetBand::Wired), false),
+            Some(NetRequest::Apply(fixed_change()))
+        );
         assert!(t.applying());
+        assert_eq!(t.applying_band(), Some(NetBand::Wired));
         // A clean draft sends nothing.
         let mut t = tab();
-        assert!(!t.dirty());
-        assert_eq!(t.event(NetEvent::Apply, false), None);
+        assert!(!t.band_dirty(NetBand::Wired));
+        assert_eq!(t.event(NetEvent::Apply(NetBand::Wired), false), None);
         // Back to what is saved is not a change: DHCP ignores the texts.
         t.event(NetEvent::WiredMode(true), false);
         t.event(fixed("10.0.0.2/8", ""), false);
-        t.event(NetEvent::WiredMode(false), false);
-        assert!(!t.dirty());
-        // Forgetting sends the WiFi list only.
-        t.event(NetEvent::Forget("Home".into()), false);
+        assert_eq!(t.event(NetEvent::WiredMode(false), false), None);
+        assert!(!t.band_dirty(NetBand::Wired));
+    }
+
+    #[test]
+    fn forget_applies_at_once() {
+        let mut t = tab_with_two();
         assert_eq!(
-            t.event(NetEvent::Apply, false),
+            t.event(NetEvent::Forget("Home".into()), false),
             Some(NetRequest::Apply(Change {
-                wifi: Some(Vec::new()),
+                wifi: Some(vec![net("Lab", Some("secret12"))]),
                 wired: None
             }))
         );
+        assert_eq!(t.applying_band(), Some(NetBand::Wifi));
+    }
+
+    #[test]
+    fn add_applies_at_once_and_closes_the_dialog() {
+        let mut t = tab();
+        t.event(NetEvent::OpenAdd, false);
+        t.event(add_text("Office", "longenough", false), false);
+        assert_eq!(
+            t.event(NetEvent::Add, false),
+            Some(NetRequest::Apply(Change {
+                wifi: Some(vec![net("Home", Some("secret123")), net("Office", Some("longenough"))]),
+                wired: None
+            }))
+        );
+        assert!(t.add_view().is_none());
+        assert_eq!(t.applying_band(), Some(NetBand::Wifi));
+    }
+
+    /// A refused Add keeps the dialog open, with what was typed and the
+    /// reason in it; nothing shows in the band's own error line.
+    #[test]
+    fn a_refused_add_keeps_its_dialog_and_text() {
+        let mut t = NetTab::new(false);
+        t.loaded(
+            wifi(FileState::Menu, Some("wlp1"), vec![net("Old", Some("short"))]),
+            wired(FileState::Menu, Wired::dhcp()),
+            vec!["wlp1".to_string()],
+        );
+        t.event(NetEvent::OpenAdd, false);
+        t.event(add_text("Office", "longenough", false), false);
+        assert_eq!(t.event(NetEvent::Add, false), None);
+        let view = t.add_view().expect("the dialog stays open");
+        assert_eq!((view.ssid.as_str(), view.password.as_str()), ("Office", "longenough"));
+        assert!(
+            view.error.as_deref().is_some_and(|e| e.starts_with("Old: ")),
+            "{:?}",
+            view.error
+        );
+        assert_eq!(t.error(), None);
+        assert!(!t.applying());
+    }
+
+    #[test]
+    fn dhcp_keeps_saved_dns_and_the_dns_draft() {
+        let mut t = tab_saved_fixed(false);
+        t.event(NetEvent::DnsText("1.1.1.1".into()), false);
+        assert_eq!(
+            t.event(NetEvent::WiredMode(false), false),
+            Some(NetRequest::Apply(Change {
+                wifi: None,
+                wired: Some(Wired::Dhcp {
+                    dns: vec!["9.9.9.9".parse().unwrap()]
+                })
+            }))
+        );
+        assert_eq!(t.dns_text(), "1.1.1.1");
+        assert_eq!(t.applying_band(), Some(NetBand::Wired));
+    }
+
+    #[test]
+    fn fixed_address_waits_for_the_wired_apply() {
+        let mut t = tab();
+        assert_eq!(t.event(NetEvent::WiredMode(true), false), None);
+        assert_eq!(t.event(fixed("192.168.1.10/24", "192.168.1.1"), false), None);
+        assert!(t.band_dirty(NetBand::Wired));
+        assert!(!t.applying());
+        assert_eq!(
+            t.event(NetEvent::Apply(NetBand::Wired), false),
+            Some(NetRequest::Apply(fixed_change()))
+        );
+    }
+
+    #[test]
+    fn remote_cancel_drops_the_pending_change() {
+        let mut t = tab_with_two();
+        assert_eq!(t.event(NetEvent::Forget("Home".into()), true), None);
+        assert!(t.confirm_open());
+        assert!(!t.applying());
+        assert_eq!(t.event(NetEvent::CancelApply, true), None);
+        assert!(!t.confirm_open());
+        assert_eq!(t.networks().len(), 2, "Home is still saved");
+        t.event(NetEvent::OpenAdd, true);
+        t.event(add_text("Office", "longenough", false), true);
+        assert_eq!(t.event(NetEvent::Add, true), None);
+        assert!(t.confirm_open());
+        assert_eq!(t.event(NetEvent::CancelApply, true), None);
+        assert_eq!(t.networks().len(), 2);
+        assert!(t.add_view().is_none());
+        // DHCP: the select goes back to the saved fixed address.
+        let mut t = tab_saved_fixed(false);
+        assert_eq!(t.event(NetEvent::WiredMode(false), true), None);
+        assert!(t.confirm_open());
+        t.event(NetEvent::CancelApply, true);
+        assert!(t.wired_form().fixed);
+        // Confirm sends the held change.
+        let mut t = tab_with_two();
+        t.event(NetEvent::Forget("Home".into()), true);
+        assert_eq!(
+            t.event(NetEvent::ConfirmApply, true),
+            Some(NetRequest::Apply(Change {
+                wifi: Some(vec![net("Lab", Some("secret12"))]),
+                wired: None
+            }))
+        );
+    }
+
+    #[test]
+    fn a_failed_change_names_its_band_and_keeps_the_draft() {
+        let mut t = tab();
+        t.event(NetEvent::DnsText("1.1.1.1".into()), false);
+        assert!(t.event(NetEvent::Apply(NetBand::Dns), false).is_some());
+        assert!(!t.apply_done(Err(ApplyFailed {
+            reason: "netplan apply failed".into(),
+            home_changed: false
+        })));
+        assert_eq!(t.error(), Some((NetBand::Dns, "netplan apply failed")));
+        assert_eq!(t.dns_text(), "1.1.1.1");
+    }
+
+    #[test]
+    fn adapter_change_has_its_own_apply() {
+        let mut t = NetTab::new(false);
+        let saved = vec![net("Home", Some("secret123"))];
+        t.loaded(
+            wifi(FileState::Menu, Some("wlp2s0"), saved.clone()),
+            wired(FileState::Menu, Wired::dhcp()),
+            vec!["wlp58s0".to_string()],
+        );
+        assert!(t.band_dirty(NetBand::Wifi));
+        assert!(!t.band_dirty(NetBand::Wired) && !t.band_dirty(NetBand::Dns));
+        assert_eq!(
+            t.event(NetEvent::Apply(NetBand::Wifi), false),
+            Some(NetRequest::Apply(Change {
+                wifi: Some(saved),
+                wired: None
+            }))
+        );
+    }
+
+    #[test]
+    fn out_of_step_lights_the_dns_apply() {
+        let fixed_dns = nettab::parse_wired_form("192.168.1.10/24", "", "1.1.1.1").unwrap();
+        let mut t = NetTab::new(false);
+        t.loaded(
+            wifi(FileState::Menu, Some("wlp1"), vec![net("Home", Some("secret123"))]),
+            wired(FileState::Menu, fixed_dns.clone()),
+            vec!["wlp1".to_string()],
+        );
+        assert!(t.band_dirty(NetBand::Dns));
+        assert_eq!(
+            t.event(NetEvent::Apply(NetBand::Dns), false),
+            Some(NetRequest::Apply(Change {
+                wifi: None,
+                wired: Some(fixed_dns)
+            }))
+        );
+    }
+
+    #[test]
+    fn dns_apply_leaves_the_wired_text_out() {
+        let mut t = tab_saved_fixed(false);
+        t.event(fixed("10.0.0.2/8", ""), false);
+        t.event(NetEvent::DnsText("1.1.1.1".into()), false);
+        assert_eq!(
+            t.event(NetEvent::Apply(NetBand::Dns), false),
+            Some(NetRequest::Apply(Change {
+                wifi: None,
+                wired: Some(nettab::parse_wired_form("192.168.1.10/24", "192.168.1.1", "1.1.1.1").unwrap())
+            }))
+        );
+    }
+
+    #[test]
+    fn nothing_acts_while_a_change_runs() {
+        let mut t = tab_with_two();
+        assert!(t.event(NetEvent::Forget("Home".into()), false).is_some());
+        for e in [
+            NetEvent::Add,
+            NetEvent::Forget("Lab".into()),
+            NetEvent::WiredMode(false),
+            NetEvent::Apply(NetBand::Wired),
+            NetEvent::Apply(NetBand::Dns),
+            NetEvent::Apply(NetBand::Wifi),
+        ] {
+            assert_eq!(t.event(e.clone(), false), None, "{e:?}");
+        }
     }
 
     #[test]
@@ -1064,9 +1348,9 @@ mod tests {
         let mut t = tab();
         assert_eq!(t.event(dns("9.9.9.9 1.1.1.1"), false), None);
         assert!(!t.wired_form().fixed);
-        assert!(t.dirty(), "the servers alone are a change");
+        assert!(t.band_dirty(NetBand::Dns), "the servers alone are a change");
         assert_eq!(
-            t.event(NetEvent::Apply, false),
+            t.event(NetEvent::Apply(NetBand::Dns), false),
             Some(NetRequest::Apply(Change {
                 wifi: None,
                 wired: Some(Wired::Dhcp {
@@ -1077,14 +1361,20 @@ mod tests {
         // Bad servers: the same message as for a fixed address.
         let mut t = tab();
         t.event(dns("1.1.1.1, nope"), false);
-        assert_eq!(t.event(NetEvent::Apply, false), None);
-        assert_eq!(t.error(), Some("DNS servers: up to three IPv4 addresses"));
+        assert_eq!(t.event(NetEvent::Apply(NetBand::Dns), false), None);
+        assert_eq!(
+            t.error(),
+            Some((NetBand::Dns, "DNS servers: up to three IPv4 addresses"))
+        );
         t.event(dns("1.1.1.1 2.2.2.2 3.3.3.3 4.4.4.4"), false);
-        assert_eq!(t.event(NetEvent::Apply, false), None);
-        assert_eq!(t.error(), Some("DNS servers: up to three IPv4 addresses"));
+        assert_eq!(t.event(NetEvent::Apply(NetBand::Dns), false), None);
+        assert_eq!(
+            t.error(),
+            Some((NetBand::Dns, "DNS servers: up to three IPv4 addresses"))
+        );
         // Emptied again: nothing to do.
         t.event(dns(""), false);
-        assert!(!t.dirty());
+        assert!(!t.band_dirty(NetBand::Dns));
         // The saved servers are shown, and clearing them is a change.
         let mut t = NetTab::new(false);
         let saved = Wired::Dhcp {
@@ -1098,22 +1388,10 @@ mod tests {
         assert_eq!(t.dns_text(), "1.1.1.1, 9.9.9.9");
         t.event(dns(""), false);
         assert_eq!(
-            t.event(NetEvent::Apply, false),
+            t.event(NetEvent::Apply(NetBand::Dns), false),
             Some(NetRequest::Apply(Change {
                 wifi: None,
                 wired: Some(Wired::dhcp())
-            }))
-        );
-        // A fixed address keeps its servers when it goes back to DHCP.
-        let mut t = with_fixed_draft();
-        t.event(NetEvent::WiredMode(false), false);
-        assert_eq!(
-            t.event(NetEvent::Apply, false),
-            Some(NetRequest::Apply(Change {
-                wifi: None,
-                wired: Some(Wired::Dhcp {
-                    dns: vec!["1.1.1.1".parse().unwrap()]
-                })
             }))
         );
     }
@@ -1122,7 +1400,7 @@ mod tests {
     /// take-over, or a fixed address with servers from before WiFi got
     /// them): Apply brings the files back in step.
     #[test]
-    fn wifi_dns_out_of_step_marks_the_tab_dirty() {
+    fn wifi_dns_out_of_step_marks_the_dns_band() {
         let one: Vec<std::net::Ipv4Addr> = vec!["1.1.1.1".parse().unwrap()];
         let fixed_dns = nettab::parse_wired_form("192.168.1.10/24", "", "1.1.1.1").unwrap();
         let load = |netboot: bool, w: WifiFile, e: WiredFile| {
@@ -1136,9 +1414,9 @@ mod tests {
             w
         };
         let mut t = load(false, menu_wifi(vec![]), wired(FileState::Menu, fixed_dns.clone()));
-        assert!(t.dirty());
+        assert!(t.band_dirty(NetBand::Dns));
         assert_eq!(
-            t.event(NetEvent::Apply, false),
+            t.event(NetEvent::Apply(NetBand::Dns), false),
             Some(NetRequest::Apply(Change {
                 wifi: None,
                 wired: Some(fixed_dns.clone())
@@ -1146,27 +1424,29 @@ mod tests {
         );
         // No wired setting (no generated/ethernet.yaml): WiFi loses its servers.
         let mut t = load(false, menu_wifi(one.clone()), wired(FileState::Missing, Wired::dhcp()));
-        assert!(t.dirty());
+        assert!(t.band_dirty(NetBand::Dns));
         assert_eq!(
-            t.event(NetEvent::Apply, false),
+            t.event(NetEvent::Apply(NetBand::Dns), false),
             Some(NetRequest::Apply(Change {
                 wifi: None,
                 wired: Some(Wired::dhcp())
             }))
         );
         // In step, or nothing the menu brings in step.
-        assert!(!load(false, menu_wifi(one.clone()), wired(FileState::Menu, fixed_dns.clone())).dirty());
-        assert!(!load(true, menu_wifi(vec![]), wired(FileState::Menu, fixed_dns.clone())).dirty());
-        assert!(!load(false, menu_wifi(vec![]), wired(FileState::Hand, fixed_dns.clone())).dirty());
+        assert!(
+            !load(false, menu_wifi(one.clone()), wired(FileState::Menu, fixed_dns.clone())).band_dirty(NetBand::Dns)
+        );
+        assert!(!load(true, menu_wifi(vec![]), wired(FileState::Menu, fixed_dns.clone())).band_dirty(NetBand::Dns));
+        assert!(!load(false, menu_wifi(vec![]), wired(FileState::Hand, fixed_dns.clone())).band_dirty(NetBand::Dns));
         let mut unkept = menu_wifi(vec![]);
         unkept.manageable = false;
-        assert!(!load(false, unkept, wired(FileState::Menu, fixed_dns.clone())).dirty());
+        assert!(!load(false, unkept, wired(FileState::Menu, fixed_dns.clone())).band_dirty(NetBand::Dns));
         let mut hand = menu_wifi(vec![]);
         hand.state = FileState::Hand;
-        assert!(!load(false, hand, wired(FileState::Menu, fixed_dns.clone())).dirty());
+        assert!(!load(false, hand, wired(FileState::Menu, fixed_dns.clone())).band_dirty(NetBand::Dns));
         let mut empty = menu_wifi(one.clone());
         empty.networks.clear();
-        assert!(!load(false, empty, wired(FileState::Missing, Wired::dhcp())).dirty());
+        assert!(!load(false, empty, wired(FileState::Missing, Wired::dhcp())).band_dirty(NetBand::Dns));
         // A menu-made wired setting the menu cannot keep (a second address
         // reads as DHCP, added servers as DHCP with servers) is not a
         // source: no Apply that would delete it or turn it into DHCP.
@@ -1174,14 +1454,14 @@ mod tests {
             let mut unkept = wired(FileState::Menu, parsed);
             unkept.manageable = false;
             let mut t = load(false, menu_wifi(vec!["9.9.9.9".parse().unwrap()]), unkept);
-            assert!(!t.dirty());
-            assert_eq!(t.event(NetEvent::Apply, false), None);
+            assert!(!t.band_dirty(NetBand::Dns));
+            assert_eq!(t.event(NetEvent::Apply(NetBand::Dns), false), None);
         }
         // A saved network the checks refuse: the rewrite would fail, so
         // Apply is not lit for it.
         let mut short = menu_wifi(vec![]);
         short.networks = vec![net("Home", Some("short12"))];
-        assert!(!load(false, short, wired(FileState::Menu, fixed_dns.clone())).dirty());
+        assert!(!load(false, short, wired(FileState::Menu, fixed_dns.clone())).band_dirty(NetBand::Dns));
     }
 
     #[test]
@@ -1195,9 +1475,8 @@ mod tests {
             wired(FileState::Menu, kept),
             Vec::new(),
         );
-        t.event(NetEvent::WiredMode(false), false);
         assert_eq!(
-            t.event(NetEvent::Apply, false),
+            t.event(NetEvent::WiredMode(false), false),
             Some(NetRequest::Apply(Change {
                 wifi: None,
                 wired: Some(Wired::dhcp())
@@ -1208,14 +1487,14 @@ mod tests {
     #[test]
     fn apply_with_remote_asks_first() {
         let mut t = with_fixed_draft();
-        assert_eq!(t.event(NetEvent::Apply, true), None);
+        assert_eq!(t.event(NetEvent::Apply(NetBand::Wired), true), None);
         assert!(t.confirm_open());
         assert!(!t.applying());
         assert_eq!(t.event(NetEvent::CancelApply, true), None);
         assert!(!t.confirm_open());
-        assert!(t.dirty(), "the draft is kept");
+        assert!(t.band_dirty(NetBand::Wired), "the draft is kept");
         assert_eq!(t.event(NetEvent::ConfirmApply, true), None, "nothing to confirm");
-        assert_eq!(t.event(NetEvent::Apply, true), None);
+        assert_eq!(t.event(NetEvent::Apply(NetBand::Wired), true), None);
         assert_eq!(
             t.event(NetEvent::ConfirmApply, true),
             Some(NetRequest::Apply(fixed_change()))
@@ -1229,18 +1508,24 @@ mod tests {
         let mut t = tab();
         t.event(NetEvent::WiredMode(true), false);
         t.event(fixed("192.168.1.10", ""), false);
-        assert!(t.dirty());
-        assert_eq!(t.event(NetEvent::Apply, false), None);
-        assert_eq!(t.error(), Some("Address: use the form 192.168.1.10/24"));
+        assert!(t.band_dirty(NetBand::Wired));
+        assert_eq!(t.event(NetEvent::Apply(NetBand::Wired), false), None);
+        assert_eq!(
+            t.error(),
+            Some((NetBand::Wired, "Address: use the form 192.168.1.10/24"))
+        );
         assert!(!t.applying());
         // Also with a remote session: no question for a draft that fails.
-        assert_eq!(t.event(NetEvent::Apply, true), None);
+        assert_eq!(t.event(NetEvent::Apply(NetBand::Wired), true), None);
         assert!(!t.confirm_open());
         t.event(fixed("192.168.1.10/24", "10.0.0.1"), false);
-        assert_eq!(t.event(NetEvent::Apply, false), None);
-        assert_eq!(t.error(), Some("Gateway: not in the network of the address"));
+        assert_eq!(t.event(NetEvent::Apply(NetBand::Wired), false), None);
+        assert_eq!(
+            t.error(),
+            Some((NetBand::Wired, "Gateway: not in the network of the address"))
+        );
         t.event(fixed("192.168.1.10/24", ""), false);
-        assert!(t.event(NetEvent::Apply, false).is_some());
+        assert!(t.event(NetEvent::Apply(NetBand::Wired), false).is_some());
         assert_eq!(t.error(), None);
     }
 
@@ -1258,10 +1543,12 @@ mod tests {
             wired(FileState::Menu, Wired::dhcp()),
             vec!["wlp1".to_string()],
         );
-        t.event(NetEvent::Forget("B".into()), false);
-        assert_eq!(t.event(NetEvent::Apply, false), None);
+        assert_eq!(t.event(NetEvent::Forget("B".into()), false), None);
         // The refusal names the network, so the person knows what to forget.
-        assert_eq!(t.error(), Some("Old: The password needs 8 to 63 characters."));
+        assert_eq!(
+            t.error(),
+            Some((NetBand::Wifi, "Old: The password needs 8 to 63 characters."))
+        );
     }
 
     #[test]
@@ -1272,7 +1559,7 @@ mod tests {
         assert_eq!(t.event(NetEvent::Add, false), None);
         let view = t.add_view().expect("the dialog stays open");
         assert_eq!(view.error.as_deref(), Some("The password needs 8 to 63 characters."));
-        assert!(!t.dirty());
+        assert!(!t.applying());
         t.event(add_text("", "longenough", true), false);
         t.event(NetEvent::Add, false);
         assert_eq!(
@@ -1280,20 +1567,22 @@ mod tests {
             Some("The name needs 1 to 32 bytes.")
         );
         t.event(add_text("Office", "longenough", true), false);
-        t.event(NetEvent::Add, false);
+        let sent = t.event(NetEvent::Add, false);
         assert!(t.add_view().is_none(), "added: the dialog closes");
         assert_eq!(
-            t.networks(),
-            [
-                net("Home", Some("secret123")),
-                Net {
-                    ssid: "Office".into(),
-                    hidden: true,
-                    password: Some("longenough".into())
-                }
-            ]
+            sent,
+            Some(NetRequest::Apply(Change {
+                wifi: Some(vec![
+                    net("Home", Some("secret123")),
+                    Net {
+                        ssid: "Office".into(),
+                        hidden: true,
+                        password: Some("longenough".into())
+                    }
+                ]),
+                wired: None
+            }))
         );
-        assert!(t.dirty());
     }
 
     /// Unticking Hidden drops the name typed for the hidden network: the
@@ -1423,14 +1712,16 @@ mod tests {
         let mut t = tab();
         t.event(NetEvent::OpenAdd, false);
         t.event(add_text("Home", "newsecret", true), false);
-        t.event(NetEvent::Add, false);
         assert_eq!(
-            t.networks(),
-            [Net {
-                ssid: "Home".into(),
-                hidden: true,
-                password: Some("newsecret".into())
-            }],
+            t.event(NetEvent::Add, false),
+            Some(NetRequest::Apply(Change {
+                wifi: Some(vec![Net {
+                    ssid: "Home".into(),
+                    hidden: true,
+                    password: Some("newsecret".into())
+                }]),
+                wired: None
+            })),
             "one row per name, password and hidden flag replaced"
         );
     }
@@ -1456,8 +1747,11 @@ mod tests {
         t.event(NetEvent::PickNetwork("Cafe".into()), false);
         let v = t.add_view().unwrap();
         assert_eq!((v.ssid.as_str(), v.open_network(), v.hidden), ("Cafe", true, false));
-        t.event(NetEvent::Add, false);
-        assert!(t.networks().contains(&net("Cafe", None)));
+        let Some(NetRequest::Apply(sent)) = t.event(NetEvent::Add, false) else {
+            panic!("an added network applies at once");
+        };
+        assert!(sent.wifi.unwrap().contains(&net("Cafe", None)));
+        t.apply_done(Ok(()));
         // A secured one does.
         t.event(NetEvent::OpenAdd, false);
         t.scan_done(Ok(vec![in_range("Weak", -80, true, true)]));
@@ -1479,11 +1773,11 @@ mod tests {
         );
         t.event(NetEvent::WiredMode(true), false);
         t.event(fixed("192.168.1.10/24", ""), false);
-        t.event(NetEvent::Forget("Home".into()), false);
+        assert_eq!(t.event(NetEvent::Forget("Home".into()), false), None);
         assert_eq!(t.event(NetEvent::OpenAdd, false), None);
         assert!(t.add_view().is_none());
-        assert!(!t.dirty());
-        assert_eq!(t.event(NetEvent::Apply, false), None);
+        assert!(!t.band_dirty(NetBand::Wired));
+        assert_eq!(t.event(NetEvent::Apply(NetBand::Wired), false), None);
         assert_eq!(t.networks(), [net("Home", None)]);
         // Only the take-over is offered.
         assert_eq!(
@@ -1498,7 +1792,7 @@ mod tests {
             Some(NetRequest::TakeOver("wifi"))
         );
         assert!(!t.take_over_done(Err("generated/wifi.yaml: busy".into())));
-        assert_eq!(t.error(), Some("generated/wifi.yaml: busy"));
+        assert_eq!(t.error(), Some((NetBand::Wifi, "generated/wifi.yaml: busy")));
         // A failed take-over may have changed the files: read them again.
         assert!(t.load_due);
         // A menu file or an unknown name is not taken over.
@@ -1524,8 +1818,8 @@ mod tests {
         assert_eq!(t.event(NetEvent::WiredMode(true), false), None);
         assert!(!t.wired_form().fixed);
         t.event(fixed("192.168.1.10/24", ""), false);
-        assert!(!t.dirty());
-        assert_eq!(t.event(NetEvent::Apply, false), None);
+        assert!(!t.band_dirty(NetBand::Wired));
+        assert_eq!(t.event(NetEvent::Apply(NetBand::Wired), false), None);
         // A fixed address left in the home from a stick boot: no text
         // edit turns it into a change; going back to DHCP is one.
         let mut t = NetTab::new(true);
@@ -1536,10 +1830,9 @@ mod tests {
             Vec::new(),
         );
         t.event(fixed("10.0.0.2/8", ""), false);
-        assert!(!t.dirty());
-        t.event(NetEvent::WiredMode(false), false);
+        assert!(!t.band_dirty(NetBand::Wired));
         assert_eq!(
-            t.event(NetEvent::Apply, false),
+            t.event(NetEvent::WiredMode(false), false),
             Some(NetRequest::Apply(Change {
                 wifi: None,
                 wired: Some(Wired::dhcp())
@@ -1550,7 +1843,7 @@ mod tests {
     #[test]
     fn edits_ignored_while_applying() {
         let mut t = with_fixed_draft();
-        assert!(t.event(NetEvent::Apply, false).is_some());
+        assert!(t.event(NetEvent::Apply(NetBand::Wired), false).is_some());
         assert_eq!(t.pgid(), None);
         t.apply_started(4242);
         assert_eq!(t.pgid(), Some(4242));
@@ -1560,7 +1853,7 @@ mod tests {
             fixed("10.0.0.2/8", ""),
             NetEvent::Forget("Home".into()),
             NetEvent::OpenAdd,
-            NetEvent::Apply,
+            NetEvent::Apply(NetBand::Wired),
             NetEvent::ConfirmApply,
             NetEvent::TakeOver("wifi"),
         ] {
@@ -1574,14 +1867,14 @@ mod tests {
         assert!(t.apply_done(Ok(())));
         assert!(!t.applying());
         assert_eq!(t.pgid(), None);
-        assert!(!t.dirty());
+        assert!(!t.band_dirty(NetBand::Wired));
         assert_eq!(t.poll(Instant::now(), NetView::Tab), Some(NetRequest::Load));
     }
 
     #[test]
     fn apply_failure_keeps_the_draft() {
         let mut t = with_fixed_draft();
-        t.event(NetEvent::Apply, false);
+        t.event(NetEvent::Apply(NetBand::Wired), false);
         t.apply_started(7);
         assert!(!t.apply_done(Err(ApplyFailed {
             reason: "netplan apply failed".into(),
@@ -1589,11 +1882,14 @@ mod tests {
         })));
         assert!(!t.applying());
         assert_eq!(t.pgid(), None);
-        assert_eq!(t.error(), Some("netplan apply failed"));
-        assert!(t.dirty());
+        assert_eq!(t.error(), Some((NetBand::Wired, "netplan apply failed")));
+        assert!(t.band_dirty(NetBand::Wired));
         assert_eq!(t.wired_form().address, "192.168.1.10/24");
         // Tried again, the same change goes out.
-        assert_eq!(t.event(NetEvent::Apply, false), Some(NetRequest::Apply(fixed_change())));
+        assert_eq!(
+            t.event(NetEvent::Apply(NetBand::Wired), false),
+            Some(NetRequest::Apply(fixed_change()))
+        );
         assert_eq!(t.error(), None);
     }
 
@@ -1607,7 +1903,7 @@ mod tests {
             wired(FileState::Menu, Wired::dhcp()),
             vec!["wlp1".to_string()],
         );
-        t.event(NetEvent::Apply, false);
+        t.event(NetEvent::Apply(NetBand::Wired), false);
         assert!(!t.apply_done(Err(ApplyFailed {
             reason: "x".into(),
             home_changed: false
@@ -1617,43 +1913,21 @@ mod tests {
             Some(NetRequest::Load),
             "the home was put back"
         );
-        assert!(t.dirty(), "the draft is kept");
-        assert_eq!(t.error(), Some("x"));
+        assert!(t.band_dirty(NetBand::Wired), "the draft is kept");
+        assert_eq!(t.error(), Some((NetBand::Wired, "x")));
         t.loaded(
             wifi(FileState::Menu, Some("wlp1"), vec![net("Home", Some("secret123"))]),
             wired(FileState::Menu, Wired::dhcp()),
             vec!["wlp1".to_string()],
         );
-        assert!(t.dirty(), "the draft outlives the reload");
+        assert!(t.band_dirty(NetBand::Wired), "the draft outlives the reload");
         // The home could not be put back: it changed, and is saved.
-        t.event(NetEvent::Apply, false);
+        t.event(NetEvent::Apply(NetBand::Wired), false);
         assert!(t.apply_done(Err(ApplyFailed {
             reason: "x; generated/wifi.yaml could not be restored: busy".into(),
             home_changed: true
         })));
         assert_eq!(t.poll(now, NetView::Tab), Some(NetRequest::Load));
-    }
-
-    #[test]
-    fn adapter_changed_marks_the_draft_dirty() {
-        let mut t = NetTab::new(false);
-        let saved = vec![net("Home", Some("secret123"))];
-        t.loaded(
-            wifi(FileState::Menu, Some("wlp2s0"), saved.clone()),
-            wired(FileState::Menu, Wired::dhcp()),
-            vec!["wlp58s0".to_string()],
-        );
-        assert!(t.adapter_changed());
-        assert!(t.dirty());
-        assert!(!t.drop_draft(), "nothing typed, nothing dropped");
-        assert!(t.dirty());
-        assert_eq!(
-            t.event(NetEvent::Apply, false),
-            Some(NetRequest::Apply(Change {
-                wifi: Some(saved),
-                wired: None
-            }))
-        );
     }
 
     #[test]
@@ -1681,9 +1955,9 @@ mod tests {
     #[test]
     fn drop_draft_says_whether_there_was_one() {
         let mut t = with_fixed_draft();
-        t.event(NetEvent::Apply, true);
+        t.event(NetEvent::Apply(NetBand::Wired), true);
         assert!(t.drop_draft());
-        assert!(!t.dirty());
+        assert!(!t.band_dirty(NetBand::Wired));
         assert!(!t.confirm_open());
         assert!(!t.drop_draft());
     }
@@ -1693,8 +1967,8 @@ mod tests {
         let mut t = NetTab::new(false);
         assert_eq!(t.event(NetEvent::WiredMode(true), false), None);
         assert_eq!(t.event(NetEvent::OpenAdd, false), None);
-        assert!(!t.dirty());
-        assert_eq!(t.event(NetEvent::Apply, false), None);
+        assert!(!t.band_dirty(NetBand::Wired));
+        assert_eq!(t.event(NetEvent::Apply(NetBand::Wired), false), None);
     }
 
     #[test]
@@ -1793,7 +2067,7 @@ mod tests {
         // Back to the last save that worked: on, with the old address.
         assert_eq!(t.public_ip(), &first);
         assert_eq!(t.public_ip_url_text(), "https://ip.example.net");
-        assert_eq!(t.error(), Some("disk full"));
+        assert_eq!(t.error(), Some((NetBand::Wired, "disk full")));
         // The next save that works clears the error it left.
         t.public_ip_saved(&first, Ok(()));
         assert_eq!(t.error(), None);
@@ -1858,8 +2132,10 @@ mod tests {
         );
         // While an Apply runs.
         let mut t = tab();
-        t.event(NetEvent::Forget("Home".into()), false);
-        assert!(matches!(t.event(NetEvent::Apply, false), Some(NetRequest::Apply(_))));
+        assert!(matches!(
+            t.event(NetEvent::Forget("Home".into()), false),
+            Some(NetRequest::Apply(_))
+        ));
         assert!(t.applying());
         assert!(matches!(
             t.event(NetEvent::PublicIp(true), false),
@@ -1867,7 +2143,7 @@ mod tests {
         ));
         // A failed save names itself where the Apply errors stand.
         t.public_ip_saved(&PublicIpPrefs::default(), Err("disk full".into()));
-        assert_eq!(t.error(), Some("disk full"));
+        assert_eq!(t.error(), Some((NetBand::Wired, "disk full")));
         // Back drops an address that was typed and not taken.
         let mut t = tab();
         t.event(
@@ -1898,8 +2174,10 @@ mod tests {
         );
         // While an Apply runs.
         let mut t = tab();
-        t.event(NetEvent::Forget("Home".into()), false);
-        assert!(matches!(t.event(NetEvent::Apply, false), Some(NetRequest::Apply(_))));
+        assert!(matches!(
+            t.event(NetEvent::Forget("Home".into()), false),
+            Some(NetRequest::Apply(_))
+        ));
         assert!(t.applying());
         assert_eq!(
             t.event(NetEvent::Time(TimeEvent::Region(1)), false),
@@ -1934,8 +2212,10 @@ mod tests {
         // While an Apply runs.
         let mut t = tab();
         load(&mut t);
-        t.event(NetEvent::Forget("Home".into()), false);
-        assert!(matches!(t.event(NetEvent::Apply, false), Some(NetRequest::Apply(_))));
+        assert!(matches!(
+            t.event(NetEvent::Forget("Home".into()), false),
+            Some(NetRequest::Apply(_))
+        ));
         assert!(t.applying());
         assert_eq!(t.event(NetEvent::Wireguard(WgEvent::Switch(true)), false), on());
     }

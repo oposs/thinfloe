@@ -126,6 +126,12 @@ impl Tracker {
         v.into_iter().map(|(_, f)| f).collect()
     }
 
+    /// The first committed window (lowest id) with `app_id`; never the
+    /// menu's grid.
+    pub fn find_app_id(&self, app_id: &str) -> Option<u64> {
+        self.all().into_iter().find(|(_, a, ..)| a == app_id).map(|(id, ..)| id)
+    }
+
     /// Every committed window but the menu, as (id, app_id, title, folded).
     pub fn all(&self) -> Vec<(u64, String, String, bool)> {
         let mut v: Vec<_> = self
@@ -297,6 +303,11 @@ impl Windows {
         lock(&self.tracker).all()
     }
 
+    /// The first listed window with `app_id` (`Tracker::find_app_id`).
+    pub fn find_app_id(&self, app_id: &str) -> Option<u64> {
+        lock(&self.tracker).find_app_id(app_id)
+    }
+
     /// Unfolds and activates a window. An unknown id (the window just
     /// closed) does nothing; `Err` when the request could not be sent.
     pub fn restore(&self, id: u64) -> Result<(), String> {
@@ -374,6 +385,29 @@ mod tests {
         assert!(!t.apply(Event::Done(1)));
         assert!(t.folded().is_empty());
         assert!(!t.stop());
+    }
+
+    #[test]
+    fn find_app_id_finds_a_listed_window() {
+        let mut t = Tracker::default();
+        fold(&mut t, 4, "four");
+        for e in [
+            Event::Title(2, "Settings".into()),
+            Event::AppId(2, "thinfloe-settings".into()),
+            Event::Done(2),
+            Event::AppId(1, "thinfloe-menu".into()),
+            Event::Done(1),
+            Event::AppId(7, "thinfloe-settings".into()),
+        ] {
+            t.apply(e);
+        }
+        assert_eq!(t.find_app_id("thinfloe-settings"), Some(2));
+        assert_eq!(t.find_app_id("app"), Some(4));
+        // The menu itself and a window not yet committed are not found.
+        assert_eq!(t.find_app_id("thinfloe-menu"), None);
+        assert_eq!(t.find_app_id("thinfloe-floestore"), None);
+        t.apply(Event::Closed(2));
+        assert_eq!(t.find_app_id("thinfloe-settings"), None);
     }
 
     #[test]

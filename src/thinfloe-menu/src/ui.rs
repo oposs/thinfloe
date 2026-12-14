@@ -8,11 +8,12 @@ use crate::floestore::AppsEvent;
 use crate::header::{Header, header_text, until_next_minute};
 use crate::icons::{self, IconJob, IconRoots};
 use crate::log::{Ansi, Kind, Line, Log, Run};
-use crate::menu::{Choice, Logout, Menu, Screen};
+use crate::menu::{Choice, Logout, Menu};
 use crate::screentab;
 use crate::settings::{self, RowButton, SettingsEvent, SettingsTab};
 use crate::tiles::{Action, Origin, Tile};
 use crate::upgrade::UpgradeEvent;
+use crate::winkind::WinKind;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align2, Color32, ColorImage, FontId, Rect, Sense, Stroke, StrokeKind, TextFormat, TextureHandle, Ui, UiBuilder,
@@ -587,262 +588,64 @@ fn pointing_hand(ctx: &egui::Context) {
     }
 }
 
-/// Draw one frame.
-pub fn show(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, now: Instant) -> Option<UiEvent> {
+/// Draw one frame of the window `kind`.
+pub fn show_window(
+    kind: WinKind,
+    ui: &mut Ui,
+    menu: &Menu,
+    icons: &[Option<Icon>],
+    chrome: &Chrome,
+    now: Instant,
+) -> Option<UiEvent> {
     pointing_hand(ui.ctx());
+    match kind {
+        WinKind::Grid => show_grid(ui, menu, icons, chrome, now),
+        WinKind::Settings => show_settings_window(ui, menu, icons, chrome, now),
+        WinKind::FloeStore => show_store_window(ui, menu, icons, chrome, now),
+        WinKind::Dialog => show_dialog_window(ui, menu, icons, chrome, now),
+    }
+}
+
+/// The grid window: header, tiles, status area, folded-window strip and log,
+/// and over them the retry question.
+pub fn show_grid(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, now: Instant) -> Option<UiEvent> {
     // The clock changes on the minute and at no other time.
     ui.ctx().request_repaint_after(until_next_minute(
         chrome.wall.unwrap_or_else(std::time::SystemTime::now),
     ));
-    let (verb, verbing) = ending_words(menu.ending);
-    // No background fill here: the canvas restores the page colour itself,
-    // and while the dialog is up it holds the frozen grid, which a fill
-    // would erase. Only the dialog is drawn then.
-    match &menu.logout {
-        Some(Logout::Confirm) => {
-            let mut chose = None;
-            let root_jobs = menu.root_jobs();
-            let work = RootWork::of(menu);
-            let title = if menu.jobs.is_empty() {
-                work.title()
-            } else {
-                "Programs are still running".to_string()
-            };
-            dialog(ui, &title, |ui, t| {
-                for job in &menu.jobs {
-                    ui.label(egui::RichText::new(&job.name).color(t.palette().foreground));
-                }
-                for job in &root_jobs {
-                    ui.label(egui::RichText::new(job).color(t.palette().foreground));
-                }
-                if !menu.jobs.is_empty() {
-                    ui.label(
-                        egui::RichText::new("They are stopped before the home directory is saved.")
-                            .color(t.palette().muted_foreground),
-                    );
-                }
-                if !root_jobs.is_empty() {
-                    let what = work.finished();
-                    ui.label(
-                        egui::RichText::new(format!("{what} before you {verb}.")).color(t.palette().muted_foreground),
-                    );
-                }
-                ui.add_space(brand::DIALOG_BUTTONS_GAP);
-                ui.horizontal(|ui| {
-                    if ui.add(Button::new("Stay")).clicked() {
-                        chose = Some(Choice::Stay);
-                    }
-                    let leave = if menu.jobs.is_empty() {
-                        format!("{} when done", capitalized(verb))
-                    } else {
-                        format!("Stop them and {verb}")
-                    };
-                    if ui.add(Button::new(leave).variant(ButtonVariant::Destructive)).clicked() {
-                        chose = Some(Choice::StopAndLeave);
-                    }
-                });
-            });
-            return chose.map(UiEvent::Chose);
-        }
-        Some(Logout::WaitAddons) => {
-            let mut chose = None;
-            let what = RootWork::of(menu).waits();
-            dialog(ui, &format!("Waiting for {what} before {verbing}"), |ui, t| {
-                for job in menu.root_jobs() {
-                    ui.label(egui::RichText::new(job).color(t.palette().muted_foreground));
-                }
-                // Stopping a fresh install after its first byte leaves a
-                // stick that does not start; before it, the stick is as it was.
-                if menu.ending != Action::Logout
-                    && menu.upgrade.fresh_touched()
-                    && let Some(drive) = menu.upgrade.job_drive()
-                {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "If you {verb} anyway, {drive} will not start until it is written again."
-                        ))
-                        .color(t.role(role::WARN)),
-                    );
-                }
-                ui.add_space(brand::DIALOG_BUTTONS_GAP);
-                ui.horizontal(|ui| {
-                    if ui.add(Button::new("Stay")).clicked() {
-                        chose = Some(Choice::Stay);
-                    }
-                    // Log out keeps the system running: a dpkg cut short
-                    // would stay half-installed, so it only waits.
-                    if menu.ending != Action::Logout
-                        && ui
-                            .add(
-                                Button::new(format!("{} anyway", capitalized(verb)))
-                                    .variant(ButtonVariant::Destructive),
-                            )
-                            .clicked()
-                    {
-                        chose = Some(Choice::LeaveAnyway);
-                    }
-                });
-            });
-            return chose.map(UiEvent::Chose);
-        }
-        Some(Logout::StoppingAddons { go_at }) => {
-            let title = RootWork::of(menu).stopping();
-            dialog(ui, &title, |ui, t| {
-                for job in menu.root_jobs() {
-                    ui.label(egui::RichText::new(job).color(t.palette().muted_foreground));
-                }
-            });
-            // Wake for the deadline; the jobs ending arrive as events.
-            ui.ctx()
-                .request_repaint_after(go_at.saturating_duration_since(now).min(Duration::from_secs(1)));
-            return None;
-        }
-        Some(Logout::Stopping { kill_at, killed }) => {
-            dialog(ui, "Stopping programs", |ui, t| {
-                for job in &menu.jobs {
-                    ui.label(egui::RichText::new(&job.name).color(t.palette().muted_foreground));
-                }
-            });
-            // Wake for the SIGKILL deadline without any input. After it,
-            // every remaining step arrives as a job event, which redraws;
-            // asking here would redraw at full speed until then.
-            if !killed {
-                ui.ctx()
-                    .request_repaint_after(kill_at.saturating_duration_since(now).min(Duration::from_secs(1)));
-            }
-            return None;
-        }
-        Some(Logout::WaitSave) => {
-            dialog(ui, &format!("Saving your home directory before {verbing}"), |ui, t| {
-                ui.label(
-                    egui::RichText::new("Waiting for the backup that is running.").color(t.palette().muted_foreground),
-                );
-            });
-            return None;
-        }
-        Some(Logout::Saving { since }) => {
-            dialog(ui, &format!("Saving your home directory before {verbing}"), |ui, t| {
-                ui.label(
-                    egui::RichText::new(elapsed(now.duration_since(*since)))
-                        .size(brand::TIMER_PT)
-                        .monospace()
-                        .color(t.palette().ring),
-                );
-                ui.label(
-                    egui::RichText::new("On a network-booted machine this can take a minute.")
-                        .color(t.palette().muted_foreground),
-                );
-            });
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
-            return None;
-        }
-        Some(Logout::Ejecting { since }) => {
-            dialog(ui, &format!("Writing to {} …", menu.flushing_names()), |ui, t| {
-                ui.label(
-                    egui::RichText::new(elapsed(now.duration_since(*since)))
-                        .size(brand::TIMER_PT)
-                        .monospace()
-                        .color(t.palette().ring),
-                );
-                ui.label(
-                    egui::RichText::new(format!("{} released before {verbing}.", menu.flushing_subject()))
-                        .color(t.palette().muted_foreground),
-                );
-            });
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
-            return None;
-        }
-        Some(Logout::EjectFailed { message }) => {
-            let mut chose = None;
-            dialog(ui, &format!("{} was not released", menu.flushing_noun()), |ui, t| {
-                ui.label(egui::RichText::new(message).color(t.role(role::WARN)));
-                ui.label(
-                    egui::RichText::new(format!("If you {verb} now, data not yet written to it can be lost."))
-                        .color(t.palette().muted_foreground),
-                );
-                ui.add_space(brand::DIALOG_BUTTONS_GAP);
-                ui.horizontal(|ui| {
-                    if ui.add(Button::new("Stay")).clicked() {
-                        chose = Some(Choice::EjectWait);
-                    }
-                    if ui
-                        .add(Button::new(format!("{} anyway", capitalized(verb))).variant(ButtonVariant::Destructive))
-                        .clicked()
-                    {
-                        chose = Some(Choice::EjectGoOn);
-                    }
-                });
-            });
-            return chose.map(UiEvent::Chose);
-        }
-        Some(Logout::Leaving { until }) => {
-            dialog(ui, "Home directory saved", |ui, t| {
-                ui.label(egui::RichText::new(format!("{}.", capitalized(verbing))).color(t.palette().muted_foreground));
-            });
-            ui.ctx().request_repaint_after(until.saturating_duration_since(now));
-            return None;
-        }
-        Some(Logout::Failed { message }) => {
-            let mut chose = None;
-            dialog(ui, "Your home directory was not saved", |ui, t| {
-                ui.label(egui::RichText::new(message).color(t.role(role::WARN)));
-                ui.label(
-                    egui::RichText::new(format!("If you {verb} now, the changes since the last save are lost."))
-                        .color(t.palette().muted_foreground),
-                );
-                ui.add_space(brand::DIALOG_BUTTONS_GAP);
-                ui.horizontal(|ui| {
-                    if ui.add(Button::new("Stay")).clicked() {
-                        chose = Some(Choice::Stay);
-                    }
-                    if ui
-                        .add(Button::new(format!("{} anyway", capitalized(verb))).variant(ButtonVariant::Destructive))
-                        .clicked()
-                    {
-                        chose = Some(Choice::LeaveAnyway);
-                    }
-                });
-            });
-            return chose.map(UiEvent::Chose);
-        }
-        None => {}
-    }
-    // The 15-second question comes before the retry question: it goes
-    // back on its own when nobody answers.
-    if crate::monitors_ui::dialog_open(&menu.monitors) {
-        return crate::monitors_ui::keep_dialog(ui, &menu.monitors, now)
-            .map(|e| UiEvent::Settings(SettingsEvent::Monitors(e)));
-    }
-    if let Some(r) = &menu.retry {
-        let mut chose = None;
-        let text = match &r.message {
-            Some(m) => format!("{} could not be installed: {m}", r.name),
-            None => format!("{} could not be installed.", r.name),
-        };
-        dialog(ui, "Add-on not installed", |ui, t| {
-            ui.label(egui::RichText::new(text).color(t.role(role::WARN)));
-            ui.label(egui::RichText::new("FloeStore shows it as well.").color(t.palette().muted_foreground));
-            ui.add_space(brand::DIALOG_BUTTONS_GAP);
-            ui.horizontal(|ui| {
-                if ui.add(Button::new("Retry")).clicked() {
-                    chose = Some(true);
-                }
-                if ui.add(Button::new("Later").variant(ButtonVariant::Secondary)).clicked() {
-                    chose = Some(false);
-                }
-            });
-        });
-        return chose.map(UiEvent::Retry);
-    }
-    if menu.eject.panel_open {
-        return crate::eject_ui::show(ui, menu).map(UiEvent::Eject);
-    }
-    show_screen(ui, menu, icons, chrome, now)
+    // The question is modal: the grid under it takes no clicks.
+    let event = ui
+        .add_enabled_ui(menu.retry.is_none(), |ui| draw_grid(ui, menu, icons, chrome, now))
+        .inner;
+    retry_dialog(ui, menu).or(event)
 }
 
-/// The screen without a dialog: the grid, Settings or Upgrade, with the
-/// header, the log and the strip. A dialog freezes this, dimmed, behind it.
-pub fn show_screen(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, now: Instant) -> Option<UiEvent> {
+/// The retry question of a failed add-on install, as a card.
+pub(crate) fn retry_dialog(ui: &Ui, menu: &Menu) -> Option<UiEvent> {
+    let r = menu.retry.as_ref()?;
+    let mut chose = None;
+    let text = match &r.message {
+        Some(m) => format!("{} could not be installed: {m}", r.name),
+        None => format!("{} could not be installed.", r.name),
+    };
+    dialog(ui, "Add-on not installed", |ui, t| {
+        ui.label(egui::RichText::new(text).color(t.role(role::WARN)));
+        ui.label(egui::RichText::new("FloeStore shows it as well.").color(t.palette().muted_foreground));
+        ui.add_space(brand::DIALOG_BUTTONS_GAP);
+        ui.horizontal(|ui| {
+            if ui.add(Button::new("Retry")).clicked() {
+                chose = Some(true);
+            }
+            if ui.add(Button::new("Later").variant(ButtonVariant::Secondary)).clicked() {
+                chose = Some(false);
+            }
+        });
+    });
+    chose.map(UiEvent::Retry)
+}
+
+/// The grid window without a question over it.
+fn draw_grid(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, now: Instant) -> Option<UiEvent> {
     let shown = menu.visible_tiles();
     let sources = menu.status_sources();
     let short = short_screen(ui.max_rect().height());
@@ -853,26 +656,13 @@ pub fn show_screen(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Ch
         menu.status.rows(&sources, short),
         menu.status.planned_rows(short),
     );
+    // The Settings window's Status preview takes its cell and mode from here.
+    menu.grid_preview.set(Some((l.tile, short)));
     show_header(ui, chrome, l.header);
     let unfold = l
         .strip
         .and_then(|r| show_strip(ui, menu, icons, r))
         .map(UiEvent::Unfold);
-    if menu.screen == Screen::Settings {
-        let preview = crate::statustab_ui::PreviewPlace {
-            cell: l.tile,
-            short,
-            covered: chrome.covered,
-        };
-        let event = show_settings(ui, menu, l.area, preview, now);
-        show_log(ui, &menu.log, l.log);
-        return event.map(UiEvent::Settings).or(unfold);
-    }
-    if menu.screen == Screen::FloeStore {
-        let event = crate::floestore_ui::show(ui, menu, icons, l.area);
-        show_log(ui, &menu.log, l.log);
-        return event.or(unfold);
-    }
     let mut clicked = None;
     let mut grid_ui = ui.new_child(UiBuilder::new().max_rect(l.tiles));
     solid_scroll(
@@ -939,6 +729,347 @@ pub fn show_screen(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Ch
     }
     show_log(ui, &menu.log, l.log);
     clicked.or(unfold)
+}
+
+/// The room of a panel window: the area for the panel and the log at the
+/// foot, which has the grid window's height rule.
+pub fn panel_layout(rect: Rect) -> (Rect, Rect) {
+    let log_min = LOG_MIN_ROWS as f32 * LOG_ROW + 2.0 * LOG_PAD;
+    let log_h = (rect.height() * LOG_SHARE).max(log_min);
+    let log = Rect::from_min_max(
+        pos2(rect.left() + GAP, (rect.bottom() - GAP - log_h).max(rect.top())),
+        pos2(rect.right() - GAP, rect.bottom() - GAP),
+    );
+    let area = Rect::from_min_max(rect.min, pos2(rect.right(), log.top()));
+    (area, log)
+}
+
+/// The page colour under a panel window.
+fn fill_page(ui: &Ui, rect: Rect) {
+    let t = Theme::current(ui.ctx());
+    ui.painter().rect_filled(rect, 0.0, t.palette().background);
+}
+
+/// The Settings window: the panel with the log at its foot, and over it the
+/// Screen tab's *Keep this arrangement?* question.
+pub fn show_settings_window(
+    ui: &mut Ui,
+    menu: &Menu,
+    _icons: &[Option<Icon>],
+    chrome: &Chrome,
+    now: Instant,
+) -> Option<UiEvent> {
+    let rect = ui.max_rect();
+    fill_page(ui, rect);
+    let asking = crate::monitors_ui::dialog_open(&menu.monitors);
+    // The question is modal: the panel under it takes no clicks.
+    let event = ui
+        .add_enabled_ui(!asking, |ui| draw_settings_window(ui, menu, chrome, now))
+        .inner;
+    if asking {
+        return crate::monitors_ui::keep_dialog(ui, &menu.monitors, now)
+            .map(|e| UiEvent::Settings(SettingsEvent::Monitors(e)));
+    }
+    event
+}
+
+/// The Status tab's preview shows the status area as the grid window lays
+/// it out, not as this window's size would: the grid's last draw left its
+/// cell and short flag in the menu (each window has a context of its own).
+/// Before the grid has drawn once, the
+/// layout of a grid window of this window's size stands in.
+fn preview_place(ui: &Ui, menu: &Menu, chrome: &Chrome) -> crate::statustab_ui::PreviewPlace {
+    let rect = ui.max_rect();
+    let (cell, short) = menu.grid_preview.get().unwrap_or_else(|| {
+        (
+            layout(rect, menu.visible_tiles().len(), 0, 0, 0).tile,
+            short_screen(rect.height()),
+        )
+    });
+    crate::statustab_ui::PreviewPlace {
+        cell,
+        short,
+        covered: chrome.covered,
+    }
+}
+
+/// The Settings window without a question over it.
+fn draw_settings_window(ui: &mut Ui, menu: &Menu, chrome: &Chrome, now: Instant) -> Option<UiEvent> {
+    let rect = ui.max_rect();
+    let (area, log) = panel_layout(rect);
+    let preview = preview_place(ui, menu, chrome);
+    let event = show_settings(ui, menu, area, preview, now);
+    show_log(ui, &menu.log, log);
+    event.map(UiEvent::Settings)
+}
+
+/// The FloeStore window: the panel with the log at its foot, and over them
+/// the retry question while it is up.
+pub fn show_store_window(
+    ui: &mut Ui,
+    menu: &Menu,
+    icons: &[Option<Icon>],
+    _chrome: &Chrome,
+    _now: Instant,
+) -> Option<UiEvent> {
+    let rect = ui.max_rect();
+    fill_page(ui, rect);
+    // The retry question is drawn here as well as on the grid, which this
+    // window covers. It is modal: the panel under it takes no clicks.
+    let event = ui
+        .add_enabled_ui(menu.retry.is_none(), |ui| draw_store_window(ui, menu, icons))
+        .inner;
+    retry_dialog(ui, menu).or(event)
+}
+
+/// The FloeStore window without the page fill.
+fn draw_store_window(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>]) -> Option<UiEvent> {
+    let (area, log) = panel_layout(ui.max_rect());
+    let event = crate::floestore_ui::show(ui, menu, icons, area);
+    show_log(ui, &menu.log, log);
+    event
+}
+
+/// The heading of the dialog window, which is also its title: the question
+/// of the end of the session, or the Eject panel's. `None` when no dialog
+/// is wanted.
+pub fn dialog_title(menu: &Menu) -> Option<String> {
+    let (_, verbing) = ending_words(menu.ending);
+    if let Some(logout) = &menu.logout {
+        return Some(match logout {
+            Logout::Confirm if menu.jobs.is_empty() => RootWork::of(menu).title(),
+            Logout::Confirm => "Programs are still running".to_string(),
+            Logout::WaitAddons => format!("Waiting for {} before {verbing}", RootWork::of(menu).waits()),
+            Logout::StoppingAddons { .. } => RootWork::of(menu).stopping(),
+            Logout::Stopping { .. } => "Stopping programs".to_string(),
+            Logout::WaitSave | Logout::Saving { .. } => format!("Saving your home directory before {verbing}"),
+            Logout::Ejecting { .. } => format!("Writing to {} …", menu.flushing_names()),
+            Logout::EjectFailed { .. } => format!("{} was not released", menu.flushing_noun()),
+            Logout::Leaving { .. } => "Home directory saved".to_string(),
+            Logout::Failed { .. } => "Your home directory was not saved".to_string(),
+        });
+    }
+    menu.eject.panel_open.then(|| crate::eject_ui::TITLE.to_string())
+}
+
+/// The dialog window: the end-of-session question or the Eject panel, as a
+/// card in the middle of the window. No fill: the window is as big as the
+/// card, and the canvas restores the page colour under it.
+pub fn show_dialog_window(
+    ui: &mut Ui,
+    menu: &Menu,
+    _icons: &[Option<Icon>],
+    _chrome: &Chrome,
+    now: Instant,
+) -> Option<UiEvent> {
+    let (verb, verbing) = ending_words(menu.ending);
+    let title = dialog_title(menu).unwrap_or_default();
+    match &menu.logout {
+        Some(Logout::Confirm) => {
+            let mut chose = None;
+            let root_jobs = menu.root_jobs();
+            let work = RootWork::of(menu);
+            dialog(ui, &title, |ui, t| {
+                for job in &menu.jobs {
+                    ui.label(egui::RichText::new(&job.name).color(t.palette().foreground));
+                }
+                for job in &root_jobs {
+                    ui.label(egui::RichText::new(job).color(t.palette().foreground));
+                }
+                if !menu.jobs.is_empty() {
+                    ui.label(
+                        egui::RichText::new("They are stopped before the home directory is saved.")
+                            .color(t.palette().muted_foreground),
+                    );
+                }
+                if !root_jobs.is_empty() {
+                    let what = work.finished();
+                    ui.label(
+                        egui::RichText::new(format!("{what} before you {verb}.")).color(t.palette().muted_foreground),
+                    );
+                }
+                ui.add_space(brand::DIALOG_BUTTONS_GAP);
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new("Stay")).clicked() {
+                        chose = Some(Choice::Stay);
+                    }
+                    let leave = if menu.jobs.is_empty() {
+                        format!("{} when done", capitalized(verb))
+                    } else {
+                        format!("Stop them and {verb}")
+                    };
+                    if ui.add(Button::new(leave).variant(ButtonVariant::Destructive)).clicked() {
+                        chose = Some(Choice::StopAndLeave);
+                    }
+                });
+            });
+            return chose.map(UiEvent::Chose);
+        }
+        Some(Logout::WaitAddons) => {
+            let mut chose = None;
+            dialog(ui, &title, |ui, t| {
+                for job in menu.root_jobs() {
+                    ui.label(egui::RichText::new(job).color(t.palette().muted_foreground));
+                }
+                // Stopping a fresh install after its first byte leaves a
+                // stick that does not start; before it, the stick is as it was.
+                if menu.ending != Action::Logout
+                    && menu.upgrade.fresh_touched()
+                    && let Some(drive) = menu.upgrade.job_drive()
+                {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "If you {verb} anyway, {drive} will not start until it is written again."
+                        ))
+                        .color(t.role(role::WARN)),
+                    );
+                }
+                ui.add_space(brand::DIALOG_BUTTONS_GAP);
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new("Stay")).clicked() {
+                        chose = Some(Choice::Stay);
+                    }
+                    // Log out keeps the system running: a dpkg cut short
+                    // would stay half-installed, so it only waits.
+                    if menu.ending != Action::Logout
+                        && ui
+                            .add(
+                                Button::new(format!("{} anyway", capitalized(verb)))
+                                    .variant(ButtonVariant::Destructive),
+                            )
+                            .clicked()
+                    {
+                        chose = Some(Choice::LeaveAnyway);
+                    }
+                });
+            });
+            return chose.map(UiEvent::Chose);
+        }
+        Some(Logout::StoppingAddons { go_at }) => {
+            dialog(ui, &title, |ui, t| {
+                for job in menu.root_jobs() {
+                    ui.label(egui::RichText::new(job).color(t.palette().muted_foreground));
+                }
+            });
+            // Wake for the deadline; the jobs ending arrive as events.
+            ui.ctx()
+                .request_repaint_after(go_at.saturating_duration_since(now).min(Duration::from_secs(1)));
+            return None;
+        }
+        Some(Logout::Stopping { kill_at, killed }) => {
+            dialog(ui, &title, |ui, t| {
+                for job in &menu.jobs {
+                    ui.label(egui::RichText::new(&job.name).color(t.palette().muted_foreground));
+                }
+            });
+            // Wake for the SIGKILL deadline without any input. After it,
+            // every remaining step arrives as a job event, which redraws;
+            // asking here would redraw at full speed until then.
+            if !killed {
+                ui.ctx()
+                    .request_repaint_after(kill_at.saturating_duration_since(now).min(Duration::from_secs(1)));
+            }
+            return None;
+        }
+        Some(Logout::WaitSave) => {
+            dialog(ui, &title, |ui, t| {
+                ui.label(
+                    egui::RichText::new("Waiting for the backup that is running.").color(t.palette().muted_foreground),
+                );
+            });
+            return None;
+        }
+        Some(Logout::Saving { since }) => {
+            dialog(ui, &title, |ui, t| {
+                ui.label(
+                    egui::RichText::new(elapsed(now.duration_since(*since)))
+                        .size(brand::TIMER_PT)
+                        .monospace()
+                        .color(t.palette().ring),
+                );
+                ui.label(
+                    egui::RichText::new("On a network-booted machine this can take a minute.")
+                        .color(t.palette().muted_foreground),
+                );
+            });
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            return None;
+        }
+        Some(Logout::Ejecting { since }) => {
+            dialog(ui, &title, |ui, t| {
+                ui.label(
+                    egui::RichText::new(elapsed(now.duration_since(*since)))
+                        .size(brand::TIMER_PT)
+                        .monospace()
+                        .color(t.palette().ring),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{} released before {verbing}.", menu.flushing_subject()))
+                        .color(t.palette().muted_foreground),
+                );
+            });
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            return None;
+        }
+        Some(Logout::EjectFailed { message }) => {
+            let mut chose = None;
+            dialog(ui, &title, |ui, t| {
+                ui.label(egui::RichText::new(message).color(t.role(role::WARN)));
+                ui.label(
+                    egui::RichText::new(format!("If you {verb} now, data not yet written to it can be lost."))
+                        .color(t.palette().muted_foreground),
+                );
+                ui.add_space(brand::DIALOG_BUTTONS_GAP);
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new("Stay")).clicked() {
+                        chose = Some(Choice::EjectWait);
+                    }
+                    if ui
+                        .add(Button::new(format!("{} anyway", capitalized(verb))).variant(ButtonVariant::Destructive))
+                        .clicked()
+                    {
+                        chose = Some(Choice::EjectGoOn);
+                    }
+                });
+            });
+            return chose.map(UiEvent::Chose);
+        }
+        Some(Logout::Leaving { until }) => {
+            dialog(ui, &title, |ui, t| {
+                ui.label(egui::RichText::new(format!("{}.", capitalized(verbing))).color(t.palette().muted_foreground));
+            });
+            ui.ctx().request_repaint_after(until.saturating_duration_since(now));
+            return None;
+        }
+        Some(Logout::Failed { message }) => {
+            let mut chose = None;
+            dialog(ui, &title, |ui, t| {
+                ui.label(egui::RichText::new(message).color(t.role(role::WARN)));
+                ui.label(
+                    egui::RichText::new(format!("If you {verb} now, the changes since the last save are lost."))
+                        .color(t.palette().muted_foreground),
+                );
+                ui.add_space(brand::DIALOG_BUTTONS_GAP);
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new("Stay")).clicked() {
+                        chose = Some(Choice::Stay);
+                    }
+                    if ui
+                        .add(Button::new(format!("{} anyway", capitalized(verb))).variant(ButtonVariant::Destructive))
+                        .clicked()
+                    {
+                        chose = Some(Choice::LeaveAnyway);
+                    }
+                });
+            });
+            return chose.map(UiEvent::Chose);
+        }
+        None => {}
+    }
+    if menu.eject.panel_open {
+        return crate::eject_ui::show(ui, menu).map(UiEvent::Eject);
+    }
+    None
 }
 
 /// Where the status elements go: the top-left cell, the cell size, and
@@ -1994,13 +2125,10 @@ pub(crate) fn page_with_footer<F, P>(
     (f, out.inner)
 }
 
-/// A centred card over the frozen grid.
+/// A centred card over the window it stands in.
 pub(crate) fn dialog(ui: &Ui, title: &str, body: impl FnOnce(&mut Ui, &Theme)) {
-    dialog_w(ui, title, DIALOG_W, body);
+    dialog_w(ui, title, brand::DIALOG_W, body);
 }
-
-/// The width of a dialog's content (points).
-const DIALOG_W: f32 = 460.0;
 
 /// `dialog` with its content `width` wide.
 pub(crate) fn dialog_w(ui: &Ui, title: &str, width: f32, body: impl FnOnce(&mut Ui, &Theme)) {
@@ -2610,6 +2738,186 @@ mod tests {
         Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))
     }
 
+    /// The window a test of `menu`'s state looks at: the window of the
+    /// question that is up, each in the window it belongs to (the end of the
+    /// session and Eject in the dialog, *Keep this arrangement?* in
+    /// Settings, the retry question on the grid), else the panel that is
+    /// open, else the grid.
+    fn implied_kind(menu: &Menu) -> WinKind {
+        if menu.windows_wanted().dialog {
+            WinKind::Dialog
+        } else if crate::monitors_ui::dialog_open(&menu.monitors) {
+            WinKind::Settings
+        } else if menu.retry.is_some() {
+            WinKind::Grid
+        } else if menu.settings_open {
+            WinKind::Settings
+        } else if menu.store_open {
+            WinKind::FloeStore
+        } else {
+            WinKind::Grid
+        }
+    }
+
+    /// One frame of the window the state of `menu` implies.
+    fn show(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, now: Instant) -> Option<UiEvent> {
+        show_window(implied_kind(menu), ui, menu, icons, chrome, now)
+    }
+
+    /// The shapes of the window `kind` of `menu` on a `w` x `h` screen.
+    fn window_shapes(menu: &Menu, kind: WinKind, w: f32, h: f32) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        crate::brand::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(screen(w, h)),
+            ..Default::default()
+        };
+        let icons: Vec<Option<Icon>> = menu.tiles.iter().map(|_| None).collect();
+        let mut shapes = vec![];
+        for _ in 0..3 {
+            let mut o = ctx.run_ui(input.clone(), |ui| {
+                show_window(kind, ui, menu, &icons, &Chrome::default(), Instant::now());
+            });
+            o.textures_delta.clear();
+            shapes = o.shapes;
+        }
+        shapes
+    }
+
+    /// Every text of `shapes` lies inside the `w` x `h` window.
+    fn assert_texts_inside(shapes: &[egui::epaint::ClippedShape], w: f32, h: f32, what: &str) {
+        let window = screen(w, h).expand(0.5);
+        for (text, rect) in text_rects(shapes) {
+            assert!(
+                window.contains_rect(rect),
+                "{what}: {text:?} at {rect:?} outside {w} x {h}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_fits_the_smallest_panel() {
+        let (w, h) = (brand::PANEL_MIN_W, brand::PANEL_MIN_H);
+        for tab in crate::settings::SettingsTab::ALL {
+            let mut menu = open_settings();
+            menu.settings_tab = tab;
+            let shapes = window_shapes(&menu, WinKind::Settings, w, h);
+            assert_texts_inside(&shapes, w, h, tab.label());
+            let texts = all_texts(&shapes);
+            for t in crate::settings::SettingsTab::ALL {
+                assert!(
+                    texts.iter().any(|x| x == t.label()),
+                    "{} tab label missing on {}",
+                    t.label(),
+                    tab.label()
+                );
+            }
+            assert!(texts.iter().any(|x| x == "Back"), "no Back on {}", tab.label());
+        }
+    }
+
+    #[test]
+    fn floestore_fits_the_smallest_panel() {
+        let (w, h) = (brand::PANEL_MIN_W, brand::PANEL_MIN_H);
+        for tab in crate::floestore::StoreTab::ALL {
+            let mut menu = open_apps();
+            menu.store_tab = tab;
+            let shapes = window_shapes(&menu, WinKind::FloeStore, w, h);
+            assert_texts_inside(&shapes, w, h, tab.label());
+            let texts = all_texts(&shapes);
+            for t in crate::floestore::StoreTab::ALL {
+                assert!(
+                    texts.iter().any(|x| x == t.label()),
+                    "{} tab label missing on {}",
+                    t.label(),
+                    tab.label()
+                );
+            }
+            assert!(texts.iter().any(|x| x == "Back"), "no Back on {}", tab.label());
+        }
+    }
+
+    #[test]
+    fn the_grid_draws_no_settings_and_no_dialog() {
+        let mut menu = open_settings();
+        menu.logout = Some(Logout::Confirm);
+        let texts = all_texts(&window_shapes(&menu, WinKind::Grid, 1280.0, 720.0));
+        assert!(texts.iter().any(|t| t == "Settings"), "the Settings tile: {texts:?}");
+        for gone in ["Back", "Stay", "Network"] {
+            assert!(!texts.iter().any(|t| t == gone), "{gone} in {texts:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_window_has_its_log_and_no_header() {
+        let mut menu = open_settings();
+        menu.log.push(crate::log::Line {
+            time: "12:34:56".into(),
+            source: Some("Tool".into()),
+            runs: vec![crate::log::Run::plain("a line for the log")],
+            kind: crate::log::Kind::Output,
+        });
+        let texts = all_texts(&window_shapes(&menu, WinKind::Settings, 1280.0, 720.0));
+        assert!(texts.iter().any(|t| t.contains("a line for the log")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == BYLINE), "the header is drawn: {texts:?}");
+        let grid = all_texts(&window_shapes(&menu, WinKind::Grid, 1280.0, 720.0));
+        assert!(grid.iter().any(|t| t == BYLINE), "{grid:?}");
+    }
+
+    #[test]
+    fn the_dialog_window_names_its_dialog() {
+        let mut menu = open_settings();
+        assert_eq!(dialog_title(&menu), None);
+        menu.logout = Some(Logout::Confirm);
+        let title = dialog_title(&menu).expect("a title");
+        assert_eq!(title, "Work is still running");
+        let texts = all_texts(&window_shapes(&menu, WinKind::Dialog, brand::DIALOG_W + 48.0, 400.0));
+        assert!(texts.contains(&title), "{texts:?}");
+    }
+
+    #[test]
+    fn the_preview_takes_its_cell_from_the_grid_not_the_panel() {
+        let menu = open_settings();
+        // Every window has a context of its own.
+        let run = |w: f32, h: f32, f: &mut dyn FnMut(&mut Ui)| {
+            let ctx = egui::Context::default();
+            crate::brand::apply(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(screen(w, h)),
+                ..Default::default()
+            };
+            let mut o = ctx.run_ui(input, |ui| f(ui));
+            o.textures_delta.clear();
+        };
+        let place = |ui: &mut Ui| preview_place(ui, &menu, &Chrome::default());
+        let mut fallback = None;
+        run(900.0, 1000.0, &mut |ui| fallback = Some(place(ui)));
+        let icons: Vec<Option<Icon>> = menu.tiles.iter().map(|_| None).collect();
+        let (gw, gh) = (1280.0, 560.0);
+        run(gw, gh, &mut |ui| {
+            show_window(WinKind::Grid, ui, &menu, &icons, &Chrome::default(), Instant::now());
+        });
+        let mut got = None;
+        run(900.0, 1000.0, &mut |ui| got = Some(place(ui)));
+        let (got, fallback) = (got.unwrap(), fallback.unwrap());
+        let want = layout(screen(gw, gh), menu.visible_tiles().len(), 0, 0, 0);
+        assert_eq!(got.cell, want.tile);
+        assert_eq!(got.short, short_screen(gh));
+        assert!(
+            got.cell != fallback.cell || got.short != fallback.short,
+            "the panel's own size would give the same: {got:?}"
+        );
+    }
+
+    #[test]
+    fn the_panel_layout_puts_the_log_at_the_foot() {
+        let (area, log) = panel_layout(screen(900.0, 700.0));
+        assert_eq!(area.top(), 0.0);
+        assert_eq!(area.bottom(), log.top());
+        assert!(log.height() >= LOG_MIN_ROWS as f32 * LOG_ROW);
+        assert!(log.bottom() <= 700.0);
+    }
+
     #[test]
     fn the_header_has_32_points_margin_and_the_byline() {
         let menu = Menu::new(
@@ -2900,6 +3208,8 @@ mod tests {
     fn the_apps_tab_draws_a_row_per_addon() {
         let mut menu = Menu::new(addon_grid(), false);
         menu.open_packages(Instant::now());
+        // The retry question would be a window of its own; hold it back.
+        menu.hold_retry(true);
         menu.set_addons(vec![failed()]);
         let texts = texts_of(&menu, &[None, None]);
         for want in [
@@ -2932,6 +3242,64 @@ mod tests {
         ] {
             assert!(texts.iter().any(|t| t == want), "{want} not in {texts:?}");
         }
+    }
+
+    /// The add-on grid with FloeStore open on its Apps tab and the retry
+    /// question of a failed install up.
+    fn retry_over_the_store() -> Menu {
+        let mut menu = Menu::new(addon_grid(), false);
+        menu.open_packages(Instant::now());
+        menu.set_addons(vec![failed()]);
+        assert!(menu.store_open && menu.retry.is_some());
+        menu
+    }
+
+    #[test]
+    fn the_retry_question_shows_in_the_floestore_window_too() {
+        let menu = retry_over_the_store();
+        for kind in [WinKind::Grid, WinKind::FloeStore] {
+            let texts: Vec<String> = text_rects(&window_shapes(&menu, kind, 1280.0, 720.0))
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            for want in ["ThinLinc could not be installed: HTTP 404", "Retry", "Later"] {
+                assert!(texts.iter().any(|t| t == want), "{kind:?}: {want} not in {texts:?}");
+            }
+        }
+        // Settings never shows it.
+        let mut settings = Menu::new(addon_grid(), false);
+        let tile = settings.tiles.iter().position(|t| t.name == "Settings").unwrap();
+        settings.activate(tile, Instant::now());
+        settings.set_addons(vec![failed()]);
+        assert!(settings.retry.is_some());
+        let texts = text_rects(&window_shapes(&settings, WinKind::Settings, 1280.0, 720.0));
+        assert!(!texts.iter().any(|(t, _)| t == "Later"), "{texts:?}");
+    }
+
+    #[test]
+    fn the_retry_question_is_answered_in_the_floestore_window() {
+        let menu = retry_over_the_store();
+        for (label, retry) in [("Later", false), ("Retry", true)] {
+            let (events, drawn) = click_labels_in(&menu, WinKind::FloeStore, &[label], (1280.0, 720.0));
+            assert_eq!(drawn, [true], "{label}");
+            assert_eq!(events, [Some(UiEvent::Retry(retry))], "{label}");
+        }
+    }
+
+    #[test]
+    fn the_settings_window_takes_clicks_while_the_retry_question_is_up() {
+        let mut menu = Menu::new(addon_grid(), false);
+        let tile = menu.tiles.iter().position(|t| t.name == "Settings").unwrap();
+        menu.activate(tile, Instant::now());
+        menu.set_addons(vec![failed()]);
+        assert!(menu.retry.is_some());
+        let (events, _) = click_labels_in(&menu, WinKind::Settings, &["Screen"], (1280.0, 720.0));
+        assert_eq!(
+            events,
+            [Some(UiEvent::Settings(SettingsEvent::Tab(
+                crate::settings::SettingsTab::Screen
+            )))]
+        );
     }
 
     #[test]
@@ -4343,7 +4711,7 @@ mod tests {
         };
         let icons: Vec<Option<Icon>> = menu.tiles.iter().map(|_| None).collect();
         let mut shapes = vec![];
-        for _ in 0..2 {
+        for _ in 0..3 {
             let mut o = ctx.run_ui(input.clone(), |ui| {
                 show(ui, menu, &icons, &Chrome::default(), Instant::now());
             });
@@ -4365,7 +4733,7 @@ mod tests {
     fn open_apps() -> Menu {
         let (mut menu, _) = four_addons();
         menu.open_packages(Instant::now());
-        assert_eq!(menu.screen, Screen::FloeStore);
+        assert!(menu.store_open);
         menu
     }
 
@@ -4590,7 +4958,8 @@ mod tests {
             t0,
         );
         m.set_clock(fixed_wall(), jiff::tz::TimeZone::UTC);
-        m.screen = Screen::Settings;
+        m.settings_open = true;
+        m.store_open = false;
         m.settings_tab = crate::settings::SettingsTab::Status;
         m
     }
@@ -4886,7 +5255,8 @@ mod tests {
         let mut layout = crate::status::layout::parse(text.as_bytes(), &crate::status::offered);
         crate::status::layout::complete(&mut layout, &crate::status::descriptors());
         menu.set_status_layout(layout);
-        menu.screen = Screen::Settings;
+        menu.settings_open = true;
+        menu.store_open = false;
         menu.settings_tab = crate::settings::SettingsTab::Status;
         let sources = menu.status_sources();
         let placed: Vec<&str> = menu
@@ -4916,7 +5286,8 @@ mod tests {
         crate::status::layout::complete(&mut layout, &crate::status::descriptors());
         menu.set_status_layout(layout);
         menu.set_network(crate::status::network::sample(120));
-        menu.screen = Screen::Settings;
+        menu.settings_open = true;
+        menu.store_open = false;
         menu.settings_tab = crate::settings::SettingsTab::Status;
         let sources = menu.status_sources();
         let notes = crate::statustab::rows(&menu.status, &sources, true)
@@ -5065,7 +5436,8 @@ mod tests {
             let log = layout(screen(w, h), 0, 0, 0, 0).log;
             let below = Rect::from_min_max(pos2(0.0, heading.bottom()), pos2(w, log.top()));
             let got = relative_cards(&preview, below);
-            menu.screen = Screen::Grid;
+            menu.settings_open = false;
+            menu.store_open = false;
             let main = settings_shapes(&menu, w, h);
             let short = short_screen(h);
             let sources = menu.status_sources();
@@ -5585,6 +5957,16 @@ mod tests {
 
     /// `click_labels` on a screen of `size` points.
     fn click_labels_at(menu: &Menu, labels: &[&str], size: (f32, f32)) -> (Vec<Option<UiEvent>>, Vec<bool>) {
+        click_labels_in(menu, implied_kind(menu), labels, size)
+    }
+
+    /// `click_labels_at` in the window `kind`.
+    fn click_labels_in(
+        menu: &Menu,
+        kind: WinKind,
+        labels: &[&str],
+        size: (f32, f32),
+    ) -> (Vec<Option<UiEvent>>, Vec<bool>) {
         let ctx = egui::Context::default();
         crate::brand::apply(&ctx);
         let frame = |events: Vec<egui::Event>| {
@@ -5596,7 +5978,7 @@ mod tests {
             };
             let mut ev = None;
             let mut out = ctx.run_ui(input, |ui| {
-                ev = show(ui, menu, &[None], &Chrome::default(), Instant::now());
+                ev = show_window(kind, ui, menu, &[None], &Chrome::default(), Instant::now());
             });
             out.textures_delta.clear();
             (text_rects(&out.shapes), ev)
@@ -5840,7 +6222,7 @@ mod tests {
         net.status_done(Ok(lines.to_vec()), details);
         // The band closes the tab: a screen tall enough to show it whole.
         let tall = |menu: &Menu| -> Vec<String> {
-            text_rects(&settings_shapes(menu, 1920.0, 2400.0))
+            text_rects(&settings_shapes(menu, 1920.0, 3200.0))
                 .into_iter()
                 .map(|(t, _)| t)
                 .collect()
@@ -6025,7 +6407,7 @@ mod tests {
         let net = net_tab(false, (FileState::Menu, vec![], true), (FileState::Menu, Wired::dhcp()));
         let mut menu = network_settings(net);
         menu.network.event(NetEvent::DnsText("8.8.8.8".into()), false);
-        assert!(menu.network.dirty());
+        assert!(menu.network.band_dirty(crate::network::NetBand::Dns));
         assert!(has(&net_texts(&menu), "8.8.8.8"));
         // A kept (hand-written) wired setting: its servers, greyed, and why.
         let hand = Wired::Dhcp {
@@ -6245,7 +6627,7 @@ mod tests {
             net
         };
         let net = tab(vec![]);
-        assert!(net.dirty());
+        assert!(net.band_dirty(crate::network::NetBand::Dns));
         let texts = net_texts(&network_settings(net));
         assert!(has(&texts, OUT), "{texts:?}");
         let texts = net_texts(&network_settings(tab(fixed_wired().dns().to_vec())));
@@ -6254,8 +6636,8 @@ mod tests {
 
     /// On 1080p the bands of a full Network tab outgrow the panel: a
     /// kept hand-written WiFi setting beside a fixed address, both take-over buttons and
-    /// the DNS section. Every control scrolls into reach above the pinned
-    /// Apply, and a click there lands.
+    /// the DNS section. Every control scrolls into reach above the foot of
+    /// the screen, and a click there lands.
     #[test]
     fn every_network_control_scrolls_into_reach() {
         use crate::netfiles::FileState;
@@ -6310,8 +6692,7 @@ mod tests {
         // Before any scrolling something is out of reach: the tab does not
         // fit, so the scrolling below is what the test checks.
         let in_reach = |texts: &[(String, Rect)], want: &str| {
-            let apply = find(texts, "Apply").expect("Apply");
-            find(texts, want).is_some_and(|r| r.top() > top && r.bottom() < apply.top())
+            find(texts, want).is_some_and(|r| r.top() > top && r.bottom() < 1080.0)
         };
         assert!(
             !wanted.iter().all(|w| in_reach(&texts, w)),
@@ -6320,11 +6701,10 @@ mod tests {
         let mut seen = [false; 9];
         let mut clicked = None;
         for _ in 0..80 {
-            let apply = find(&texts, "Apply").expect("Apply");
             for (i, want) in wanted.iter().enumerate() {
                 if let Some(r) = find(&texts, want)
                     && r.top() > top
-                    && r.bottom() < apply.top()
+                    && r.bottom() < 1080.0
                 {
                     seen[i] = true;
                     if *want == "Let the menu manage it" && clicked.is_none() {
@@ -6383,16 +6763,31 @@ mod tests {
         assert_eq!(events, [ev(NetEvent::Forget("Home".into()))]);
         let (events, _) = net_clicks(&network_settings(two_networks()), &["Add network"]);
         assert_eq!(events, [ev(NetEvent::OpenAdd)]);
-        // Nothing changed: Apply does nothing.
+        // Nothing changed: no Apply does anything.
         let (events, _) = net_clicks(&network_settings(two_networks()), &["Apply"]);
         assert_eq!(events, [None]);
+        // Typed DNS servers: the DNS band's Apply (the last one drawn; the
+        // Wired band's is off).
+        let dhcp_dns = || {
+            let mut net = net_tab(
+                false,
+                (
+                    crate::netfiles::FileState::Menu,
+                    vec![saved_net("Home", Some("secret123"), false)],
+                    true,
+                ),
+                (crate::netfiles::FileState::Menu, crate::netfiles::Wired::dhcp()),
+            );
+            net.event(NetEvent::DnsText("8.8.8.8".into()), false);
+            network_settings(net)
+        };
+        let (events, _) = net_clicks(&dhcp_dns(), &["Apply"]);
+        assert_eq!(events, [ev(NetEvent::Apply(crate::network::NetBand::Dns))]);
+        // On a 720p screen the bands scroll; the band's Apply scrolls with it.
         let mut net = two_networks();
-        net.event(NetEvent::Forget("Lab".into()), false);
-        let menu = network_settings(net);
-        let (events, _) = net_clicks(&menu, &["Apply"]);
-        assert_eq!(events, [ev(NetEvent::Apply)]);
-        // On a 720p screen the bands scroll; Apply stays in view.
-        assert_eq!(click_labels(&menu, &["Apply"]).0, [ev(NetEvent::Apply)]);
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
+        let (texts, _) = net_frames(&network_settings(net), vec![]);
+        assert_eq!(texts.iter().filter(|(t, _)| t == "Apply").count(), 2);
         // No adapter: Add network is greyed and says why.
         let mut net = crate::network::NetTab::new(false);
         net.loaded(
@@ -6431,20 +6826,152 @@ mod tests {
         assert!(has(&dialog, "weak · -75 dBm"), "{dialog:?}");
     }
 
-    /// Apply sits below the bands, as the Upgrade screen's footer, and is
-    /// pinned to the panel's foot only when the bands scroll.
-    #[test]
-    fn apply_follows_the_bands_on_a_tall_screen() {
-        let shapes = settings_shapes(&network_settings(two_networks()), 1920.0, 2400.0);
-        // "Connections now" is the last band.
-        let band = card_of(&shapes, "Connections now");
-        let apply = text_rects(&shapes)
+    /// The drawn "Apply" texts of the tab on a screen where nothing scrolls.
+    fn apply_rects(menu: &Menu) -> (Vec<Rect>, Vec<egui::epaint::ClippedShape>) {
+        let shapes = settings_shapes(menu, 1920.0, 3200.0);
+        let applies = text_rects(&shapes)
             .into_iter()
-            .rfind(|(t, _)| t == "Apply")
-            .expect("Apply drawn")
+            .filter(|(t, _)| t == "Apply")
+            .map(|(_, r)| r)
+            .collect();
+        (applies, shapes)
+    }
+
+    /// A fixed address and typed DNS servers each have an Apply in their
+    /// band; nothing sits below the last band and the WiFi band has none.
+    #[test]
+    fn each_network_band_has_its_own_apply() {
+        use crate::network::NetEvent;
+        let mut net = two_networks();
+        net.event(
+            NetEvent::WiredText {
+                address: "10.1.1.5/24".into(),
+                gateway: "10.1.1.1".into(),
+            },
+            false,
+        );
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
+        let (applies, shapes) = apply_rects(&network_settings(net));
+        let inside = |title: &str| {
+            let card = card_of(&shapes, title);
+            applies.iter().filter(|r| card.contains_rect(**r)).count()
+        };
+        assert_eq!(inside("Wired"), 1, "{applies:?}");
+        assert_eq!(inside("DNS"), 1, "{applies:?}");
+        assert_eq!(inside("WiFi networks"), 0, "{applies:?}");
+        assert_eq!(applies.len(), 2, "no pinned Apply below the bands: {applies:?}");
+        // DHCP: no address to apply.
+        let net = net_tab(
+            false,
+            (crate::netfiles::FileState::Menu, vec![], true),
+            (crate::netfiles::FileState::Menu, crate::netfiles::Wired::dhcp()),
+        );
+        let (applies, shapes) = apply_rects(&network_settings(net));
+        let wired = card_of(&shapes, "Wired");
+        assert!(applies.iter().all(|r| !wired.contains_rect(*r)), "{applies:?}");
+    }
+
+    #[test]
+    fn the_wifi_band_has_no_apply_unless_the_adapter_changed() {
+        let dhcp = || {
+            net_tab(
+                false,
+                (
+                    crate::netfiles::FileState::Menu,
+                    vec![saved_net("Home", None, false)],
+                    true,
+                ),
+                (crate::netfiles::FileState::Menu, crate::netfiles::Wired::dhcp()),
+            )
+        };
+        let count_in_wifi = |net: crate::network::NetTab| {
+            let (applies, shapes) = apply_rects(&network_settings(net));
+            let card = card_of(&shapes, "WiFi networks");
+            applies.iter().filter(|r| card.contains_rect(**r)).count()
+        };
+        assert_eq!(count_in_wifi(dhcp()), 0);
+        let mut net = dhcp();
+        net.loaded(
+            crate::netfiles::WifiFile {
+                state: crate::netfiles::FileState::Menu,
+                device: Some("wlp9".into()),
+                networks: vec![saved_net("Home", None, false)],
+                dns: Vec::new(),
+                manageable: true,
+                error: None,
+            },
+            crate::netfiles::WiredFile {
+                state: crate::netfiles::FileState::Menu,
+                wired: crate::netfiles::Wired::dhcp(),
+                manageable: true,
+                error: None,
+            },
+            vec!["wlp1".into()],
+        );
+        assert_eq!(count_in_wifi(net), 1);
+    }
+
+    /// Forget and the add dialog's Add act at once: the click starts the
+    /// write, no Apply follows.
+    #[test]
+    fn forget_and_add_start_the_write_without_apply() {
+        use crate::menu::{Effect, Job};
+        let mut menu = network_settings(two_networks());
+        let (texts, _) = net_frames(&menu, vec![]);
+        let forget = texts.iter().find(|(t, _)| t == "Forget").unwrap().1.center();
+        let effects = net_frames_live(&mut menu, vec![vec![], vec![], vec![], click_at(forget)]);
+        assert!(
+            matches!(effects[3], Some(Effect::Start(Job::NetApply { .. }))),
+            "{effects:?}"
+        );
+        assert!(menu.network.applying());
+        // The dialog: a typed name and password, then Add.
+        let mut net = two_networks();
+        net.event(crate::network::NetEvent::OpenAdd, false);
+        net.event(
+            crate::network::NetEvent::AddText {
+                ssid: "Office".into(),
+                password: "longenough".into(),
+                hidden: true,
+            },
+            false,
+        );
+        let mut menu = network_settings(net);
+        let (texts, _) = net_frames(&menu, vec![]);
+        let add = texts
+            .iter()
+            .rfind(|(t, _)| t == "Add")
+            .expect("the Add button")
+            .1
+            .center();
+        let effects = net_frames_live(&mut menu, vec![vec![], vec![], vec![], click_at(add)]);
+        assert!(
+            matches!(effects[3], Some(Effect::Start(Job::NetApply { .. }))),
+            "{effects:?}"
+        );
+        assert!(menu.network.add_view().is_none());
+    }
+
+    /// A failed change shows its reason under its own band's Apply.
+    #[test]
+    fn a_band_error_shows_under_its_band() {
+        use crate::network::NetEvent;
+        let mut net = two_networks();
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
+        assert!(
+            net.event(NetEvent::Apply(crate::network::NetBand::Dns), false)
+                .is_some()
+        );
+        net.apply_done(Err(crate::jobs::ApplyFailed::new("no link".into())));
+        assert_eq!(net.error().map(|(b, _)| b), Some(crate::network::NetBand::Dns));
+        let shapes = settings_shapes(&network_settings(net), 1920.0, 3200.0);
+        let err = text_rects(&shapes)
+            .into_iter()
+            .find(|(t, _)| t == "no link")
+            .expect("the error is drawn")
             .1;
-        let gap = apply.top() - band.bottom();
-        assert!(gap > 0.0 && gap < 3.0 * GAP, "Apply {apply:?}, band {band:?}");
+        assert!(card_of(&shapes, "DNS").contains_rect(err));
+        assert!(!card_of(&shapes, "Wired").contains_rect(err));
     }
 
     /// Ruling 21: one reason per cause on an unsupported row.
@@ -6651,8 +7178,8 @@ mod tests {
     fn the_apply_confirmation_names_the_remote_session() {
         use crate::network::NetEvent;
         let mut net = two_networks();
-        net.event(NetEvent::Forget("Lab".into()), false);
-        net.event(NetEvent::Apply, true);
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
+        net.event(NetEvent::Apply(crate::network::NetBand::Dns), true);
         assert!(net.confirm_open());
         let menu = network_settings(net);
         let texts = net_texts(&menu);
@@ -6687,7 +7214,8 @@ mod tests {
                 ev = show(ui, menu, &[None], &Chrome::default(), Instant::now());
             });
             o.textures_delta.clear();
-            if texts.is_empty() {
+            // The third frame: a dialog's area is hidden on its first.
+            if i == 2 {
                 texts = text_rects(&o.shapes);
             }
             events.push(ev);
@@ -6732,8 +7260,11 @@ mod tests {
         use crate::network::NetEvent;
         let typed = "https://ip.example.net";
         let mut net = two_networks();
-        net.event(NetEvent::Forget("Lab".into()), false);
-        assert!(net.event(NetEvent::Apply, false).is_some());
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
+        assert!(
+            net.event(NetEvent::Apply(crate::network::NetBand::Dns), false)
+                .is_some()
+        );
         net.apply_done(Err(crate::jobs::ApplyFailed::new("no link".into())));
         net.event(
             NetEvent::PublicIpUrl {
@@ -6745,7 +7276,7 @@ mod tests {
         let mut menu = network_settings(net);
         let (texts, _) = net_frames(&menu, vec![]);
         assert!(texts.iter().any(|(t, _)| t == "no link"), "{texts:?}");
-        let at = |name: &str| texts.iter().find(|(t, _)| t == name).unwrap().1.center();
+        let at = |name: &str| texts.iter().rfind(|(t, _)| t == name).unwrap().1.center();
         let (field, apply) = (at(typed), at("Apply"));
         let effects = net_frames_live(
             &mut menu,
@@ -6777,7 +7308,7 @@ mod tests {
         use crate::network::NetEvent;
         let typed = "https://ip.example.net";
         let mut net = two_networks();
-        net.event(NetEvent::Forget("Lab".into()), false);
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
         net.event(
             NetEvent::PublicIpUrl {
                 text: typed.into(),
@@ -6787,13 +7318,15 @@ mod tests {
         );
         let menu = network_settings(net);
         let (texts, _) = net_frames(&menu, vec![]);
-        let at = |name: &str| texts.iter().find(|(t, _)| t == name).unwrap().1.center();
+        let at = |name: &str| texts.iter().rfind(|(t, _)| t == name).unwrap().1.center();
         let (field, apply, tab) = (at(typed), at("Apply"), at("Screen"));
         let (_, events) = net_frames(&menu, vec![click_at(field), click_at(apply), click_at(tab)]);
         assert_eq!(
             events[1..],
             [
-                Some(UiEvent::Settings(SettingsEvent::Network(NetEvent::Apply))),
+                Some(UiEvent::Settings(SettingsEvent::Network(NetEvent::Apply(
+                    crate::network::NetBand::Dns
+                )))),
                 Some(UiEvent::Settings(SettingsEvent::TabAfterUrl(
                     SettingsTab::Screen,
                     NetEvent::PublicIpUrl {
@@ -6821,7 +7354,7 @@ mod tests {
     fn apply_and_the_lookup_address_commit_of_one_frame_both_arrive() {
         use crate::network::NetEvent;
         let mut net = two_networks();
-        net.event(NetEvent::Forget("Lab".into()), false);
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
         let typed = "https://ip.example.net";
         net.event(
             NetEvent::PublicIpUrl {
@@ -6832,7 +7365,7 @@ mod tests {
         );
         let menu = network_settings(net);
         let (texts, _) = net_frames(&menu, vec![]);
-        let at = |name: &str| texts.iter().find(|(t, _)| t == name).unwrap().1.center();
+        let at = |name: &str| texts.iter().rfind(|(t, _)| t == name).unwrap().1.center();
         let (field, apply) = (at(typed), at("Apply"));
         let (_, events) = net_frames(&menu, vec![click_at(field), click_at(apply), vec![], vec![]]);
         let ev = |e| Some(UiEvent::Settings(SettingsEvent::Network(e)));
@@ -6840,7 +7373,7 @@ mod tests {
             events,
             [
                 None,
-                ev(NetEvent::Apply),
+                ev(NetEvent::Apply(crate::network::NetBand::Dns)),
                 ev(NetEvent::PublicIpUrl {
                     text: typed.into(),
                     commit: true,
@@ -7177,8 +7710,8 @@ mod tests {
         let menu = network_settings(add_dialog_open());
         assert_eq!(upgrade_frame(&menu, 1920.0, 1080.0, escape()).1, ev(NetEvent::CloseAdd));
         let mut net = two_networks();
-        net.event(NetEvent::Forget("Lab".into()), false);
-        net.event(NetEvent::Apply, true);
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
+        net.event(NetEvent::Apply(crate::network::NetBand::Dns), true);
         let menu = network_settings(net);
         assert_eq!(
             upgrade_frame(&menu, 1920.0, 1080.0, escape()).1,
@@ -7503,7 +8036,7 @@ mod tests {
         menu.set_installed(None);
         let tile = menu.tiles.iter().position(|t| t.action == Action::Upgrade).unwrap();
         menu.activate(tile, now);
-        assert_eq!(menu.screen, Screen::FloeStore);
+        assert!(menu.store_open);
         menu.finished(
             JobResult::Release {
                 custom: false,
@@ -8053,7 +8586,7 @@ mod tests {
     fn the_dialog_names_the_write_and_warns_on_fresh() {
         let mut menu = writing_at(1_000_000_000, Some(3_100_000_000));
         // Restart from the Upgrade screen: the dialog draws over it.
-        assert_eq!(menu.screen, Screen::FloeStore);
+        assert!(menu.store_open);
         menu.ending = Action::Reboot;
         menu.logout = Some(Logout::Confirm);
         let shapes = upgrade_shapes(&menu, 1280.0, 720.0);
@@ -8211,10 +8744,11 @@ mod tests {
                 }
             }
         }
-        // 1706 x 960: the page scrolls and its bar shows; the buttons stay
+        // 1706 x 800 (a window without the header, so shorter than the
+        // old screen): the page scrolls and its bar shows; the buttons stay
         // in view (the_main_buttons_stay_visible_above_the_log).
         let w = 3840.0 / 2.25;
-        let shapes = upgrade_shapes(&erase_chosen(), w, 2160.0 / 2.25);
+        let shapes = upgrade_shapes(&erase_chosen(), w, 800.0);
         assert_eq!(scroll_bar_fills(&shapes, w).len(), 2, "no scroll bar on {w} wide");
     }
 
@@ -8527,31 +9061,19 @@ mod tests {
             covered: false,
             wall: None,
         };
-        // As the app: a dialog stands on the screen under it, frozen and
-        // dimmed.
-        let passes: &[bool] = if menu.dialog() { &[false, true] } else { &[true] };
-        let mut frame = 0;
-        for &with_dialog in passes {
-            if with_dialog && passes.len() > 1 {
-                canvas.freeze_dimmed(crate::app::DIM_KEEP);
-            }
-            for _ in 0..12 {
-                let mut input = input.clone();
-                input.time = Some(frame as f64 * 0.1);
-                frame += 1;
-                let mut out = ctx.run_ui(input, |ui| {
-                    if with_dialog {
-                        show(ui, menu, &icons, &chrome, Instant::now());
-                    } else {
-                        show_screen(ui, menu, &icons, &chrome, Instant::now());
-                    }
-                });
-                textures.apply_set(&out.textures_delta);
-                out.textures_delta.clear();
-                let prims = ctx.tessellate(out.shapes, s);
-                canvas.restore_background(canvas.bounds());
-                canvas.draw(&prims, &textures, s, canvas.bounds());
-            }
+        // The window the state implies, at the size of the screen (a dialog
+        // stands in its middle).
+        for frame in 0..12 {
+            let mut input = input.clone();
+            input.time = Some(frame as f64 * 0.1);
+            let mut out = ctx.run_ui(input, |ui| {
+                show(ui, menu, &icons, &chrome, Instant::now());
+            });
+            textures.apply_set(&out.textures_delta);
+            out.textures_delta.clear();
+            let prims = ctx.tessellate(out.shapes, s);
+            canvas.restore_background(canvas.bounds());
+            canvas.draw(&prims, &textures, s, canvas.bounds());
         }
         let mut ppm = format!("P6\n{} {}\n255\n", px.0, px.1).into_bytes();
         for px in &canvas.pixels {
@@ -8773,7 +9295,6 @@ mod tests {
             // The Apply confirmation (remote session).
             m.network = two_networks();
             m.network.event(NetEvent::Forget("Lab".into()), true);
-            m.network.event(NetEvent::Apply, true);
             shot(&m, "settings-network-confirm-1080.ppm", one, 1.0);
             // The add dialog with a hidden network typed.
             m.network = add_dialog_open();
@@ -8789,7 +9310,6 @@ mod tests {
             // An Apply that failed.
             m.network = two_networks();
             m.network.event(NetEvent::Forget("Lab".into()), false);
-            m.network.event(NetEvent::Apply, false);
             m.network.apply_started(7);
             m.network.apply_done(Err(crate::jobs::ApplyFailed {
                 reason: "netplan apply failed: Invalid YAML in /etc/netplan/90-thinfloe.yaml".into(),
@@ -9728,7 +10248,10 @@ mod tests {
     #[test]
     fn the_keep_dialog_counts_down_and_answers() {
         let menu = monitor_settings(asking());
-        assert!(menu.dialog(), "the question freezes and dims the screen behind it");
+        assert!(
+            menu.dialog(),
+            "the question is a dialog: tiles take no click while it is up"
+        );
         let texts = mon_texts(&menu);
         for want in ["Keep this arrangement?", "Going back in 15 seconds.", "Keep", "Go back"] {
             assert!(has(&texts, want), "{want} not in {texts:?}");

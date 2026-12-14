@@ -178,6 +178,14 @@ pub const INFO_INDENT: f32 = 12.0;
 pub const INFO_COL_GAP: f32 = 16.0;
 pub const INFO_TWO_COLUMNS_W: f32 = 720.0;
 
+/// The width of a dialog card's content (points).
+pub const DIALOG_W: f32 = 460.0;
+
+/// The smallest size (points) at which the Settings and FloeStore windows
+/// draw every control.
+pub const PANEL_MIN_W: f32 = 520.0;
+pub const PANEL_MIN_H: f32 = 680.0;
+
 /// The space above a dialog's row of buttons (points).
 pub const DIALOG_BUTTONS_GAP: f32 = 8.0;
 

@@ -93,3 +93,4 @@ pub mod upgrade_ui;
 pub mod wgband;
 pub mod wgconf;
 pub mod windows;
+pub mod winkind;
