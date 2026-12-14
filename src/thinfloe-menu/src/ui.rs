@@ -6025,7 +6025,7 @@ mod tests {
         let net = net_tab(false, (FileState::Menu, vec![], true), (FileState::Menu, Wired::dhcp()));
         let mut menu = network_settings(net);
         menu.network.event(NetEvent::DnsText("8.8.8.8".into()), false);
-        assert!(menu.network.dirty());
+        assert!(menu.network.band_dirty(crate::network::NetBand::Dns));
         assert!(has(&net_texts(&menu), "8.8.8.8"));
         // A kept (hand-written) wired setting: its servers, greyed, and why.
         let hand = Wired::Dhcp {
@@ -6245,7 +6245,7 @@ mod tests {
             net
         };
         let net = tab(vec![]);
-        assert!(net.dirty());
+        assert!(net.band_dirty(crate::network::NetBand::Dns));
         let texts = net_texts(&network_settings(net));
         assert!(has(&texts, OUT), "{texts:?}");
         let texts = net_texts(&network_settings(tab(fixed_wired().dns().to_vec())));
@@ -6387,12 +6387,15 @@ mod tests {
         let (events, _) = net_clicks(&network_settings(two_networks()), &["Apply"]);
         assert_eq!(events, [None]);
         let mut net = two_networks();
-        net.event(NetEvent::Forget("Lab".into()), false);
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
         let menu = network_settings(net);
         let (events, _) = net_clicks(&menu, &["Apply"]);
-        assert_eq!(events, [ev(NetEvent::Apply)]);
+        assert_eq!(events, [ev(NetEvent::Apply(crate::network::NetBand::Dns))]);
         // On a 720p screen the bands scroll; Apply stays in view.
-        assert_eq!(click_labels(&menu, &["Apply"]).0, [ev(NetEvent::Apply)]);
+        assert_eq!(
+            click_labels(&menu, &["Apply"]).0,
+            [ev(NetEvent::Apply(crate::network::NetBand::Dns))]
+        );
         // No adapter: Add network is greyed and says why.
         let mut net = crate::network::NetTab::new(false);
         net.loaded(
@@ -6651,8 +6654,8 @@ mod tests {
     fn the_apply_confirmation_names_the_remote_session() {
         use crate::network::NetEvent;
         let mut net = two_networks();
-        net.event(NetEvent::Forget("Lab".into()), false);
-        net.event(NetEvent::Apply, true);
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
+        net.event(NetEvent::Apply(crate::network::NetBand::Dns), true);
         assert!(net.confirm_open());
         let menu = network_settings(net);
         let texts = net_texts(&menu);
@@ -6732,8 +6735,11 @@ mod tests {
         use crate::network::NetEvent;
         let typed = "https://ip.example.net";
         let mut net = two_networks();
-        net.event(NetEvent::Forget("Lab".into()), false);
-        assert!(net.event(NetEvent::Apply, false).is_some());
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
+        assert!(
+            net.event(NetEvent::Apply(crate::network::NetBand::Dns), false)
+                .is_some()
+        );
         net.apply_done(Err(crate::jobs::ApplyFailed::new("no link".into())));
         net.event(
             NetEvent::PublicIpUrl {
@@ -6777,7 +6783,7 @@ mod tests {
         use crate::network::NetEvent;
         let typed = "https://ip.example.net";
         let mut net = two_networks();
-        net.event(NetEvent::Forget("Lab".into()), false);
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
         net.event(
             NetEvent::PublicIpUrl {
                 text: typed.into(),
@@ -6793,7 +6799,9 @@ mod tests {
         assert_eq!(
             events[1..],
             [
-                Some(UiEvent::Settings(SettingsEvent::Network(NetEvent::Apply))),
+                Some(UiEvent::Settings(SettingsEvent::Network(NetEvent::Apply(
+                    crate::network::NetBand::Dns
+                )))),
                 Some(UiEvent::Settings(SettingsEvent::TabAfterUrl(
                     SettingsTab::Screen,
                     NetEvent::PublicIpUrl {
@@ -6821,7 +6829,7 @@ mod tests {
     fn apply_and_the_lookup_address_commit_of_one_frame_both_arrive() {
         use crate::network::NetEvent;
         let mut net = two_networks();
-        net.event(NetEvent::Forget("Lab".into()), false);
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
         let typed = "https://ip.example.net";
         net.event(
             NetEvent::PublicIpUrl {
@@ -6840,7 +6848,7 @@ mod tests {
             events,
             [
                 None,
-                ev(NetEvent::Apply),
+                ev(NetEvent::Apply(crate::network::NetBand::Dns)),
                 ev(NetEvent::PublicIpUrl {
                     text: typed.into(),
                     commit: true,
@@ -7177,8 +7185,8 @@ mod tests {
         let menu = network_settings(add_dialog_open());
         assert_eq!(upgrade_frame(&menu, 1920.0, 1080.0, escape()).1, ev(NetEvent::CloseAdd));
         let mut net = two_networks();
-        net.event(NetEvent::Forget("Lab".into()), false);
-        net.event(NetEvent::Apply, true);
+        net.event(NetEvent::DnsText("8.8.8.8".into()), false);
+        net.event(NetEvent::Apply(crate::network::NetBand::Dns), true);
         let menu = network_settings(net);
         assert_eq!(
             upgrade_frame(&menu, 1920.0, 1080.0, escape()).1,
@@ -8773,7 +8781,6 @@ mod tests {
             // The Apply confirmation (remote session).
             m.network = two_networks();
             m.network.event(NetEvent::Forget("Lab".into()), true);
-            m.network.event(NetEvent::Apply, true);
             shot(&m, "settings-network-confirm-1080.ppm", one, 1.0);
             // The add dialog with a hidden network typed.
             m.network = add_dialog_open();
@@ -8789,7 +8796,6 @@ mod tests {
             // An Apply that failed.
             m.network = two_networks();
             m.network.event(NetEvent::Forget("Lab".into()), false);
-            m.network.event(NetEvent::Apply, false);
             m.network.apply_started(7);
             m.network.apply_done(Err(crate::jobs::ApplyFailed {
                 reason: "netplan apply failed: Invalid YAML in /etc/netplan/90-thinfloe.yaml".into(),

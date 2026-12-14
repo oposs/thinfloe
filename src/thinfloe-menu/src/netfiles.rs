@@ -1939,7 +1939,17 @@ exit 0
             let wired = parse_wired(render_wired(SHIPPED_WIRED, &fixed()).unwrap().as_deref());
             let mut tab = crate::network::NetTab::new(false);
             tab.loaded(w, wired, vec!["wlp58s0".to_string()]);
-            assert!(!tab.wifi_dns_out_of_step() && !tab.dirty(), "{t}");
+            assert!(
+                !tab.wifi_dns_out_of_step()
+                    && ![
+                        crate::network::NetBand::Wired,
+                        crate::network::NetBand::Dns,
+                        crate::network::NetBand::Wifi
+                    ]
+                    .into_iter()
+                    .any(|b| tab.band_dirty(b)),
+                "{t}"
+            );
         }
         let bare = "network:\n  version: 2\n  renderer: networkd\n";
         let w = parse_wifi(Some(bare));
@@ -2140,7 +2150,7 @@ exit 0
     /// menu file counts as by hand for WiFi.
     #[test]
     fn parse_wired_keeps_at_most_three_dns_servers() {
-        use crate::network::{NetEvent, NetRequest};
+        use crate::network::{NetBand, NetEvent, NetRequest};
         let servers = |n: u8| (1..=n).map(|i| Ipv4Addr::new(10, 0, 0, i)).collect::<Vec<_>>();
         let static_with = |n: u8| Wired::Static {
             address: Ipv4Addr::new(192, 168, 1, 10),
@@ -2172,7 +2182,17 @@ exit 0
                 &[],
             )));
             tab.loaded(wifi, f, vec!["wlp58s0".to_string()]);
-            assert!(!tab.wifi_dns_out_of_step() && !tab.dirty(), "{t}");
+            assert!(
+                !tab.wifi_dns_out_of_step()
+                    && ![
+                        crate::network::NetBand::Wired,
+                        crate::network::NetBand::Dns,
+                        crate::network::NetBand::Wifi
+                    ]
+                    .into_iter()
+                    .any(|b| tab.band_dirty(b)),
+                "{t}"
+            );
             assert_eq!(tab.event(NetEvent::WiredMode(true), false), None);
             assert_eq!(
                 tab.event(
@@ -2184,13 +2204,19 @@ exit 0
                 ),
                 None
             );
-            assert_eq!(tab.event(NetEvent::Apply, false), None);
-            assert_eq!(tab.error(), Some("DNS servers: up to three IPv4 addresses"));
+            assert_eq!(tab.event(NetEvent::Apply(NetBand::Wired), false), None);
+            assert_eq!(
+                tab.error(),
+                Some((NetBand::Wired, "DNS servers: up to three IPv4 addresses"))
+            );
             assert_eq!(
                 tab.event(NetEvent::DnsText("10.0.0.1, 10.0.0.2, 10.0.0.3".into()), false),
                 None
             );
-            assert!(matches!(tab.event(NetEvent::Apply, false), Some(NetRequest::Apply(_))));
+            assert!(matches!(
+                tab.event(NetEvent::Apply(NetBand::Dns), false),
+                Some(NetRequest::Apply(_))
+            ));
 
             // The same text kept is not offered for take-over.
             let cfg = kept(None, Some(without_menu_header(&t)));

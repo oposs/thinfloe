@@ -2780,7 +2780,7 @@ mod tests {
             m.finished(JobResult::PublicIpSaved(Err("disk full".into())), now),
             Some(Effect::Start(Job::Save))
         );
-        assert_eq!(m.network.error(), Some("disk full"));
+        assert_eq!(m.network.error(), Some((crate::network::NetBand::Wired, "disk full")));
     }
 
     #[test]
@@ -4008,9 +4008,8 @@ mod tests {
 
     /// Forget the saved network and Apply.
     fn net_apply(m: &mut Menu) {
-        assert_eq!(net(m, NetEvent::Forget("Home".into())), None);
         assert_eq!(
-            net(m, NetEvent::Apply),
+            net(m, NetEvent::Forget("Home".into())),
             Some(Effect::Start(Job::NetApply {
                 change: netfiles::Change {
                     wifi: Some(Vec::new()),
@@ -4159,12 +4158,11 @@ mod tests {
     fn back_drops_the_draft_with_a_line() {
         let mut m = net_menu(false);
         net(&mut m, NetEvent::WiredMode(true));
-        net(&mut m, NetEvent::Forget("Home".into()));
         // Another tab keeps the draft.
         m.settings(SettingsEvent::Tab(SettingsTab::Screen));
-        assert!(m.network.dirty());
+        assert!(m.network.band_dirty(crate::network::NetBand::Wired));
         m.settings(SettingsEvent::Back);
-        assert!(!m.network.dirty());
+        assert!(!m.network.band_dirty(crate::network::NetBand::Wired));
         assert_eq!(log(&m), [warn(DROPPED)]);
         // Nothing to drop: no line.
         m.screen = Screen::Settings;
@@ -4177,11 +4175,11 @@ mod tests {
         let mut m = net_menu(false);
         m.screen = Screen::Grid;
         assert_eq!(net(&mut m, NetEvent::Forget("Home".into())), None);
-        assert!(!m.network.dirty());
+        assert!(!m.network.applying());
         m.screen = Screen::Settings;
         m.logout = Some(Logout::Confirm);
         assert_eq!(net(&mut m, NetEvent::Forget("Home".into())), None);
-        assert!(!m.network.dirty());
+        assert!(!m.network.applying());
     }
 
     #[test]
@@ -4191,8 +4189,7 @@ mod tests {
         m.screen = Screen::Grid;
         started(&mut m, 0, now);
         m.screen = Screen::Settings;
-        net(&mut m, NetEvent::Forget("Home".into()));
-        assert_eq!(net(&mut m, NetEvent::Apply), None);
+        assert_eq!(net(&mut m, NetEvent::Forget("Home".into())), None);
         assert!(m.network.confirm_open());
         assert!(matches!(
             net(&mut m, NetEvent::ConfirmApply),
@@ -4203,9 +4200,8 @@ mod tests {
         m.screen = Screen::Grid;
         started(&mut m, 1, now);
         m.screen = Screen::Settings;
-        net(&mut m, NetEvent::Forget("Home".into()));
         assert!(matches!(
-            net(&mut m, NetEvent::Apply),
+            net(&mut m, NetEvent::Forget("Home".into())),
             Some(Effect::Start(Job::NetApply { .. }))
         ));
     }
@@ -4585,7 +4581,7 @@ mod tests {
             None
         );
         assert!(!m.save.running);
-        assert_eq!(m.network.error(), Some("no link"));
+        assert_eq!(m.network.error(), Some((crate::network::NetBand::Wifi, "no link")));
         assert_eq!(log(&m), [warn("Network settings not applied: no link")]);
         // An answer nobody asked for is dropped.
         assert_eq!(m.finished(JobResult::NetApplied(Ok(())), now), None);
@@ -4652,11 +4648,14 @@ mod tests {
         m.screen = Screen::Settings;
         m.finished(net_loaded(), Instant::now());
         net(&mut m, NetEvent::WiredMode(true));
-        assert!(!m.network.dirty(), "netboot is the default");
+        assert!(
+            !m.network.band_dirty(crate::network::NetBand::Wired),
+            "netboot is the default"
+        );
         m.set_usb_boot(true);
         m.finished(net_loaded(), Instant::now());
         net(&mut m, NetEvent::WiredMode(true));
-        assert!(m.network.dirty());
+        assert!(m.network.band_dirty(crate::network::NetBand::Wired));
     }
 
     // The Upgrade screen and its write job.

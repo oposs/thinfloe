@@ -11,7 +11,7 @@ use crate::brand::{self, role};
 use crate::infopanel;
 use crate::netfiles::FileState;
 use crate::nettab;
-use crate::network::{AddView, NetEvent, NetTab};
+use crate::network::{AddView, NetBand, NetEvent, NetTab};
 use crate::publicip;
 use crate::share_state::{self, ShareEvent};
 use crate::timeband::TimeEvent;
@@ -60,13 +60,17 @@ pub fn network_tab(ui: &mut Ui, net: &NetTab, probe: Option<&crate::probe::Snaps
         GAP,
         |ui| {
             let label = if net.applying() { "Applying…" } else { "Apply" };
+            // The band whose Apply this stands in for until the bands carry their own.
+            let band = [NetBand::Wired, NetBand::Dns, NetBand::Wifi]
+                .into_iter()
+                .find(|b| net.band_dirty(*b));
             let clicked = ui
-                .add_enabled(net.dirty() && !net.applying(), Button::new(label))
+                .add_enabled(band.is_some() && !net.applying(), Button::new(label))
                 .clicked();
-            if let Some(e) = net.error() {
+            if let Some((_, e)) = net.error() {
                 warn(ui, &t, e);
             }
-            clicked.then_some(NetEvent::Apply)
+            band.filter(|_| clicked).map(NetEvent::Apply)
         },
         |ui| {
             let mut event = None;
