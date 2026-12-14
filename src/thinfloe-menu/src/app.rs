@@ -1214,12 +1214,35 @@ fn takes_input(kind: WinKind, wanted: Wanted, refuses: bool) -> bool {
 }
 
 /// Put `new` in the place of the grid's entry of `wins` and return the
-/// old entry; every other entry stays as and where it is. Without a grid
-/// `new` comes back as the error.
-fn replace_grid<W>(wins: &mut [W], kind: impl Fn(&W) -> WinKind, new: W) -> Result<W, W> {
+/// old entry, after `carry` has handed what outlives the window (the
+/// rasteriser's textures) from the old entry to the new one. Every other
+/// entry stays as and where it is. Without a grid `new` comes back as
+/// the error and `carry` is not called.
+fn replace_grid<W>(
+    wins: &mut [W],
+    kind: impl Fn(&W) -> WinKind,
+    mut new: W,
+    carry: impl FnOnce(&mut W, &mut W),
+) -> Result<W, W> {
     match wins.iter().position(|w| kind(w) == WinKind::Grid) {
-        Some(i) => Ok(std::mem::replace(&mut wins[i], new)),
+        Some(i) => {
+            carry(&mut wins[i], &mut new);
+            Ok(std::mem::replace(&mut wins[i], new))
+        }
         None => Err(new),
+    }
+}
+
+/// What the title bar's close button of a window of `kind` asks: Back for
+/// a panel. Nothing for the grid and the dialog (its buttons decide), and
+/// nothing for Settings while *Keep this arrangement?* is up: the question
+/// lives only in that window and blocks every tile, so closing it would
+/// leave nothing to answer until the countdown runs out.
+fn close_event(kind: WinKind, question_up: bool) -> Option<ui::UiEvent> {
+    match kind {
+        WinKind::Settings if !question_up => Some(ui::UiEvent::Settings(SettingsEvent::Back)),
+        WinKind::FloeStore => Some(ui::UiEvent::Store(StoreEvent::Back)),
+        WinKind::Settings | WinKind::Grid | WinKind::Dialog => None,
     }
 }
 
@@ -2155,7 +2178,7 @@ impl App {
             return;
         };
         let ctx = self.wins[gi].ctx.clone();
-        let mut win = match self.create_win(WinKind::Grid, event_loop, Some(ctx)) {
+        let win = match self.create_win(WinKind::Grid, event_loop, Some(ctx)) {
             Ok(win) => win,
             Err(e) => {
                 eprintln!("thinfloe-menu[grid]: the window stays where it is: {e}");
@@ -2163,10 +2186,10 @@ impl App {
             }
         };
         // egui sends each texture once: the new window keeps the context
-        // and takes over the rasteriser's copies.
-        win.textures = std::mem::take(&mut self.wins[gi].textures);
-        // The old window goes here, after the new one exists.
-        if let Ok(old) = replace_grid(&mut self.wins, |w| w.kind, win) {
+        // and takes over the rasteriser's copies. The old window goes here,
+        // after the new one exists.
+        let carry = |old: &mut Win, new: &mut Win| new.textures = std::mem::take(&mut old.textures);
+        if let Ok(old) = replace_grid(&mut self.wins, |w| w.kind, win, carry) {
             drop(old);
         }
         if self.cfg.debug {
@@ -2390,12 +2413,7 @@ impl ApplicationHandler<Wake> for App {
             // thinfloe-session reads as logout. The dialog's buttons decide
             // for it.
             WindowEvent::CloseRequested => {
-                let back = match kind {
-                    WinKind::Settings => Some(ui::UiEvent::Settings(SettingsEvent::Back)),
-                    WinKind::FloeStore => Some(ui::UiEvent::Store(StoreEvent::Back)),
-                    WinKind::Grid | WinKind::Dialog => None,
-                };
-                if let Some(back) = back {
+                if let Some(back) = close_event(kind, self.cfg.menu.monitors.question_up()) {
                     let effect = self.handle(Some(back), Instant::now());
                     self.apply(effect, event_loop);
                     self.redraw_all();
@@ -2567,31 +2585,56 @@ mod tests {
         assert_eq!(first_size((1024, 768), 1.0, Some((1600, 1000))), (1024, 768));
     }
 
+    /// A window entry for the replace test: its kind, an id standing for
+    /// the winit window, and the textures the rasteriser holds.
+    type Entry = (WinKind, u32, Vec<u32>);
+
+    fn carry(old: &mut Entry, new: &mut Entry) {
+        new.2 = std::mem::take(&mut old.2);
+    }
+
     #[test]
     fn replacing_the_grid_keeps_the_panels() {
-        let mut menu = screen_menu();
-        menu.settings_open = true;
-        menu.settings_tab = SettingsTab::Screen;
-        let mut wins = vec![(WinKind::Grid, 1), (WinKind::Settings, 2), (WinKind::Dialog, 3)];
-        let old = replace_grid(&mut wins, |w| w.0, (WinKind::Grid, 9));
-        assert_eq!(old, Ok((WinKind::Grid, 1)));
+        let mut wins: Vec<Entry> = vec![
+            (WinKind::Grid, 1, vec![10, 11]),
+            (WinKind::Settings, 2, vec![20]),
+            (WinKind::Dialog, 3, vec![30]),
+        ];
+        let old = replace_grid(&mut wins, |w| w.0, (WinKind::Grid, 9, vec![]), carry);
+        // The old grid comes back to be dropped, its textures handed over.
+        assert_eq!(old, Ok((WinKind::Grid, 1, vec![])));
+        // The new grid has its place and the old one's textures; the panels
+        // and the dialog are untouched, in their order.
         assert_eq!(
             wins,
-            vec![(WinKind::Grid, 9), (WinKind::Settings, 2), (WinKind::Dialog, 3)]
+            vec![
+                (WinKind::Grid, 9, vec![10, 11]),
+                (WinKind::Settings, 2, vec![20]),
+                (WinKind::Dialog, 3, vec![30]),
+            ]
         );
-        // The menu is not asked: Settings stays open on its tab, and the
-        // plan neither opens nor closes it.
-        assert!(menu.settings_open);
-        assert_eq!(menu.settings_tab, SettingsTab::Screen);
-        let kinds: Vec<WinKind> = wins.iter().map(|w| w.0).filter(|&k| k != WinKind::Dialog).collect();
-        assert_eq!(window_plan(menu.windows_wanted(), &kinds), (vec![], vec![]));
-        // Without a grid nothing is replaced.
-        let mut panels = vec![(WinKind::Settings, 2)];
+        // Without a grid nothing is replaced and nothing is carried.
+        let mut panels: Vec<Entry> = vec![(WinKind::Settings, 2, vec![20])];
         assert_eq!(
-            replace_grid(&mut panels, |w| w.0, (WinKind::Grid, 9)),
-            Err((WinKind::Grid, 9))
+            replace_grid(&mut panels, |w| w.0, (WinKind::Grid, 9, vec![]), carry),
+            Err((WinKind::Grid, 9, vec![]))
         );
-        assert_eq!(panels, vec![(WinKind::Settings, 2)]);
+        assert_eq!(panels, vec![(WinKind::Settings, 2, vec![20])]);
+    }
+
+    #[test]
+    fn closing_settings_during_the_keep_question_is_ignored() {
+        let back = Some(ui::UiEvent::Settings(SettingsEvent::Back));
+        assert_eq!(close_event(WinKind::Settings, false), back);
+        // The question lives only in the Settings window: it stays open.
+        assert_eq!(close_event(WinKind::Settings, true), None);
+        let store_back = Some(ui::UiEvent::Store(StoreEvent::Back));
+        assert_eq!(close_event(WinKind::FloeStore, false), store_back);
+        assert_eq!(close_event(WinKind::FloeStore, true), store_back);
+        for q in [false, true] {
+            assert_eq!(close_event(WinKind::Grid, q), None);
+            assert_eq!(close_event(WinKind::Dialog, q), None);
+        }
     }
 
     #[test]
