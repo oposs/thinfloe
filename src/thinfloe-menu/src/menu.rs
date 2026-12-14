@@ -1179,8 +1179,10 @@ impl Menu {
 
     /// Put up the retry question for the first ticked add-on without a copy
     /// whose install or check failed and that was not offered in this boot.
-    /// The grid is always shown, so the question comes up whatever other
-    /// windows are open.
+    /// The grid draws the question, and so does FloeStore while it is open
+    /// (it covers the grid's copy); an answer in either window answers it.
+    /// No window opens for it. It holds back the clicks of the windows that
+    /// draw it, never those of Settings.
     fn offer_retry(&mut self) {
         if self.retry_held || self.retry.is_some() || self.logout.is_some() {
             return;
@@ -1269,7 +1271,10 @@ impl Menu {
         }
     }
 
-    /// Whether a dialog is up, so the grid behind it is frozen and dimmed.
+    /// Whether a question is up that holds back the clicks of the grid and
+    /// FloeStore: the end of the session, the Eject panel, the retry
+    /// question and *Keep this arrangement?*. They keep drawing; only the
+    /// window that shows the question takes an answer.
     pub fn dialog(&self) -> bool {
         self.logout.is_some() || self.retry.is_some() || self.monitors.question_up() || self.eject.panel_open
     }
@@ -5782,6 +5787,32 @@ mod tests {
         m.store_tab = StoreTab::ThinFloe;
         m.set_addons(vec![st(AddonState::InstallFailed, None)]);
         assert_eq!(m.retry.as_ref().map(|r| r.id.as_str()), Some("10-thinlinc"));
+    }
+
+    #[test]
+    fn the_retry_question_beside_the_open_store_holds_the_store_until_answered() {
+        let (_d, mut m, i) = store_menu("store-retry-answer");
+        let now = Instant::now();
+        m.activate(i, now);
+        m.set_addons(vec![st(AddonState::InstallFailed, None)]);
+        assert!(m.retry.is_some() && m.store_open);
+        // FloeStore draws the question; its panel waits for the answer.
+        assert_eq!(m.store_event(StoreEvent::Back, now), None);
+        assert!(m.store_open);
+        assert_eq!(m.answer_retry(false), None);
+        assert_eq!(m.retry, None);
+        assert_eq!(m.store_event(StoreEvent::Back, now), None);
+        assert!(!m.store_open, "the store acts again once the question is answered");
+    }
+
+    #[test]
+    fn settings_takes_clicks_while_the_retry_question_is_up() {
+        use crate::settings::SettingsTab;
+        let (_d, mut m) = settings_menu("retry-settings-input");
+        m.set_addons(vec![st(AddonState::InstallFailed, None)]);
+        assert!(m.retry.is_some());
+        m.settings(SettingsEvent::Tab(SettingsTab::Keyboard));
+        assert_eq!(m.settings_tab, SettingsTab::Keyboard);
     }
 
     #[test]

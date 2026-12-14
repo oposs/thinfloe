@@ -1912,9 +1912,18 @@ else
     wlrctl toplevel find app_id:thinfloe-settings state:minimized && echo minimized=yes || echo minimized=no
     wlrctl toplevel minimize app_id:thinfloe-settings
     upto 3 wlrctl toplevel find app_id:thinfloe-settings state:minimized && echo min_again=yes || echo min_again=no
+    raises() { grep -c "^thinfloe-menu\[settings\]: raise " /tmp/m.err; }
+    raised_before=$(raises)
     click 640 240
     upto 3 active thinfloe-settings && echo tile_unminimized=active || echo tile_unminimized=inactive
     wlrctl toplevel find app_id:thinfloe-settings state:minimized && echo tile_minimized=yes || echo tile_minimized=no
+    # One raise line per click: none means the click never reached the
+    # restore; one with Settings still minimised points at labwc or wlrctl.
+    echo "tile_raises=$(($(raises) - raised_before))"
+    if ! active thinfloe-settings; then
+        thinfloe-menu --windows | sed "s/^/windows: /"
+        grep -E "^thinfloe-menu(\[settings\])?: (raise|unfolded|folded)" /tmp/m.err | sed "s/^/raise: /"
+    fi
     echo "tile_windows=$(thinfloe-menu --windows | grep -c "^thinfloe-settings	")"
     echo "tile_opens=$(count "thinfloe-menu[settings]: opened")"
     echo "tile_folds=$(grep -c "^thinfloe-menu: \(un\)\?folded: thinfloe-settings " /tmp/m.err)"
@@ -1993,8 +2002,15 @@ run_panel_case() {
     pn_check $? "panels: with another window focused, the Settings tile brings the open Settings window back, no second one"
     pn_ok folded=yes && pn_ok unfold_rc=0 && pn_ok unfolded=yes && pn_ok minimized=no
     pn_check $? "panels: a minimised Settings window is a folded window, and --unfold brings it back"
-    pn_ok min_again=yes && pn_ok tile_unminimized=active && pn_ok tile_minimized=no && pn_ok tile_windows=1 && pn_ok tile_opens=1
-    pn_check $? "panels: the Settings tile brings a minimised Settings window back, no second one"
+    if pn_ok min_again=yes && pn_ok tile_raises=1 && pn_ok tile_unminimized=active && pn_ok tile_minimized=no &&
+        pn_ok tile_windows=1 && pn_ok tile_opens=1; then
+        pn_check 0 "panels: the Settings tile brings a minimised Settings window back, no second one"
+    else
+        pn_check 1 "panels: the Settings tile brings a minimised Settings window back, no second one"
+        # The window list, the raise and fold lines, and what labwc printed.
+        grep -E '^(windows|raise): ' <<<"$out" | sed 's/^/    /'
+        grep -vE '^(merr|px|windows|raise): |^px |^[a-z_]+=' <<<"$out" | tail -40 | sed 's/^/    labwc: /'
+    fi
     pn_ok dialog_opened=yes && pn_ok settings_closed=yes && pn_ok settings_left=no
     pn_check $? "panels: Restart closes Settings and opens the dialog in a window of its own"
     pn_ok foot_over=active && pn_ok 'px dialog foot=none'

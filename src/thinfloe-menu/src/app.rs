@@ -1209,10 +1209,33 @@ fn first_size(monitor_px: (u32, u32), scale: f32, kept: Option<(u32, u32)>) -> (
 }
 
 /// Whether input to a window of `kind` reaches egui: not while the end of
-/// the session refuses every answer, and, while the dialog is up, only in
-/// the dialog (it blocks the other menu windows; they keep drawing).
-fn takes_input(kind: WinKind, wanted: Wanted, refuses: bool) -> bool {
-    !refuses && (kind == WinKind::Dialog || !wanted.dialog)
+/// the session refuses every answer, and, while the dialog is up in its
+/// open window, only in the dialog (it blocks the other menu windows; they
+/// keep drawing). A dialog whose window could not be opened blocks nothing.
+fn takes_input(kind: WinKind, wanted: Wanted, refuses: bool, dialog_open: bool) -> bool {
+    !refuses && (kind == WinKind::Dialog || !(wanted.dialog && dialog_open))
+}
+
+/// The answer that stands in for the person's when the dialog window could
+/// not be opened, and the words for the log: Stay for a question of the end
+/// of the session, Close for the Eject panel. `None` for the steps without
+/// buttons, which run on by themselves, and when no dialog is up.
+fn unopened_dialog_answer(
+    logout: Option<&crate::menu::Logout>,
+    eject_open: bool,
+) -> Option<(ui::UiEvent, &'static str)> {
+    use crate::menu::{Choice, Logout};
+    match logout {
+        Some(Logout::Confirm | Logout::WaitAddons | Logout::Failed { .. } | Logout::EjectFailed { .. }) => {
+            Some((ui::UiEvent::Chose(Choice::Stay), "answered Stay"))
+        }
+        Some(_) => None,
+        None if eject_open => Some((
+            ui::UiEvent::Eject(crate::menu::EjectEvent::Close),
+            "closed the Eject panel",
+        )),
+        None => None,
+    }
 }
 
 /// Put `new` in the place of the grid's entry of `wins` and return the
@@ -1248,8 +1271,6 @@ fn close_event(kind: WinKind, question_up: bool) -> Option<ui::UiEvent> {
     }
 }
 
-/// The size in points of what a pass drew: the dialog's card, which its
-/// window fits. `None` when nothing was drawn.
 /// Where each text of a pass sits, for the debug lines of the dialog:
 /// `label <text> at <x>,<y>`, the centre in window pixels at `ppp` pixels
 /// per point. A client knows no place on the screen; the runtime test adds
@@ -1272,6 +1293,8 @@ fn label_lines(shapes: &[egui::epaint::ClippedShape], ppp: f32) -> Vec<String> {
         .collect()
 }
 
+/// The size in points of what a pass drew: the dialog's card, which its
+/// window fits. `None` when nothing was drawn.
 fn drawn_size(shapes: &[egui::epaint::ClippedShape]) -> Option<egui::Vec2> {
     shapes
         .iter()
@@ -1721,14 +1744,29 @@ impl App {
     /// foreign-toplevel handle (unfolded and activated, as a chip on the
     /// strip is), not by xdg-activation. A failure is a warning in the log.
     fn raise(&mut self, kind: WinKind) {
+        let debug = self.cfg.debug;
         let raised = match self.windows.as_ref() {
             None => Err("the compositor lists no windows".to_string()),
             Some(w) => w
                 .find_app_id(kind.app_id())
                 .ok_or_else(|| "it is not in the window list".to_string())
-                .and_then(|id| w.restore(id)),
+                .and_then(|id| {
+                    if debug {
+                        let folded = w.all().into_iter().find(|e| e.0 == id).map(|e| e.3);
+                        let folded = match folded {
+                            Some(true) => "yes",
+                            Some(false) => "no",
+                            None => "unknown",
+                        };
+                        eprintln!("thinfloe-menu[{}]: raise id={id} minimized={folded}", kind_tag(kind));
+                    }
+                    w.restore(id)
+                }),
         };
         if let Err(e) = raised {
+            if debug {
+                eprintln!("thinfloe-menu[{}]: raise failed: {e}", kind_tag(kind));
+            }
             self.cfg.menu.log.note(
                 crate::log::Kind::Warn,
                 format!("could not bring {} to the front: {e}", kind.title()),
@@ -1775,6 +1813,21 @@ impl App {
                         format!("The {} window could not be opened: {e}", kind_tag(kind)),
                     );
                 }
+            }
+        }
+        // A dialog without its window waits for an answer nothing can give
+        // (no keybinding, no timeout): give its safe one. `apply` reconciles
+        // again; the dialog is then no longer wanted.
+        if self.unopened.contains(&WinKind::Dialog) {
+            let menu = &self.cfg.menu;
+            if let Some((answer, words)) = unopened_dialog_answer(menu.logout.as_ref(), menu.eject.panel_open) {
+                eprintln!("thinfloe-menu[dialog]: not opened; {words}");
+                self.cfg.menu.log.note(
+                    crate::log::Kind::Warn,
+                    format!("The dialog window could not be opened; the menu {words}."),
+                );
+                let effect = self.handle(Some(answer), Instant::now());
+                self.apply(effect, event_loop);
             }
         }
     }
@@ -2473,7 +2526,8 @@ impl ApplicationHandler<Wake> for App {
         // While the dialog is up the other windows take no input, and some
         // steps of the end take none at all: refused rather than handled.
         let menu = &self.cfg.menu;
-        if is_input(&event) && !takes_input(kind, menu.windows_wanted(), menu.refuses_input()) {
+        let dialog_open = self.wins.iter().any(|w| w.kind == WinKind::Dialog);
+        if is_input(&event) && !takes_input(kind, menu.windows_wanted(), menu.refuses_input(), dialog_open) {
             return;
         }
         let win = &mut self.wins[i];
@@ -2711,13 +2765,49 @@ mod tests {
             dialog: false,
         };
         for kind in [WinKind::Grid, WinKind::Settings, WinKind::FloeStore] {
-            assert!(!takes_input(kind, dialog, false), "{kind:?}");
-            assert!(takes_input(kind, panels, false), "{kind:?}");
-            assert!(!takes_input(kind, panels, true), "{kind:?}");
+            assert!(!takes_input(kind, dialog, false, true), "{kind:?}");
+            assert!(takes_input(kind, panels, false, false), "{kind:?}");
+            assert!(!takes_input(kind, panels, true, false), "{kind:?}");
+            // A dialog whose window could not be opened blocks nothing.
+            assert!(takes_input(kind, dialog, false, false), "{kind:?}");
+            assert!(!takes_input(kind, dialog, true, false), "{kind:?}");
         }
-        assert!(takes_input(WinKind::Dialog, dialog, false));
+        assert!(takes_input(WinKind::Dialog, dialog, false, true));
         // The steps of the end that take no answer refuse it in the dialog too.
-        assert!(!takes_input(WinKind::Dialog, dialog, true));
+        assert!(!takes_input(WinKind::Dialog, dialog, true, true));
+    }
+
+    #[test]
+    fn a_dialog_without_its_window_gets_its_safe_answer() {
+        use crate::menu::{Choice, EjectEvent, Logout};
+        let now = Instant::now();
+        let answer = |l: Option<Logout>, eject: bool| unopened_dialog_answer(l.as_ref(), eject).map(|(e, _)| e);
+        let stay = Some(ui::UiEvent::Chose(Choice::Stay));
+        for l in [
+            Logout::Confirm,
+            Logout::WaitAddons,
+            Logout::Failed { message: "x".into() },
+            Logout::EjectFailed { message: "x".into() },
+        ] {
+            assert_eq!(answer(Some(l.clone()), false), stay, "{l:?}");
+            assert_eq!(answer(Some(l.clone()), true), stay, "{l:?} beside the Eject panel");
+        }
+        // The steps without buttons run on by themselves.
+        for l in [
+            Logout::Saving { since: now },
+            Logout::Leaving { until: now },
+            Logout::WaitSave,
+            Logout::Stopping {
+                kill_at: now,
+                killed: false,
+            },
+            Logout::StoppingAddons { go_at: now },
+            Logout::Ejecting { since: now },
+        ] {
+            assert_eq!(answer(Some(l.clone()), false), None, "{l:?}");
+        }
+        assert_eq!(answer(None, true), Some(ui::UiEvent::Eject(EjectEvent::Close)));
+        assert_eq!(answer(None, false), None);
     }
 
     #[test]

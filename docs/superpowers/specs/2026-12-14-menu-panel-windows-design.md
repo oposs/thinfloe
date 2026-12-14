@@ -104,7 +104,12 @@ Settings.
   the add-on retry question (`Menu::retry`, `offer_retry`). A window mapped
   without input would be focused by labwc over a fullscreen window (patch 0003
   protects only always-on-bottom views). Its rule "on Settings the question
-  waits for the grid" goes, since the grid is always shown.
+  waits for the grid" goes, since the grid is always shown. While FloeStore is
+  open it draws the question too (it covers the grid's copy); an answer in
+  either window answers it. It holds back the clicks of the grid and FloeStore
+  only, never those of Settings. If the dialog window cannot be opened, the
+  menu answers its question with Stay (the Eject panel: Close), logs a
+  warning, and the other windows take input again.
 - "Keep this arrangement?" (Screen tab, reverts after 15 s) stays inside the
   Settings window: it follows a click there, so that window is in front.
 - Restart, Power off and Log out with a panel open: the panels close as Back

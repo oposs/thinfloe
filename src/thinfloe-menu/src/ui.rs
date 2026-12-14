@@ -803,7 +803,8 @@ fn draw_settings_window(ui: &mut Ui, menu: &Menu, chrome: &Chrome, now: Instant)
     event.map(UiEvent::Settings)
 }
 
-/// The FloeStore window: the panel with the log at its foot.
+/// The FloeStore window: the panel with the log at its foot, and over them
+/// the retry question while it is up.
 pub fn show_store_window(
     ui: &mut Ui,
     menu: &Menu,
@@ -813,7 +814,12 @@ pub fn show_store_window(
 ) -> Option<UiEvent> {
     let rect = ui.max_rect();
     fill_page(ui, rect);
-    draw_store_window(ui, menu, icons)
+    // The retry question is drawn here as well as on the grid, which this
+    // window covers. It is modal: the panel under it takes no clicks.
+    let event = ui
+        .add_enabled_ui(menu.retry.is_none(), |ui| draw_store_window(ui, menu, icons))
+        .inner;
+    retry_dialog(ui, menu).or(event)
 }
 
 /// The FloeStore window without the page fill.
@@ -3236,6 +3242,64 @@ mod tests {
         ] {
             assert!(texts.iter().any(|t| t == want), "{want} not in {texts:?}");
         }
+    }
+
+    /// The add-on grid with FloeStore open on its Apps tab and the retry
+    /// question of a failed install up.
+    fn retry_over_the_store() -> Menu {
+        let mut menu = Menu::new(addon_grid(), false);
+        menu.open_packages(Instant::now());
+        menu.set_addons(vec![failed()]);
+        assert!(menu.store_open && menu.retry.is_some());
+        menu
+    }
+
+    #[test]
+    fn the_retry_question_shows_in_the_floestore_window_too() {
+        let menu = retry_over_the_store();
+        for kind in [WinKind::Grid, WinKind::FloeStore] {
+            let texts: Vec<String> = text_rects(&window_shapes(&menu, kind, 1280.0, 720.0))
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            for want in ["ThinLinc could not be installed: HTTP 404", "Retry", "Later"] {
+                assert!(texts.iter().any(|t| t == want), "{kind:?}: {want} not in {texts:?}");
+            }
+        }
+        // Settings never shows it.
+        let mut settings = Menu::new(addon_grid(), false);
+        let tile = settings.tiles.iter().position(|t| t.name == "Settings").unwrap();
+        settings.activate(tile, Instant::now());
+        settings.set_addons(vec![failed()]);
+        assert!(settings.retry.is_some());
+        let texts = text_rects(&window_shapes(&settings, WinKind::Settings, 1280.0, 720.0));
+        assert!(!texts.iter().any(|(t, _)| t == "Later"), "{texts:?}");
+    }
+
+    #[test]
+    fn the_retry_question_is_answered_in_the_floestore_window() {
+        let menu = retry_over_the_store();
+        for (label, retry) in [("Later", false), ("Retry", true)] {
+            let (events, drawn) = click_labels_in(&menu, WinKind::FloeStore, &[label], (1280.0, 720.0));
+            assert_eq!(drawn, [true], "{label}");
+            assert_eq!(events, [Some(UiEvent::Retry(retry))], "{label}");
+        }
+    }
+
+    #[test]
+    fn the_settings_window_takes_clicks_while_the_retry_question_is_up() {
+        let mut menu = Menu::new(addon_grid(), false);
+        let tile = menu.tiles.iter().position(|t| t.name == "Settings").unwrap();
+        menu.activate(tile, Instant::now());
+        menu.set_addons(vec![failed()]);
+        assert!(menu.retry.is_some());
+        let (events, _) = click_labels_in(&menu, WinKind::Settings, &["Screen"], (1280.0, 720.0));
+        assert_eq!(
+            events,
+            [Some(UiEvent::Settings(SettingsEvent::Tab(
+                crate::settings::SettingsTab::Screen
+            )))]
+        );
     }
 
     #[test]
@@ -5893,6 +5957,16 @@ mod tests {
 
     /// `click_labels` on a screen of `size` points.
     fn click_labels_at(menu: &Menu, labels: &[&str], size: (f32, f32)) -> (Vec<Option<UiEvent>>, Vec<bool>) {
+        click_labels_in(menu, implied_kind(menu), labels, size)
+    }
+
+    /// `click_labels_at` in the window `kind`.
+    fn click_labels_in(
+        menu: &Menu,
+        kind: WinKind,
+        labels: &[&str],
+        size: (f32, f32),
+    ) -> (Vec<Option<UiEvent>>, Vec<bool>) {
         let ctx = egui::Context::default();
         crate::brand::apply(&ctx);
         let frame = |events: Vec<egui::Event>| {
@@ -5904,7 +5978,7 @@ mod tests {
             };
             let mut ev = None;
             let mut out = ctx.run_ui(input, |ui| {
-                ev = show(ui, menu, &[None], &Chrome::default(), Instant::now());
+                ev = show_window(kind, ui, menu, &[None], &Chrome::default(), Instant::now());
             });
             out.textures_delta.clear();
             (text_rects(&out.shapes), ev)
