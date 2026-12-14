@@ -656,6 +656,8 @@ fn draw_grid(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, 
         menu.status.rows(&sources, short),
         menu.status.planned_rows(short),
     );
+    // The Settings window's Status preview takes its cell and mode from here.
+    ui.ctx().data_mut(|d| d.insert_temp(grid_preview_id(), (l.tile, short)));
     show_header(ui, chrome, l.header);
     let unfold = l
         .strip
@@ -771,18 +773,38 @@ pub fn show_settings_window(
     event
 }
 
+/// Where the grid window keeps the cell size and the short flag of its last draw.
+fn grid_preview_id() -> egui::Id {
+    egui::Id::unique("thinfloe-grid-preview")
+}
+
+/// The Status tab's preview shows the status area as the grid window lays
+/// it out, not as this window's size would: the grid's last draw left its
+/// cell and short flag in the context. Before the grid has drawn once, the
+/// layout of a grid window of this window's size stands in.
+fn preview_place(ui: &Ui, menu: &Menu, chrome: &Chrome) -> crate::statustab_ui::PreviewPlace {
+    let rect = ui.max_rect();
+    let (cell, short) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(Vec2, bool)>(grid_preview_id()))
+        .unwrap_or_else(|| {
+            (
+                layout(rect, menu.visible_tiles().len(), 0, 0, 0).tile,
+                short_screen(rect.height()),
+            )
+        });
+    crate::statustab_ui::PreviewPlace {
+        cell,
+        short,
+        covered: chrome.covered,
+    }
+}
+
 /// The Settings window without a question over it.
 fn draw_settings_window(ui: &mut Ui, menu: &Menu, chrome: &Chrome, now: Instant) -> Option<UiEvent> {
     let rect = ui.max_rect();
     let (area, log) = panel_layout(rect);
-    let short = short_screen(rect.height());
-    // The Status tab's preview shows cells of the size the grid window gives them.
-    let cell = layout(rect, menu.visible_tiles().len(), 0, 0, 0).tile;
-    let preview = crate::statustab_ui::PreviewPlace {
-        cell,
-        short,
-        covered: chrome.covered,
-    };
+    let preview = preview_place(ui, menu, chrome);
     let event = show_settings(ui, menu, area, preview, now);
     show_log(ui, &menu.log, log);
     event.map(UiEvent::Settings)
@@ -2905,6 +2927,39 @@ mod tests {
         assert_eq!(title, "Work is still running");
         let texts = all_texts(&window_shapes(&menu, WinKind::Dialog, brand::DIALOG_W + 48.0, 400.0));
         assert!(texts.contains(&title), "{texts:?}");
+    }
+
+    #[test]
+    fn the_preview_takes_its_cell_from_the_grid_not_the_panel() {
+        let menu = open_settings();
+        let ctx = egui::Context::default();
+        crate::brand::apply(&ctx);
+        let run = |w: f32, h: f32, f: &mut dyn FnMut(&mut Ui)| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen(w, h)),
+                ..Default::default()
+            };
+            let mut o = ctx.run_ui(input, |ui| f(ui));
+            o.textures_delta.clear();
+        };
+        let place = |ui: &mut Ui| preview_place(ui, &menu, &Chrome::default());
+        let mut fallback = None;
+        run(900.0, 1000.0, &mut |ui| fallback = Some(place(ui)));
+        let icons: Vec<Option<Icon>> = menu.tiles.iter().map(|_| None).collect();
+        let (gw, gh) = (1280.0, 560.0);
+        run(gw, gh, &mut |ui| {
+            show_window(WinKind::Grid, ui, &menu, &icons, &Chrome::default(), Instant::now());
+        });
+        let mut got = None;
+        run(900.0, 1000.0, &mut |ui| got = Some(place(ui)));
+        let (got, fallback) = (got.unwrap(), fallback.unwrap());
+        let want = layout(screen(gw, gh), menu.visible_tiles().len(), 0, 0, 0);
+        assert_eq!(got.cell, want.tile);
+        assert_eq!(got.short, short_screen(gh));
+        assert!(
+            got.cell != fallback.cell || got.short != fallback.short,
+            "the panel's own size would give the same: {got:?}"
+        );
     }
 
     #[test]
