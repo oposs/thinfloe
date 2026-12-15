@@ -454,6 +454,13 @@ fn unfold(what: Option<&str>) -> ExitCode {
             return ExitCode::from(1);
         }
     }
+    // Ending before labwc has read the requests would drop them.
+    if !hits.is_empty()
+        && let Err(e) = windows.sync(std::time::Duration::from_secs(5))
+    {
+        eprintln!("thinfloe-menu: {e}");
+        return ExitCode::from(1);
+    }
     if hits.is_empty() {
         ExitCode::from(1)
     } else {
