@@ -731,18 +731,9 @@ fn draw_grid(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>], chrome: &Chrome, 
     clicked.or(unfold)
 }
 
-/// The room of a panel window: the area for the panel and the log at the
-/// foot, which has the grid window's height rule.
-pub fn panel_layout(rect: Rect) -> (Rect, Rect) {
-    let log_min = LOG_MIN_ROWS as f32 * LOG_ROW + 2.0 * LOG_PAD;
-    let log_h = (rect.height() * LOG_SHARE).max(log_min);
-    let log = Rect::from_min_max(
-        pos2(rect.left() + GAP, (rect.bottom() - GAP - log_h).max(rect.top())),
-        pos2(rect.right() - GAP, rect.bottom() - GAP),
-    );
-    let area = Rect::from_min_max(rect.min, pos2(rect.right(), log.top()));
-    (area, log)
-}
+/// The widest a panel window gets (points): its page, `GROUP_W`, and the
+/// `GAP` on each side. A wider window would only add empty margins.
+pub const PANEL_MAX_W: f32 = GROUP_W + 2.0 * GAP;
 
 /// The page colour under a panel window.
 fn fill_page(ui: &Ui, rect: Rect) {
@@ -750,7 +741,7 @@ fn fill_page(ui: &Ui, rect: Rect) {
     ui.painter().rect_filled(rect, 0.0, t.palette().background);
 }
 
-/// The Settings window: the panel with the log at its foot, and over it the
+/// The Settings window: the panel, and over it the
 /// Screen tab's *Keep this arrangement?* question.
 pub fn show_settings_window(
     ui: &mut Ui,
@@ -795,15 +786,12 @@ fn preview_place(ui: &Ui, menu: &Menu, chrome: &Chrome) -> crate::statustab_ui::
 
 /// The Settings window without a question over it.
 fn draw_settings_window(ui: &mut Ui, menu: &Menu, chrome: &Chrome, now: Instant) -> Option<UiEvent> {
-    let rect = ui.max_rect();
-    let (area, log) = panel_layout(rect);
+    let area = ui.max_rect();
     let preview = preview_place(ui, menu, chrome);
-    let event = show_settings(ui, menu, area, preview, now);
-    show_log(ui, &menu.log, log);
-    event.map(UiEvent::Settings)
+    show_settings(ui, menu, area, preview, now).map(UiEvent::Settings)
 }
 
-/// The FloeStore window: the panel with the log at its foot, and over them
+/// The FloeStore window: the panel, and over it
 /// the retry question while it is up.
 pub fn show_store_window(
     ui: &mut Ui,
@@ -824,10 +812,7 @@ pub fn show_store_window(
 
 /// The FloeStore window without the page fill.
 fn draw_store_window(ui: &mut Ui, menu: &Menu, icons: &[Option<Icon>]) -> Option<UiEvent> {
-    let (area, log) = panel_layout(ui.max_rect());
-    let event = crate::floestore_ui::show(ui, menu, icons, area);
-    show_log(ui, &menu.log, log);
-    event
+    crate::floestore_ui::show(ui, menu, icons, ui.max_rect())
 }
 
 /// The heading of the dialog window, which is also its title: the question
@@ -2849,7 +2834,7 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_window_has_its_log_and_no_header() {
+    fn the_panel_windows_have_no_log_and_no_header() {
         let mut menu = open_settings();
         menu.log.push(crate::log::Line {
             time: "12:34:56".into(),
@@ -2857,11 +2842,20 @@ mod tests {
             runs: vec![crate::log::Run::plain("a line for the log")],
             kind: crate::log::Kind::Output,
         });
-        let texts = all_texts(&window_shapes(&menu, WinKind::Settings, 1280.0, 720.0));
-        assert!(texts.iter().any(|t| t.contains("a line for the log")), "{texts:?}");
-        assert!(!texts.iter().any(|t| t == BYLINE), "the header is drawn: {texts:?}");
+        for kind in [WinKind::Settings, WinKind::FloeStore] {
+            let texts = all_texts(&window_shapes(&menu, kind, 1280.0, 720.0));
+            assert!(
+                !texts.iter().any(|t| t.contains("a line for the log")),
+                "{kind:?}: {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t == BYLINE),
+                "{kind:?}: the header is drawn: {texts:?}"
+            );
+        }
         let grid = all_texts(&window_shapes(&menu, WinKind::Grid, 1280.0, 720.0));
         assert!(grid.iter().any(|t| t == BYLINE), "{grid:?}");
+        assert!(grid.iter().any(|t| t.contains("a line for the log")), "{grid:?}");
     }
 
     #[test]
@@ -2907,15 +2901,6 @@ mod tests {
             got.cell != fallback.cell || got.short != fallback.short,
             "the panel's own size would give the same: {got:?}"
         );
-    }
-
-    #[test]
-    fn the_panel_layout_puts_the_log_at_the_foot() {
-        let (area, log) = panel_layout(screen(900.0, 700.0));
-        assert_eq!(area.top(), 0.0);
-        assert_eq!(area.bottom(), log.top());
-        assert!(log.height() >= LOG_MIN_ROWS as f32 * LOG_ROW);
-        assert!(log.bottom() <= 700.0);
     }
 
     #[test]
@@ -8634,15 +8619,15 @@ mod tests {
     }
 
     /// Where `label` is drawn on a `w` x `h` screen (points), and whether
-    /// it is fully visible: inside its clip and above the log.
+    /// it is fully visible: inside its clip and the window.
     fn visible_button(menu: &Menu, w: f32, h: f32, label: &str) -> (Rect, bool) {
-        visible_in(&upgrade_shapes(menu, w, h), menu, w, h, label)
+        visible_in(&upgrade_shapes(menu, w, h), w, h, label)
     }
 
     /// `visible_button` on shapes already drawn: one frame serves many
     /// labels, and a frame of the Upgrade screen takes a good part of a
     /// second in a debug build.
-    fn visible_in(shapes: &[egui::epaint::ClippedShape], menu: &Menu, w: f32, h: f32, label: &str) -> (Rect, bool) {
+    fn visible_in(shapes: &[egui::epaint::ClippedShape], w: f32, h: f32, label: &str) -> (Rect, bool) {
         let (rect, clip) = shapes
             .iter()
             .filter_map(|c| match &c.shape {
@@ -8653,12 +8638,11 @@ mod tests {
             })
             .next_back()
             .unwrap_or_else(|| panic!("{label:?} not drawn"));
-        let log = layout(screen(w, h), menu.visible_tiles().len(), 0, 0, 0).log;
-        (rect, clip.contains_rect(rect) && rect.bottom() < log.top())
+        (rect, clip.contains_rect(rect) && screen(w, h).contains_rect(rect))
     }
 
     #[test]
-    fn the_main_buttons_stay_visible_above_the_log() {
+    fn the_main_buttons_stay_visible() {
         let total = 3_100_000_000;
         let mut asked = writing_at(total * 42 / 100, Some(total));
         asked.upgrade_event(UpgradeEvent::Cancel, Instant::now());
@@ -8703,10 +8687,9 @@ mod tests {
             "Check the stick after writing",
             note,
         ];
-        // 1080p. A 21 inch 4K screen at scale 2.25 (1706 x 960 points)
-        // fitted too while the log shrank to four rows here; with the log
-        // at its height (owner, 2026-12-04) that page scrolls, see below.
-        for (w, h) in [(1920.0, 1080.0)] {
+        // 1080p, and a 21 inch 4K screen at scale 2.25 (1706 x 960 points):
+        // the FloeStore window has no log under the page.
+        for (w, h) in [(1920.0, 1080.0), (3840.0 / 2.25, 2160.0 / 2.25)] {
             for (menu, extra, summary) in [
                 (
                     erase_chosen(),
@@ -8731,12 +8714,12 @@ mod tests {
             ] {
                 let shapes = upgrade_shapes(&menu, w, h);
                 for label in common.iter().chain(extra.iter()) {
-                    let (rect, ok) = visible_in(&shapes, &menu, w, h, label);
+                    let (rect, ok) = visible_in(&shapes, w, h, label);
                     assert!(ok, "{label:?} at {rect:?} on {w}x{h} is not visible");
                 }
-                let (summary, _) = visible_in(&shapes, &menu, w, h, summary);
+                let (summary, _) = visible_in(&shapes, w, h, summary);
                 for label in [note, "Intenso Rainbow, 2.0 GB"] {
-                    let (r, _) = visible_in(&shapes, &menu, w, h, label);
+                    let (r, _) = visible_in(&shapes, w, h, label);
                     assert!(
                         r.bottom() < summary.top(),
                         "{label:?} at {r:?} runs into the footer on {w}x{h}"
@@ -8744,11 +8727,11 @@ mod tests {
                 }
             }
         }
-        // 1706 x 800 (a window without the header, so shorter than the
-        // old screen): the page scrolls and its bar shows; the buttons stay
-        // in view (the_main_buttons_stay_visible_above_the_log).
+        // 1706 x the smallest panel height: the page scrolls and its bar
+        // shows; the buttons stay in view
+        // (the_main_buttons_stay_visible).
         let w = 3840.0 / 2.25;
-        let shapes = upgrade_shapes(&erase_chosen(), w, 800.0);
+        let shapes = upgrade_shapes(&internal_chosen(), w, brand::PANEL_MIN_H);
         assert_eq!(scroll_bar_fills(&shapes, w).len(), 2, "no scroll bar on {w} wide");
     }
 
@@ -8835,8 +8818,7 @@ mod tests {
         let shapes = upgrade_shapes(&menu, w, h);
         let label = "Erase Samsung SSD 980, 500 GB, and install the newest ThinFloe";
         let footer = card_of(&shapes, label);
-        let log = layout(screen(w, h), menu.visible_tiles().len(), 0, 0, 0).log;
-        assert!((footer.bottom() - (log.top() - 16.0)).abs() < 1.0, "{footer:?} {log:?}");
+        assert!((footer.bottom() - (h - GAP)).abs() < 1.0, "{footer:?} on {w}x{h}");
         let (rect, ok) = visible_button(&menu, w, h, "Erase Samsung SSD 980 500 GB");
         assert!(ok, "{rect:?}");
     }
