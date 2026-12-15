@@ -238,6 +238,25 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, u64> for State {
     }
 }
 
+/// The `wl_callback` of `Windows::sync`: its one event, `done`, says the
+/// compositor has handled every request before the `sync`.
+struct SyncDone(Mutex<Option<std::sync::mpsc::Sender<()>>>);
+
+impl wayland_client::backend::ObjectData for SyncDone {
+    fn event(
+        self: Arc<Self>,
+        _: &wayland_client::backend::Backend,
+        _: wayland_client::backend::protocol::Message<wayland_client::backend::ObjectId, std::os::fd::OwnedFd>,
+    ) -> Option<Arc<dyn wayland_client::backend::ObjectData>> {
+        if let Some(tx) = lock(&self.0).take() {
+            let _ = tx.send(());
+        }
+        None
+    }
+
+    fn destroyed(&self, _: wayland_client::backend::ObjectId) {}
+}
+
 pub struct Windows {
     conn: Connection,
     seat: wl_seat::WlSeat,
@@ -306,6 +325,28 @@ impl Windows {
     /// The first listed window with `app_id` (`Tracker::find_app_id`).
     pub fn find_app_id(&self, app_id: &str) -> Option<u64> {
         lock(&self.tracker).find_app_id(app_id)
+    }
+
+    /// Waits, at most `limit`, until the compositor has handled every
+    /// request sent so far. A process that ends right after `restore`
+    /// must call it: libwayland-server drops a client whose socket hung up
+    /// without reading what is still queued there, so labwc never saw the
+    /// unfold when it read the socket only after the process had ended.
+    /// The reply arrives on the dispatch thread `connect` started.
+    pub fn sync(&self, limit: std::time::Duration) -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.conn
+            .send_request(
+                &self.conn.display(),
+                wayland_client::protocol::wl_display::Request::Sync {},
+                Some(Arc::new(SyncDone(Mutex::new(Some(tx))))),
+            )
+            .map_err(|e| format!("could not send the request: {e}"))?;
+        self.conn
+            .flush()
+            .map_err(|e| format!("could not send the request: {e}"))?;
+        rx.recv_timeout(limit)
+            .map_err(|_| "the compositor did not confirm the request".to_string())
     }
 
     /// Unfolds and activates a window. An unknown id (the window just
