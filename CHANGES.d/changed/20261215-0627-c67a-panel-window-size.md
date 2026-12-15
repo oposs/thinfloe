@@ -1,2 +1,0 @@
-- The Settings and FloeStore windows no longer show the log at their foot; the page fills the whole window. The log stays on the desktop under the tiles.
-- The Settings and FloeStore windows cannot be made wider than their page, and they open at most that wide; past that width a wider window only added empty margins. The height stays free, and a long page scrolls.
