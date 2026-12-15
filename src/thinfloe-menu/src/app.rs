@@ -180,6 +180,9 @@ struct Win {
     /// The size last asked of the compositor for the dialog, which fits its
     /// card: asked once per change, whatever the compositor makes of it.
     asked: Option<PhysicalSize<u32>>,
+    /// The smallest and largest size last given to the compositor for a
+    /// panel (`panel_bounds`): given again only when they change.
+    bounds: Option<(PhysicalSize<u32>, PhysicalSize<u32>)>,
 }
 
 pub struct App {
@@ -1067,6 +1070,10 @@ impl Win {
         let (s, chosen) = pick_scale(&self.outputs, name.as_deref(), px, width);
         let chosen = chosen.cloned();
         self.monitor = seen;
+        // A panel is never wider than its page, at whatever scale.
+        if matches!(self.kind, WinKind::Settings | WinKind::FloeStore) {
+            self.set_bounds(panel_bounds(s * self.window.scale_factor() as f32, px), debug);
+        }
         if !force && (s - self.scale).abs() < f32::EPSILON {
             return None;
         }
@@ -1100,6 +1107,28 @@ impl Win {
         }
         self.window.request_redraw();
         Some(s)
+    }
+
+    /// Give the compositor the smallest and largest size `bounds` of a
+    /// panel, when they are not the ones it has.
+    fn set_bounds(&mut self, bounds: (PhysicalSize<u32>, PhysicalSize<u32>), debug: bool) {
+        if self.bounds == Some(bounds) {
+            return;
+        }
+        self.bounds = Some(bounds);
+        let (min, max) = bounds;
+        if debug {
+            eprintln!(
+                "thinfloe-menu[{}]: size bounds {}x{} to {}x{} (0: no limit)",
+                self.tag(),
+                min.width,
+                min.height,
+                max.width,
+                max.height
+            );
+        }
+        self.window.set_min_inner_size(Some(min));
+        self.window.set_max_inner_size(Some(max));
     }
 
     /// A surface and canvas of `w` x `h` pixels; nothing when the canvas
@@ -1194,18 +1223,40 @@ fn window_plan(wanted: Wanted, open: &[WinKind]) -> (Vec<WinKind>, Vec<WinKind>)
 
 /// The size in pixels a panel opens at on a monitor of `monitor_px` at
 /// `scale` pixels per point: the size it had when last closed in this
-/// session, else 70 % of each side, never below `PANEL_MIN_*` and never
-/// larger than the monitor. A client cannot place its window, only size it.
+/// session, else 70 % of each side, never below `PANEL_MIN_*`, never wider
+/// than `PANEL_MAX_W` and never larger than the monitor. A client cannot
+/// place its window, only size it.
 fn first_size(monitor_px: (u32, u32), scale: f32, kept: Option<(u32, u32)>) -> (u32, u32) {
-    let side = |monitor: u32, min_pt: f32, kept: Option<u32>| {
+    let side = |monitor: u32, min_pt: f32, max: u32, kept: Option<u32>| {
         let min = to_px(min_pt, scale);
         kept.unwrap_or_else(|| ((monitor as f32 * FIRST_SHARE).round() as u32).max(min))
+            .min(max)
             .min(monitor)
     };
     (
-        side(monitor_px.0, crate::brand::PANEL_MIN_W, kept.map(|k| k.0)),
-        side(monitor_px.1, crate::brand::PANEL_MIN_H, kept.map(|k| k.1)),
+        side(
+            monitor_px.0,
+            crate::brand::PANEL_MIN_W,
+            to_px(ui::PANEL_MAX_W, scale),
+            kept.map(|k| k.0),
+        ),
+        side(monitor_px.1, crate::brand::PANEL_MIN_H, u32::MAX, kept.map(|k| k.1)),
     )
+}
+
+/// The smallest and the largest inner size in pixels of a panel window at
+/// `ppp` pixels per point on a monitor of `monitor_px`, when known. The
+/// smallest is `PANEL_MIN_*`, cut to the monitor; the largest is as wide
+/// as the page (`PANEL_MAX_W`) and has a height of 0, which xdg-shell reads
+/// as no limit.
+fn panel_bounds(ppp: f32, monitor_px: Option<(u32, u32)>) -> (PhysicalSize<u32>, PhysicalSize<u32>) {
+    let (mw, mh) = monitor_px.unwrap_or((u32::MAX, u32::MAX));
+    let min = PhysicalSize::new(
+        to_px(crate::brand::PANEL_MIN_W, ppp).min(mw),
+        to_px(crate::brand::PANEL_MIN_H, ppp).min(mh),
+    );
+    let max = PhysicalSize::new(to_px(ui::PANEL_MAX_W, ppp).max(min.width), 0);
+    (min, max)
 }
 
 /// Whether input to a window of `kind` reaches egui: not while the end of
@@ -2180,14 +2231,13 @@ impl App {
             // labwc draws the title bar to move, fold and close them.
             WinKind::Settings | WinKind::FloeStore => {
                 let (w, h) = first_size(monitor_px, grid_ppp, self.kept_sizes.get(&kind).copied());
-                let min = (
-                    to_px(crate::brand::PANEL_MIN_W, grid_ppp).min(w),
-                    to_px(crate::brand::PANEL_MIN_H, grid_ppp).min(h),
-                );
+                // `Win::apply_scale` gives them again at the window's own scale.
+                let (min, max) = panel_bounds(grid_ppp, Some(monitor_px));
                 attrs
                     .with_title(kind.title())
                     .with_inner_size(PhysicalSize::new(w, h))
-                    .with_min_inner_size(PhysicalSize::new(min.0, min.1))
+                    .with_min_inner_size(min)
+                    .with_max_inner_size(max)
             }
             WinKind::Dialog => {
                 title = ui::dialog_title(&self.cfg.menu).unwrap_or_default();
@@ -2251,6 +2301,7 @@ impl App {
             title,
             labels: Vec::new(),
             asked,
+            bounds: None,
         })
     }
 
@@ -2689,8 +2740,12 @@ mod tests {
 
     #[test]
     fn first_size_is_seventy_percent_within_bounds() {
-        assert_eq!(first_size((1920, 1080), 1.0, None), (1344, 756));
+        // As wide as the page at most: 889 + 2 × 16 points.
+        assert_eq!(first_size((1920, 1080), 1.0, None), (921, 756));
         assert_eq!(first_size((1920, 1080), 1.0, Some((800, 600))), (800, 600));
+        assert_eq!(first_size((3840, 2160), 2.0, None), (1842, 1512));
+        // A kept size wider than the page is cut to it; its height stays.
+        assert_eq!(first_size((1920, 1080), 1.0, Some((1600, 1000))), (921, 1000));
         // A small monitor: never below PANEL_MIN × scale, never above the
         // monitor.
         let min_w = (crate::brand::PANEL_MIN_W * 1.5).ceil() as u32;
@@ -2698,7 +2753,24 @@ mod tests {
         assert_eq!(first_size((1280, 1024), 1.5, None), (min_w.max(896), min_h.min(1024)));
         assert_eq!(first_size((640, 480), 1.0, None), (520, 480));
         // A kept size larger than the monitor it opens on now is cut to it.
-        assert_eq!(first_size((1024, 768), 1.0, Some((1600, 1000))), (1024, 768));
+        assert_eq!(first_size((800, 768), 1.0, Some((1600, 1000))), (800, 768));
+    }
+
+    #[test]
+    fn panel_bounds_cap_the_width_only() {
+        let (min, max) = panel_bounds(1.0, Some((1920, 1080)));
+        assert_eq!((min.width, min.height), (520, 680));
+        assert_eq!((max.width, max.height), (921, 0));
+        let (min, max) = panel_bounds(2.0, None);
+        assert_eq!((min.width, min.height), (1040, 1360));
+        assert_eq!((max.width, max.height), (1842, 0));
+        // A small monitor: the smallest size is cut to it, the largest
+        // width is never below the smallest.
+        let (min, max) = panel_bounds(2.0, Some((1280, 800)));
+        assert_eq!((min.width, min.height), (1040, 800));
+        assert_eq!(max.width, 1842);
+        let (min, max) = panel_bounds(3.0, Some((4000, 3000)));
+        assert!(max.width >= min.width);
     }
 
     /// A window entry for the replace test: its kind, an id standing for
