@@ -5,6 +5,13 @@ pull request adds its entry as a file in `CHANGES.d/new/`,
 `CHANGES.d/changed/` or `CHANGES.d/fixed/`. The release pull request moves
 the entries into this file.
 
+## 4.18.1 - 2026-12-15
+
+### Changed
+
+- The Settings and FloeStore windows no longer show the log at their foot; the page fills the whole window. The log stays on the desktop under the tiles.
+- The Settings and FloeStore windows cannot be made wider than their page, and they open at most that wide; past that width a wider window only added empty margins. The height stays free, and a long page scrolls.
+
 ## 4.18.0 - 2026-12-14
 
 ### Changed
