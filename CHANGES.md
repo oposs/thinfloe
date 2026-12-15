@@ -5,6 +5,12 @@ pull request adds its entry as a file in `CHANGES.d/new/`,
 `CHANGES.d/changed/` or `CHANGES.d/fixed/`. The release pull request moves
 the entries into this file.
 
+## 4.18.2 - 2026-12-15
+
+### Fixed
+
+- `thinfloe-menu --unfold` sometimes reported success but left the window minimised. It now waits until labwc has handled the request before it ends.
+
 ## 4.18.1 - 2026-12-15
 
 ### Changed
