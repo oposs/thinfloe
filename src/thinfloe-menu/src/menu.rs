@@ -1279,6 +1279,11 @@ impl Menu {
         self.logout.is_some() || self.retry.is_some() || self.monitors.question_up() || self.eject.panel_open
     }
 
+    /// Whether *Keep this arrangement?* is the one question up.
+    fn only_keep_question(&self) -> bool {
+        self.monitors.question_up() && self.logout.is_none() && self.retry.is_none() && !self.eject.panel_open
+    }
+
     /// Whether input is dropped before egui sees it.
     pub fn refuses_input(&self) -> bool {
         self.logout.as_ref().is_some_and(Logout::refuses_input)
@@ -1307,7 +1312,12 @@ impl Menu {
         let Some(tile) = self.tiles.get(index) else {
             return false;
         };
-        if self.dialog() || !tile.usable() || !self.visible(index) {
+        if !tile.usable() || !self.visible(index) {
+            return false;
+        }
+        // *Keep this arrangement?* lives in Settings, which may be behind
+        // another window or folded: its tile brings it back.
+        if self.dialog() && !(tile.action == Action::Settings && self.only_keep_question()) {
             return false;
         }
         match tile.action {
@@ -5273,6 +5283,37 @@ mod tests {
             "The previous monitor arrangement is back."
         );
         assert_eq!(m.monitors.menu_output(), None);
+    }
+
+    #[test]
+    fn under_the_keep_question_the_settings_tile_raises_settings() {
+        let now = Instant::now();
+        let mut m = mon_menu();
+        m.tiles.extend(merge(
+            &[SourceFile {
+                name: "20-settings.desktop".into(),
+                entry: desktop::parse("[Desktop Entry]\nName=Settings\nX-TF-Action=settings\n"),
+            }],
+            &[],
+        ));
+        let settings = m.tiles.len() - 1;
+        assert_eq!(m.activate(settings, now), None, "opens Settings");
+        assert!(m.settings_open);
+        m.settings_tab = SettingsTab::Screen;
+        m.monitors_event(MonEvent::Select("DP-2".into()), now);
+        m.monitors_event(MonEvent::MenuHere, now);
+        assert!(matches!(
+            m.monitors_event(MonEvent::Apply, now),
+            Some(Effect::Start(Job::MonApply { .. }))
+        ));
+        assert_eq!(m.finished(JobResult::MonApplied(Ok(())), now), None);
+        assert!(m.monitors.question_up() && m.dialog());
+        assert!(!m.can_activate(1), "the Terminal tile waits for the answer");
+        assert!(m.can_activate(settings));
+        assert_eq!(m.activate(settings, now), Some(Effect::Raise(WinKind::Settings)));
+        // Beside another question it waits too.
+        m.eject.panel_open = true;
+        assert!(!m.can_activate(settings));
     }
 
     #[test]
