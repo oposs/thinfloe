@@ -99,7 +99,9 @@ Settings.
 - While a dialog is open, the grid, Settings and FloeStore windows take no input
   (today's `Menu::refuses_input`); they keep drawing, without dimming: the
   backdrop freeze (`needs_backdrop`, `freeze_changes`, `frozen`) goes, because the
-  dialog is a window of its own on top.
+  dialog is a window of its own on top. If the dialog window cannot be opened,
+  the menu answers its question with Stay (the Eject panel: Close), logs a
+  warning, and the other windows take input again.
 - Questions that appear without user input stay in the grid window, as today:
   the add-on retry question (`Menu::retry`, `offer_retry`). A window mapped
   without input would be focused by labwc over a fullscreen window (patch 0003
@@ -107,11 +109,11 @@ Settings.
   waits for the grid" goes, since the grid is always shown. While FloeStore is
   open it draws the question too (it covers the grid's copy); an answer in
   either window answers it. It holds back the clicks of the grid and FloeStore
-  only, never those of Settings. If the dialog window cannot be opened, the
-  menu answers its question with Stay (the Eject panel: Close), logs a
-  warning, and the other windows take input again.
+  only, never those of Settings.
 - "Keep this arrangement?" (Screen tab, reverts after 15 s) stays inside the
   Settings window: it follows a click there, so that window is in front.
+  While it is up the grid's tiles wait for the answer, all but the Settings
+  tile, which brings the Settings window back to the front (added 2026-12-16).
 - Restart, Power off and Log out with a panel open: the panels close as Back
   closes them today, so fields not yet applied are dropped. Work already running
   (a Network Apply, an add-on job, a stick write) is waited for by the existing

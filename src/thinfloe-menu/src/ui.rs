@@ -7260,6 +7260,51 @@ mod tests {
         effects
     }
 
+    /// The centre of the DNS band's Apply: the first one below the band's
+    /// field, wherever the other bands draw theirs.
+    fn dns_apply(texts: &[(String, Rect)]) -> egui::Pos2 {
+        let field = texts
+            .iter()
+            .find(|(t, _)| t == "DNS servers")
+            .expect("the DNS band")
+            .1
+            .top();
+        texts
+            .iter()
+            .filter(|(t, r)| t == "Apply" && r.top() > field)
+            .min_by(|a, b| a.1.top().total_cmp(&b.1.top()))
+            .expect("an Apply in the DNS band")
+            .1
+            .center()
+    }
+
+    /// A wired setting kept from 4.x (a hand ethernet.yaml) holds the DNS
+    /// servers: the band says so and has no Apply.
+    #[test]
+    fn a_kept_wired_file_gives_the_dns_band_no_apply() {
+        use crate::netfiles::FileState;
+        let dns_applies = |state| {
+            let net = net_tab(
+                false,
+                (FileState::Menu, vec![saved_net("Home", Some("secret123"), false)], true),
+                (state, fixed_wired()),
+            );
+            let (texts, _) = net_frames(&network_settings(net), vec![]);
+            let y = |name: &str| texts.iter().find(|(t, _)| t == name).expect(name).1.top();
+            let (top, bottom) = (y("DNS servers"), y("WireGuard VPN"));
+            let kept = texts
+                .iter()
+                .any(|(t, _)| t == "Kept from your old settings; the menu cannot change it.");
+            let applies = texts
+                .iter()
+                .filter(|(t, r)| t == "Apply" && r.top() > top && r.top() < bottom)
+                .count();
+            (kept, applies)
+        };
+        assert_eq!(dns_applies(FileState::Menu), (false, 1));
+        assert_eq!(dns_applies(FileState::Hand), (true, 0));
+    }
+
     /// The Apply click that takes the focus from the lookup address field
     /// also clears the Apply error in the footer: the next frame's first
     /// pass is thrown away for the new height, and the field's commit
@@ -7287,7 +7332,7 @@ mod tests {
         let (texts, _) = net_frames(&menu, vec![]);
         assert!(texts.iter().any(|(t, _)| t == "no link"), "{texts:?}");
         let at = |name: &str| texts.iter().rfind(|(t, _)| t == name).unwrap().1.center();
-        let (field, apply) = (at(typed), at("Apply"));
+        let (field, apply) = (at(typed), dns_apply(&texts));
         let effects = net_frames_live(
             &mut menu,
             vec![vec![], vec![], vec![], click_at(field), click_at(apply), vec![], vec![]],
@@ -7329,7 +7374,7 @@ mod tests {
         let menu = network_settings(net);
         let (texts, _) = net_frames(&menu, vec![]);
         let at = |name: &str| texts.iter().rfind(|(t, _)| t == name).unwrap().1.center();
-        let (field, apply, tab) = (at(typed), at("Apply"), at("Screen"));
+        let (field, apply, tab) = (at(typed), dns_apply(&texts), at("Screen"));
         let (_, events) = net_frames(&menu, vec![click_at(field), click_at(apply), click_at(tab)]);
         assert_eq!(
             events[1..],
@@ -7376,7 +7421,7 @@ mod tests {
         let menu = network_settings(net);
         let (texts, _) = net_frames(&menu, vec![]);
         let at = |name: &str| texts.iter().rfind(|(t, _)| t == name).unwrap().1.center();
-        let (field, apply) = (at(typed), at("Apply"));
+        let (field, apply) = (at(typed), dns_apply(&texts));
         let (_, events) = net_frames(&menu, vec![click_at(field), click_at(apply), vec![], vec![]]);
         let ev = |e| Some(UiEvent::Settings(SettingsEvent::Network(e)));
         assert_eq!(
