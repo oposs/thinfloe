@@ -2778,6 +2778,17 @@ mod tests {
                 "{what}: {text:?} at {rect:?} outside {w} x {h}"
             );
         }
+        // Every other shape too, across: a page scrolls down, never sideways,
+        // so a box, line or icon wider than the window would be cut.
+        for c in shapes {
+            let r = c.shape.visual_bounding_rect();
+            if r.is_positive() {
+                assert!(
+                    r.min.x >= window.min.x && r.max.x <= window.max.x,
+                    "{what}: a shape at {r:?} is wider than {w}"
+                );
+            }
+        }
     }
 
     #[test]
