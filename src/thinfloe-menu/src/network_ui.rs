@@ -93,14 +93,16 @@ pub fn network_tab(ui: &mut Ui, net: &NetTab, probe: Option<&crate::probe::Snaps
     )
     .inner;
     let mut event = edit;
-    if let Some(view) = net.add_view() {
+    // The question about a remote session comes first: an Add it holds
+    // back keeps its dialog under it.
+    if net.confirm_open() {
+        if let Some(e) = confirm_dialog(ui) {
+            event = Some(e);
+        }
+    } else if let Some(view) = net.add_view() {
         if let Some(e) = add_dialog(ui, view) {
             event = Some(e);
         }
-    } else if net.confirm_open()
-        && let Some(e) = confirm_dialog(ui)
-    {
-        event = Some(e);
     } else if let Some(ed) = net.wireguard().editor()
         && let Some(e) = wg_dialog(ui, ed)
     {

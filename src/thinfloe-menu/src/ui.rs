@@ -7179,6 +7179,31 @@ mod tests {
         assert_eq!(net_clicks(&menu, &["Cancel"]).0, [ev(NetEvent::CancelApply)]);
     }
 
+    #[test]
+    fn the_remote_question_is_drawn_over_the_add_dialog_it_holds_back() {
+        use crate::network::NetEvent;
+        let mut net = add_dialog_open();
+        net.event(
+            NetEvent::AddText {
+                ssid: "Office".into(),
+                password: "longenough".into(),
+                hidden: false,
+            },
+            true,
+        );
+        net.event(NetEvent::Add, true);
+        assert!(net.confirm_open() && net.add_view().is_some());
+        let menu = network_settings(net);
+        let texts = net_texts(&menu);
+        assert!(
+            has(&texts, "The remote session may disconnect for a few seconds."),
+            "{texts:?}"
+        );
+        // "Add network" is the band's button; the dialog's title would be a second.
+        let adds = texts.iter().filter(|t| t.as_str() == "Add network").count();
+        assert_eq!(adds, 1, "only the question: {texts:?}");
+    }
+
     /// Frames of the Network tab of `menu` on one context, `NET_SCREEN_H`
     /// tall; each gets its events and reports its event.
     fn net_frames(menu: &Menu, frames: Vec<Vec<egui::Event>>) -> (Vec<(String, Rect)>, Vec<Option<UiEvent>>) {
