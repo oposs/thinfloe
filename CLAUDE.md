@@ -268,7 +268,7 @@ Guards: `scripts/check-boot-smoke.sh` (any `Found ordering cycle`),
 
 ### labwc is a local rebuild, not the archive package
 
-The Dockerfile builds `labwc_0.9.3-1+thinfloe1` with
+The Dockerfile builds `labwc_0.9.8-1+thinfloe1` (upstream tag `LABWC_VERSION`, checked against `LABWC_COMMIT`, with the `debian/` directory of Ubuntu's 0.9.3 source package) with
 `containers/ubuntu/patches/` (fullscreen across outputs,
 `LABWC_FULLSCREEN_SPAN_OUTPUTS`; `zwp_xwayland_keyboard_grab_manager_v1`;
 no default keybindings, `0005`; `allowWhenInhibited` on a keybind,

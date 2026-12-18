@@ -1,6 +1,11 @@
 # Local labwc rebuild.
 #
-# Ubuntu's labwc 0.9.3 clamps fullscreen windows to a single output and does
+# The labwc release LABWC_VERSION (0.9.x, the bug-fix line that still builds
+# on Ubuntu's wlroots 0.19) is packaged with the debian/ directory of
+# Ubuntu's own labwc source package, which carries no patches of its own.
+# The source comes from the upstream tag and must match LABWC_COMMIT.
+#
+# Ubuntu's labwc clamps fullscreen windows to a single output and does
 # not implement zwp_xwayland_keyboard_grab_manager_v1. Both are patched here,
 # and so is the focus a new always-on-bottom window takes from a fullscreen
 # one (0003-fullscreen-keeps-focus.patch), and zwp_keyboard_shortcuts_inhibit_
@@ -27,15 +32,25 @@ RUN sed -i 's/^Types: deb$/Types: deb deb-src/' \
         /etc/apt/sources.list.d/ubuntu.sources && \
     apt-get update && \
     apt-get install -yq --no-install-recommends \
-        build-essential devscripts dpkg-dev quilt ca-certificates && \
+        build-essential devscripts dpkg-dev quilt ca-certificates git && \
     apt-get build-dep -yq labwc
 
+ARG LABWC_VERSION=0.9.8
+ARG LABWC_COMMIT=42bee04163149e4209517d645435156ca8aff6de
 WORKDIR /build
-RUN apt-get source labwc
+RUN set -eu; \
+    apt-get source labwc; \
+    mv labwc-*/debian /build/debian.ubuntu; \
+    rm -rf labwc-* labwc_*; \
+    git clone --quiet --depth 1 --branch "$LABWC_VERSION" \
+        https://github.com/labwc/labwc.git "labwc-$LABWC_VERSION"; \
+    test "$(git -C "labwc-$LABWC_VERSION" rev-parse HEAD)" = "$LABWC_COMMIT"; \
+    rm -rf "labwc-$LABWC_VERSION/.git"; \
+    mv /build/debian.ubuntu "labwc-$LABWC_VERSION/debian"
 
 COPY containers/ubuntu/patches/ /patches/
 RUN set -eu; \
-    cd /build/labwc-*/; \
+    cd "/build/labwc-$LABWC_VERSION"; \
     mkdir -p debian/patches; \
     touch debian/patches/series; \
     for p in /patches/*.patch; do \
@@ -43,7 +58,8 @@ RUN set -eu; \
         cp "$p" debian/patches/; \
         basename "$p" >> debian/patches/series; \
     done; \
-    dch --local +thinfloe --distribution unstable "thinfloe local patches"; \
+    dch --newversion "$LABWC_VERSION-1+thinfloe1" --distribution unstable \
+        "thinfloe: upstream $LABWC_VERSION with local patches"; \
     dpkg-buildpackage -b -uc -us; \
     mkdir -p /out; \
     cp /build/labwc_*.deb /out/
@@ -296,10 +312,13 @@ RUN apt-get install -yq --no-install-recommends \
     xkb-data
 
 # labwc comes from the local rebuild above, not the archive. apt resolves its
-# dependencies from the .deb's own control fields. 0.9.3-1+thinfloe1 sorts above
-# 0.9.3-1, so a later apt-get upgrade will not replace it.
+# dependencies from the .deb's own control fields. 0.9.8-1+thinfloe1 sorts above
+# the archive's 0.9.3-1, so a later apt-get upgrade will not replace it.
 COPY --from=labwc-build /out/ /tmp/labwc-deb/
-RUN apt-get install -yq --no-install-recommends --no-install-suggests /tmp/labwc-deb/labwc_*.deb && \
+# apt-get update: the package lists of the cached layers above can be older
+# than the archive, which then answers 404 for a dependency.
+RUN apt-get update && \
+    apt-get install -yq --no-install-recommends --no-install-suggests /tmp/labwc-deb/labwc_*.deb && \
     rm -rf /tmp/labwc-deb
 
 # Smalti, the pixel font of the foot terminal (/etc/xdg/foot/foot.ini). It is

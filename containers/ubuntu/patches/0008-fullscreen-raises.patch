@@ -52,7 +52,7 @@ index 8a5af69..216e5a8 100644
 +	}
 +	struct view *active = server->active_view;
 +	if (!active || view_get_root(active) == view_get_root(view)
-+			|| view_is_always_on_top(active)) {
++			|| active->layer == VIEW_LAYER_ALWAYS_ON_TOP) {
 +		return false;
 +	}
 +	return fullscreen_spans_outputs(view) || active->output == view->output;
@@ -73,7 +73,7 @@ index 8a5af69..216e5a8 100644
 +	 * When the focused view is now hidden, the keyboard follows, so keys
 +	 * never go to a window the user cannot see.
 +	 */
-+	if (view->fullscreen && !view_is_always_on_bottom(view)) {
++	if (view->fullscreen && view->layer != VIEW_LAYER_ALWAYS_ON_BOTTOM) {
 +		bool hides_focus = fullscreen_hides_active_view(view);
 +		view_move_to_front(view);
 +		if (hides_focus) {
