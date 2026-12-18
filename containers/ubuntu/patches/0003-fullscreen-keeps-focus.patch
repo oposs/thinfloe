@@ -6,10 +6,10 @@ Description: a fullscreen window on top keeps the keyboard focus
  covered it: keys went to the hidden menu, where Tab and Enter could reach
  the Restart tile.
  .
- A view that maps is no longer focused when it is
+ A view that maps or is unminimised is no longer focused when it is
  always-on-bottom and the focused view is fullscreen, shown on the current
- workspace and not always-on-bottom itself. Such a view can never be raised above the fullscreen
- view, so the focus stays with the window the user sees. Any other new view
+ workspace and not always-on-bottom itself. Such a view can never be raised
+ above the fullscreen view, so the focus stays with the window the user sees. Any other new view
  is focused as before, and a click still focuses the always-on-bottom view.
  .
  For this test to see the view's place in the stack, the first-map window
@@ -46,7 +46,7 @@ diff --git a/include/labwc.h b/include/labwc.h
 diff --git a/src/desktop.c b/src/desktop.c
 --- a/src/desktop.c
 +++ b/src/desktop.c
-@@ -162,6 +162,24 @@
+@@ -162,6 +162,25 @@
  	}
  }
  
@@ -65,7 +65,8 @@ diff --git a/src/desktop.c b/src/desktop.c
 +	return active && active != view && active->fullscreen
 +		&& active->mapped && !active->minimized
 +		&& active->layer != VIEW_LAYER_ALWAYS_ON_BOTTOM
-+		&& active->workspace == server->workspaces.current;
++		&& (active->workspace == server->workspaces.current
++			|| active->visible_on_all_workspaces);
 +}
 +
  void
@@ -104,3 +105,16 @@ diff --git a/src/view-impl-common.c b/src/view-impl-common.c
  	/*
  	 * Create foreign-toplevel handle, respecting skipTaskbar rules.
  	 * Also exclude unfocusable views (popups, floating toolbars,
+diff --git a/src/view.c b/src/view.c
+--- a/src/view.c
++++ b/src/view.c
+@@ -813,7 +813,8 @@
+ 	if (need_refocus) {
+ 		if (minimized) {
+ 			desktop_focus_topmost_view(server);
+-		} else {
++		} else if (!desktop_fullscreen_keeps_focus(view)) {
++			/* thinfloe: as on map, see view_impl_map() */
+ 			desktop_focus_view(view, /* raise */ true);
+ 		}
+ 	}
