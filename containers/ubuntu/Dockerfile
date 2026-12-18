@@ -39,6 +39,7 @@ ARG LABWC_VERSION=0.9.8
 ARG LABWC_COMMIT=42bee04163149e4209517d645435156ca8aff6de
 WORKDIR /build
 RUN set -eu; \
+    apt-get update; \
     apt-get source labwc; \
     mv labwc-*/debian /build/debian.ubuntu; \
     rm -rf labwc-* labwc_*; \
@@ -60,7 +61,7 @@ RUN set -eu; \
     done; \
     dch --newversion "$LABWC_VERSION-1+thinfloe1" --distribution unstable \
         "thinfloe: upstream $LABWC_VERSION with local patches"; \
-    dpkg-buildpackage -b -uc -us; \
+    DEB_BUILD_OPTIONS=parallel=4 dpkg-buildpackage -b -uc -us; \
     mkdir -p /out; \
     cp /build/labwc_*.deb /out/
 
@@ -297,7 +298,7 @@ RUN chmod u+s /usr/bin/ping
 # test/integration/test-addon-deps.sh installs both clients and runs ldd.
 # xkb-data (last) is not an add-on library: it is the layout list of the
 # menu's Keyboard tab (/usr/share/X11/xkb/rules/evdev.xml).
-RUN apt-get install -yq --no-install-recommends \
+RUN apt-get update && apt-get install -yq --no-install-recommends \
     libasound2t64 \
     libva-drm2 \
     libva2 \
@@ -315,8 +316,9 @@ RUN apt-get install -yq --no-install-recommends \
 # dependencies from the .deb's own control fields. 0.9.8-1+thinfloe1 sorts above
 # the archive's 0.9.3-1, so a later apt-get upgrade will not replace it.
 COPY --from=labwc-build /out/ /tmp/labwc-deb/
-# apt-get update: the package lists of the cached layers above can be older
-# than the archive, which then answers 404 for a dependency.
+# Every RUN that lets apt download runs apt-get update itself: the package
+# lists of a cached layer above can be older than the archive, which then
+# answers 404 (guard: test-dockerfile-builds.sh).
 RUN apt-get update && \
     apt-get install -yq --no-install-recommends --no-install-suggests /tmp/labwc-deb/labwc_*.deb && \
     rm -rf /tmp/labwc-deb
@@ -328,6 +330,7 @@ ARG SMALTI_SHA256=242ccd28a77974e779ea60d42018b9eb49a3ba9bb042c0321808b872b4dc02
 RUN curl -fsSL -o /tmp/fonts-smalti.deb \
         "https://github.com/oetiker/smalti/releases/download/v${SMALTI_VERSION}/fonts-smalti_${SMALTI_VERSION}-1_all.deb" && \
     echo "${SMALTI_SHA256}  /tmp/fonts-smalti.deb" | sha256sum -c - && \
+    apt-get update && \
     apt-get install -yq --no-install-recommends /tmp/fonts-smalti.deb && \
     rm -f /tmp/fonts-smalti.deb
 
@@ -339,6 +342,7 @@ ARG FAT32EXPANDER_SHA256=dd82898e247f7e1855fd81a2772505223b59ed570d0e51fe19c66cd
 RUN curl -fsSL -o /tmp/fat32expander.deb \
         "https://github.com/oetiker/fat32expander/releases/download/v${FAT32EXPANDER_VERSION}/fat32expander_${FAT32EXPANDER_VERSION}-1_amd64.deb" && \
     echo "${FAT32EXPANDER_SHA256}  /tmp/fat32expander.deb" | sha256sum -c - && \
+    apt-get update && \
     apt-get install -yq --no-install-recommends /tmp/fat32expander.deb && \
     rm -f /tmp/fat32expander.deb
 
