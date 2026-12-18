@@ -1,0 +1,40 @@
+Description: a view that goes fullscreen comes to the front
+ labwc 0.9.3 leaves a view where it is in the stack when it goes
+ fullscreen. A click raises the view first, so this rarely shows, but a
+ request that comes without a click (a key in the client, a button in
+ another window of the same program, a foreign-toplevel request) left every
+ window opened over it on top of the fullscreen view: two foot windows
+ stayed over a fullscreen OxuLnk session after it left fullscreen and
+ entered it again.
+ .
+ A view that enters fullscreen is now moved to the front of its tree, as a
+ Raise action does. An always-on-bottom view stays at the bottom, and
+ always-on-top views (the ThinFloe dialog) stay above it, since they live
+ in a tree of their own. The keyboard focus does not change.
+ .
+ thinfloe-specific: not proposed for upstream inclusion, see Forwarded below.
+Author: ThinFloe maintainers
+Origin: vendor
+Forwarded: not-needed
+Last-Update: 2026-12-18
+---
+diff --git a/src/view.c b/src/view.c
+index 8a5af69..afe3cd8 100644
+--- a/src/view.c
++++ b/src/view.c
+@@ -1732,6 +1732,15 @@ view_set_fullscreen(struct view *view, bool fullscreen)
+ 		view_apply_special_geometry(view);
+ 	}
+ 	output_set_has_fullscreen_view(view->output, view->fullscreen);
++	/*
++	 * thinfloe: a view that goes fullscreen comes to the front, so that no
++	 * window opened over it while it was a window stays over it. An
++	 * always-on-bottom view (the desktop) stays where it is.
++	 * view_move_to_front() also updates the top layer and cursor focus.
++	 */
++	if (view->fullscreen && !view_is_always_on_bottom(view)) {
++		view_move_to_front(view);
++	}
+ 	/*
+ 	 * Entering/leaving fullscreen might result in a different
+ 	 * scene node ending up under the cursor even if view_moved()

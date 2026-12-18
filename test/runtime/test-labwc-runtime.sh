@@ -1839,6 +1839,59 @@ mk_check $? "once pactl subscribe runs again, a speaker that drifted is put back
     "resync '$(mk_val resync)', subscribe left '$(mk_val subscribe_left)'"
 
 
+# A window that goes fullscreen again comes to the front
+# (containers/ubuntu/patches/0008-fullscreen-raises.patch). labwc 0.9.3 left
+# it where it was in the stack: after OxuLnk left fullscreen and two foot
+# windows were opened, OxuLnk went fullscreen again under both of them
+# (2026-12-18). Here a green foot window stands in for OxuLnk, two magenta
+# foot windows open over it (labwc centres all three), and the green one goes
+# fullscreen through the foreign-toplevel request, which reaches labwc's
+# view_set_fullscreen() as a client request does and, unlike a click, raises
+# nothing by itself (wlrctl cannot leave fullscreen, so the green window
+# starts as a window). A second later no magenta may be left where the
+# small windows are; the magenta before the request proves they were on top.
+FSR_CONTAINER_NAME="thinfloe-runtime-test-fullscreen-raise-$$"
+# shellcheck disable=SC2016 # expands inside the container
+fsr_script='upto() { n=$(($1 * 10)); shift; while [ $n -gt 0 ]; do "$@" && return 0; sleep 0.1; n=$((n - 1)); done; return 1; }
+active() { wlrctl toplevel find "app_id:$1" state:active; }
+foot --app-id=fsbase -o colors.background=00ff00 --window-size-pixels=800x500 sleep 60 &
+upto 5 active fsbase && echo fsr_base=active || echo fsr_base=inactive
+foot --app-id=fsone -o colors.background=ff00ff --window-size-pixels=300x150 sleep 60 &
+upto 5 active fsone
+foot --app-id=fstwo -o colors.background=ff00ff --window-size-pixels=200x100 sleep 60 &
+upto 5 active fstwo && echo fsr_two=active || echo fsr_two=inactive
+python3 /tmp/px.py before --within 3 small=440,260,840,460#ff00ff
+wlrctl toplevel fullscreen app_id:fsbase
+upto 3 wlrctl toplevel find app_id:fsbase state:fullscreen && echo fsr_again=fullscreen || echo fsr_again=windowed
+sleep 1
+python3 /tmp/px.py after small=440,260,840,460#ff00ff
+exit 0'
+fsr_out=$(timeout --kill-after=10 "$RUNTIME_TIMEOUT" podman run --rm --log-driver=none --name "$FSR_CONTAINER_NAME" \
+    -e WLR_BACKENDS=headless \
+    -e WLR_HEADLESS_OUTPUTS=1 \
+    -e WLR_RENDERER=pixman \
+    -e XDG_RUNTIME_DIR=/tmp/xdg \
+    -e FSR_PX="$mk_px" \
+    -e FSR_SCRIPT="$fsr_script" \
+    "$IMAGE" \
+    sh -c 'mkdir -p /tmp/xdg && chmod 700 /tmp/xdg &&
+           printf "%s\n" "$FSR_PX" >/tmp/px.py && printf "%s\n" "$FSR_SCRIPT" >/tmp/fsr.sh &&
+           labwc -C /etc/thinfloe/labwc -S "sh /tmp/fsr.sh"' 2>&1)
+fsr_rc=$?
+if [[ $fsr_rc -eq 124 || $fsr_rc -eq 137 ]]; then
+    echo "FAIL - podman run timed out after ${RUNTIME_TIMEOUT}s (labwc hang during the fullscreen raise test)"
+    podman rm -f "$FSR_CONTAINER_NAME" >/dev/null 2>&1
+    exit 1
+fi
+FSR_RESULT=$(echo "$fsr_out" | grep -E '^(fsr_[a-z]+=|px (before|after) )' | tr '\n' ' ')
+FSR_WANT="fsr_base=active fsr_two=active px before small=found fsr_again=fullscreen px after small=none "
+if [[ "$FSR_RESULT" == "$FSR_WANT" ]]; then
+    echo "ok   - a window that goes fullscreen again covers the windows opened over it"
+else
+    echo "FAIL - a window that went fullscreen again stays under other windows: $FSR_RESULT (expected $FSR_WANT)"
+    fail=1
+fi
+
 # Settings and FloeStore are windows of their own (thinfloe-settings,
 # thinfloe-floestore), the end-of-session and Eject dialogs one more
 # (thinfloe-dialog), which rc.xml keeps above every window. Three shipped

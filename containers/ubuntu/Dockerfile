@@ -11,7 +11,8 @@
 # allowWhenInhibited="yes" still runs under a keyboard grab or shortcuts
 # inhibitor (0006-keybind-allow-when-inhibited.patch), but no keybinding
 # runs while a layer surface with a shortcuts inhibitor, the Deskflow
-# capture strip, has the keyboard (0007-layer-inhibitor-blocks-all-keybinds.patch);
+# capture strip, has the keyboard (0007-layer-inhibitor-blocks-all-keybinds.patch),
+# and a window that goes fullscreen comes to the front (0008-fullscreen-raises.patch);
 # see docs/superpowers/specs/2026-07-27-labwc-multimonitor-fullscreen-design.md.
 #
 # Patches live in containers/ubuntu/patches/ and are appended to the source

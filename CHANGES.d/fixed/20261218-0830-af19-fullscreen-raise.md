@@ -1,0 +1,1 @@
+- A window that goes back to fullscreen now covers every other window. Before, terminal windows opened while an OxuLnk session was a window stayed on top of it after it went fullscreen again.
