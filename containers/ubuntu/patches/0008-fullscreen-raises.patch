@@ -14,7 +14,8 @@ Description: a view that goes fullscreen comes to the front
  window on the same output, or on any output when the view spans them all,
  see 0001), the fullscreen view takes the keyboard too, so keys never go
  to a window the user cannot see, and 0003 keeps the focus with it. A
- focused window on another output or an always-on-top one keeps it.
+ focused window on another output or an always-on-top one keeps it, and a
+ minimised view or one on another workspace takes nothing.
  .
  thinfloe-specific: not proposed for upstream inclusion, see Forwarded below.
 Author: ThinFloe maintainers
@@ -23,16 +24,19 @@ Forwarded: not-needed
 Last-Update: 2026-12-18
 ---
 diff --git a/src/view.c b/src/view.c
-index 8a5af69..6293364 100644
+index 8a5af69..216e5a8 100644
 --- a/src/view.c
 +++ b/src/view.c
-@@ -1703,6 +1703,25 @@ set_fullscreen(struct view *view, bool fullscreen)
+@@ -1703,6 +1703,33 @@ set_fullscreen(struct view *view, bool fullscreen)
  	}
  }
  
 +/*
 + * thinfloe: whether the focused view ends up hidden when @view goes
-+ * fullscreen and comes to the front: it is another window (not one of
++ * fullscreen and comes to the front. Only a view that is shown counts: a
++ * minimised view or one on another workspace stays where it is, since
++ * focusing it would unminimise it or switch the workspace. The focused
++ * view is hidden when it is another window (not one of
 + * @view's own dialogs, which come to the front with it), not always-on-top,
 + * and on the output @view fills, or on any output when @view spans them
 + * all. view->outputs still holds the windowed footprint at this point, so
@@ -41,7 +45,12 @@ index 8a5af69..6293364 100644
 +static bool
 +fullscreen_hides_active_view(struct view *view)
 +{
-+	struct view *active = view->server->active_view;
++	struct server *server = view->server;
++	if (!view->mapped || view->minimized
++			|| view->workspace != server->workspaces.current) {
++		return false;
++	}
++	struct view *active = server->active_view;
 +	if (!active || view_get_root(active) == view_get_root(view)
 +			|| view_is_always_on_top(active)) {
 +		return false;
@@ -52,7 +61,7 @@ index 8a5af69..6293364 100644
  void
  view_set_fullscreen(struct view *view, bool fullscreen)
  {
-@@ -1732,6 +1751,21 @@ view_set_fullscreen(struct view *view, bool fullscreen)
+@@ -1732,6 +1759,21 @@ view_set_fullscreen(struct view *view, bool fullscreen)
  		view_apply_special_geometry(view);
  	}
  	output_set_has_fullscreen_view(view->output, view->fullscreen);

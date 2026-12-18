@@ -1853,7 +1853,8 @@ mk_check $? "once pactl subscribe runs again, a speaker that drifted is put back
 # The keyboard goes with it, since the focused magenta window is hidden now.
 # A focused window on the other output keeps the keyboard: a yellow foot
 # opened on HEADLESS-2 stays active while a magenta one on HEADLESS-1 goes
-# fullscreen.
+# fullscreen. A minimised window that goes fullscreen stays minimised and
+# takes nothing.
 FSR_CONTAINER_NAME="thinfloe-runtime-test-fullscreen-raise-$$"
 # shellcheck disable=SC2016 # expands inside the container
 fsr_script='wlr-randr --output HEADLESS-1 --pos 0,0 --output HEADLESS-2 --pos 1280,0
@@ -1880,6 +1881,16 @@ wlrctl toplevel fullscreen app_id:fsone
 upto 3 wlrctl toplevel find app_id:fsone state:fullscreen && echo fsr_one=fullscreen || echo fsr_one=windowed
 sleep 1
 active fsside && echo fsr_side_after=active || echo fsr_side_after=inactive
+foot --app-id=fsmin --window-size-pixels=200x100 sleep 60 &
+upto 5 active fsmin
+wlrctl toplevel minimize app_id:fsmin
+upto 3 wlrctl toplevel find app_id:fsmin state:minimized
+wlrctl toplevel focus app_id:fsside
+upto 3 active fsside && echo fsr_min_before=active || echo fsr_min_before=inactive
+wlrctl toplevel fullscreen app_id:fsmin
+sleep 1
+wlrctl toplevel find app_id:fsmin state:minimized && echo fsr_min=minimized || echo fsr_min=shown
+active fsside && echo fsr_min_side=active || echo fsr_min_side=inactive
 exit 0'
 fsr_out=$(timeout --kill-after=10 "$RUNTIME_TIMEOUT" podman run --rm --log-driver=none --name "$FSR_CONTAINER_NAME" \
     -e WLR_BACKENDS=headless \
@@ -1899,9 +1910,9 @@ if [[ $fsr_rc -eq 124 || $fsr_rc -eq 137 ]]; then
     exit 1
 fi
 FSR_RESULT=$(echo "$fsr_out" | grep -E '^(fsr_[a-z_]+=|px (before|after|side) )' | tr '\n' ' ')
-FSR_WANT="fsr_base=active fsr_two=active px before small=found fsr_again=fullscreen fsr_focus=active px after small=none fsr_side=active px side side=found fsr_one=fullscreen fsr_side_after=active "
+FSR_WANT="fsr_base=active fsr_two=active px before small=found fsr_again=fullscreen fsr_focus=active px after small=none fsr_side=active px side side=found fsr_one=fullscreen fsr_side_after=active fsr_min_before=active fsr_min=minimized fsr_min_side=active "
 if [[ "$FSR_RESULT" == "$FSR_WANT" ]]; then
-    echo "ok   - a window that goes fullscreen again covers the windows opened over it and takes the keyboard from them; a window on another output keeps it"
+    echo "ok   - a window that goes fullscreen again covers the windows opened over it and takes the keyboard from them; a window on another output keeps it, a minimised one stays minimised"
 else
     echo "FAIL - a window that went fullscreen again stays under other windows: $FSR_RESULT (expected $FSR_WANT)"
     fail=1
