@@ -1850,9 +1850,15 @@ mk_check $? "once pactl subscribe runs again, a speaker that drifted is put back
 # nothing by itself (wlrctl cannot leave fullscreen, so the green window
 # starts as a window). A second later no magenta may be left where the
 # small windows are; the magenta before the request proves they were on top.
+# The keyboard goes with it, since the focused magenta window is hidden now.
+# A focused window on the other output keeps the keyboard: a yellow foot
+# opened on HEADLESS-2 stays active while a magenta one on HEADLESS-1 goes
+# fullscreen.
 FSR_CONTAINER_NAME="thinfloe-runtime-test-fullscreen-raise-$$"
 # shellcheck disable=SC2016 # expands inside the container
-fsr_script='upto() { n=$(($1 * 10)); shift; while [ $n -gt 0 ]; do "$@" && return 0; sleep 0.1; n=$((n - 1)); done; return 1; }
+fsr_script='wlr-randr --output HEADLESS-1 --pos 0,0 --output HEADLESS-2 --pos 1280,0
+wlrctl pointer move -5000 -5000; wlrctl pointer move 640 360
+upto() { n=$(($1 * 10)); shift; while [ $n -gt 0 ]; do "$@" && return 0; sleep 0.1; n=$((n - 1)); done; return 1; }
 active() { wlrctl toplevel find "app_id:$1" state:active; }
 foot --app-id=fsbase -o colors.background=00ff00 --window-size-pixels=800x500 sleep 60 &
 upto 5 active fsbase && echo fsr_base=active || echo fsr_base=inactive
@@ -1863,12 +1869,21 @@ upto 5 active fstwo && echo fsr_two=active || echo fsr_two=inactive
 python3 /tmp/px.py before --within 3 small=440,260,840,460#ff00ff
 wlrctl toplevel fullscreen app_id:fsbase
 upto 3 wlrctl toplevel find app_id:fsbase state:fullscreen && echo fsr_again=fullscreen || echo fsr_again=windowed
+upto 3 active fsbase && echo fsr_focus=active || echo fsr_focus=inactive
 sleep 1
 python3 /tmp/px.py after small=440,260,840,460#ff00ff
+wlrctl pointer move 1280 0
+foot --app-id=fsside -o colors.background=ffff00 --window-size-pixels=300x150 sleep 60 &
+upto 5 active fsside && echo fsr_side=active || echo fsr_side=inactive
+python3 /tmp/px.py side --within 3 side=1720,260,2120,460#ffff00
+wlrctl toplevel fullscreen app_id:fsone
+upto 3 wlrctl toplevel find app_id:fsone state:fullscreen && echo fsr_one=fullscreen || echo fsr_one=windowed
+sleep 1
+active fsside && echo fsr_side_after=active || echo fsr_side_after=inactive
 exit 0'
 fsr_out=$(timeout --kill-after=10 "$RUNTIME_TIMEOUT" podman run --rm --log-driver=none --name "$FSR_CONTAINER_NAME" \
     -e WLR_BACKENDS=headless \
-    -e WLR_HEADLESS_OUTPUTS=1 \
+    -e WLR_HEADLESS_OUTPUTS=2 \
     -e WLR_RENDERER=pixman \
     -e XDG_RUNTIME_DIR=/tmp/xdg \
     -e FSR_PX="$mk_px" \
@@ -1883,10 +1898,10 @@ if [[ $fsr_rc -eq 124 || $fsr_rc -eq 137 ]]; then
     podman rm -f "$FSR_CONTAINER_NAME" >/dev/null 2>&1
     exit 1
 fi
-FSR_RESULT=$(echo "$fsr_out" | grep -E '^(fsr_[a-z]+=|px (before|after) )' | tr '\n' ' ')
-FSR_WANT="fsr_base=active fsr_two=active px before small=found fsr_again=fullscreen px after small=none "
+FSR_RESULT=$(echo "$fsr_out" | grep -E '^(fsr_[a-z_]+=|px (before|after|side) )' | tr '\n' ' ')
+FSR_WANT="fsr_base=active fsr_two=active px before small=found fsr_again=fullscreen fsr_focus=active px after small=none fsr_side=active px side side=found fsr_one=fullscreen fsr_side_after=active "
 if [[ "$FSR_RESULT" == "$FSR_WANT" ]]; then
-    echo "ok   - a window that goes fullscreen again covers the windows opened over it"
+    echo "ok   - a window that goes fullscreen again covers the windows opened over it and takes the keyboard from them; a window on another output keeps it"
 else
     echo "FAIL - a window that went fullscreen again stays under other windows: $FSR_RESULT (expected $FSR_WANT)"
     fail=1
