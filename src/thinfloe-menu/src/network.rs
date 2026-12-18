@@ -658,8 +658,9 @@ impl NetTab {
                 self.error = Some((band, e));
                 None
             }
+            // The Add dialog stays under the question: Cancel goes back to
+            // it with what was typed, Confirm (`send`) closes it.
             Ok(c) if remote => {
-                self.add = None;
                 self.confirm = Some((band, c));
                 None
             }
@@ -1241,7 +1242,16 @@ mod tests {
         assert!(t.confirm_open());
         assert_eq!(t.event(NetEvent::CancelApply, true), None);
         assert_eq!(t.networks().len(), 2);
-        assert!(t.add_view().is_none());
+        // Back in the Add dialog, with what was typed.
+        let view = t.add_view().expect("the Add dialog is back");
+        assert_eq!((view.ssid.as_str(), view.password.as_str()), ("Office", "longenough"));
+        // Confirmed, the Add goes out and its dialog closes.
+        assert_eq!(t.event(NetEvent::Add, true), None);
+        assert!(matches!(
+            t.event(NetEvent::ConfirmApply, true),
+            Some(NetRequest::Apply(_))
+        ));
+        assert!(t.add_view().is_none() && !t.confirm_open());
         // DHCP: the select goes back to the saved fixed address.
         let mut t = tab_saved_fixed(false);
         assert_eq!(t.event(NetEvent::WiredMode(false), true), None);

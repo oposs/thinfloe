@@ -67,8 +67,20 @@ pub fn sound_tab(
                     ui.add_enabled_ui(enabled, |ui| {
                         let mut level = f32::from(v.percent);
                         row(ui, &t, "Volume", |ui| {
+                            // The slider gives way in a narrow window, so the
+                            // value beside it is never cut off.
+                            let value_w = egui::WidgetText::from("100 %")
+                                .into_galley(
+                                    ui,
+                                    Some(egui::TextWrapMode::Extend),
+                                    f32::INFINITY,
+                                    egui::TextStyle::Body,
+                                )
+                                .size()
+                                .x;
+                            let room = ui.available_width() - ui.spacing().item_spacing.x - value_w;
                             ui.scope(|ui| {
-                                ui.set_max_width(crate::brand::NET_FIELD_W);
+                                ui.set_max_width(crate::brand::NET_FIELD_W.min(room.max(0.0)));
                                 let r = ui.add(Slider::new(&mut level, 0.0..=100.0).step(1.0).label("Volume"));
                                 let done = r.drag_stopped() || r.clicked();
                                 if r.changed() || done {

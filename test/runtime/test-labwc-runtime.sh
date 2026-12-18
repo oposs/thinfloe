@@ -278,9 +278,10 @@ kb_control=$(kb_run fr de_nodeadkeys "thinfloe-runtime-test-kbc-$$" /nonexistent
 kb_control_rc=$?
 kb_out=$(kb_run ch de_nodeadkeys "thinfloe-runtime-test-kb-$$")
 kb_rc=$?
-for rc_name in kb_control_rc kb_rc; do
-    if [[ ${!rc_name} -ne 0 ]]; then
-        echo "info - ${rc_name#kb_} of the keyboard apply run: ${!rc_name} (labwc ended with a non-zero status)"
+for pair in "control_rc $kb_control_rc" "rc $kb_rc"; do
+    read -r rc_name rc_value <<<"$pair"
+    if [[ $rc_value -ne 0 ]]; then
+        echo "info - $rc_name of the keyboard apply run: $rc_value (labwc ended with a non-zero status)"
     fi
 done
 
@@ -1874,13 +1875,16 @@ wlrctl pointer move -5000 -5000; wlrctl pointer move 100 100
 if [ "$PN_MODE" = fullscreen ]; then
     export TF_MENU_DEBUG_MOVE=HEADLESS-1 TF_MENU_OUTPUT_FILE=/tmp/xdg/test-menu-output
     timeout 9 thinfloe-menu >/tmp/m.err 2>&1 &
-    sleep 1
-    click 640 240
+    upto 5 grep -q "^thinfloe-menu\[grid\]: configure " /tmp/m.err
     sleep 0.3
+    click 640 240
+    upto 3 logged "thinfloe-menu[settings]: opened"
     foot -F sleep 20 &
-    sleep 1.2
-    active foot && echo before=active || echo before=inactive
-    sleep 4
+    upto 3 active foot && echo before=active || echo before=inactive
+    # The unanswered move replaces the grid; a focus taken by the new grid
+    # would show within a moment of it.
+    upto 6 logged "thinfloe-menu[grid]: window replaced"
+    sleep 1
     active foot && echo after=active || echo after=inactive
     echo "replaced=$(count "thinfloe-menu[grid]: window replaced")"
     echo "settings_opened=$(count "thinfloe-menu[settings]: opened")"
@@ -1912,7 +1916,7 @@ else
     wlrctl toplevel find app_id:thinfloe-settings state:minimized && echo minimized=yes || echo minimized=no
     wlrctl toplevel minimize app_id:thinfloe-settings
     upto 3 wlrctl toplevel find app_id:thinfloe-settings state:minimized && echo min_again=yes || echo min_again=no
-    raises() { grep -c "^thinfloe-menu\[settings\]: raise " /tmp/m.err; }
+    raises() { grep -c "^thinfloe-menu\[settings\]: raise id=" /tmp/m.err; }
     raised_before=$(raises)
     click 640 240
     upto 3 active thinfloe-settings && echo tile_unminimized=active || echo tile_unminimized=inactive

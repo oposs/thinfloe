@@ -126,10 +126,16 @@ impl Tracker {
         v.into_iter().map(|(_, f)| f).collect()
     }
 
-    /// The first committed window (lowest id) with `app_id`; never the
-    /// menu's grid.
+    /// The newest committed window (highest id) with `app_id`; never the
+    /// menu's grid. A Settings window closed and opened again at once is
+    /// listed twice until labwc reports the old one closed: the old one
+    /// must not be the one a tile raises.
     pub fn find_app_id(&self, app_id: &str) -> Option<u64> {
-        self.all().into_iter().find(|(_, a, ..)| a == app_id).map(|(id, ..)| id)
+        self.all()
+            .into_iter()
+            .rev()
+            .find(|(_, a, ..)| a == app_id)
+            .map(|(id, ..)| id)
     }
 
     /// Every committed window but the menu, as (id, app_id, title, folded).
@@ -447,6 +453,11 @@ mod tests {
         // The menu itself and a window not yet committed are not found.
         assert_eq!(t.find_app_id("thinfloe-menu"), None);
         assert_eq!(t.find_app_id("thinfloe-floestore"), None);
+        // Reopened before the old one is gone: the new one is found.
+        t.apply(Event::Done(7));
+        assert_eq!(t.find_app_id("thinfloe-settings"), Some(7));
+        t.apply(Event::Closed(7));
+        assert_eq!(t.find_app_id("thinfloe-settings"), Some(2));
         t.apply(Event::Closed(2));
         assert_eq!(t.find_app_id("thinfloe-settings"), None);
     }

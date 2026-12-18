@@ -211,6 +211,10 @@ pub struct App {
     windows: Option<crate::windows::Windows>,
     /// The folded list at the last wake, to name what changed.
     folded_seen: Vec<crate::windows::Folded>,
+    /// Whether a frame of this loop iteration may still tick the menu. Each
+    /// window draws its own frame; without this the menu ticked once per
+    /// window, up to three times per wake. Set again in `new_events`.
+    tick_due: bool,
     /// The monitors; `None` when the compositor cannot tell, then the
     /// Screen tab shows none.
     heads: Option<crate::heads::Heads>,
@@ -588,6 +592,7 @@ pub fn run(mut cfg: Config) -> Result<i32, String> {
         height: ui::SHORT_SCREEN_H,
         windows,
         folded_seen: Vec::new(),
+        tick_due: true,
         heads,
         screen_file: crate::power::path(),
         wake: crate::power::WakeGuard::default(),
@@ -2061,7 +2066,9 @@ impl App {
             event_loop.set_control_flow(wake_flow(self.next_wake_all(at)));
         }
 
-        // Every pass's event, in order; a frame without one ticks once.
+        // Every pass's event, in order; a frame without one ticks once, and
+        // only the first such frame of this loop iteration.
+        let tick = events.is_empty() && std::mem::take(&mut self.tick_due);
         let mut applied = false;
         let mut handle = |app: &mut Self, event: Option<ui::UiEvent>| {
             let some = event.is_some();
@@ -2071,7 +2078,7 @@ impl App {
                 applied = true;
             }
         };
-        if events.is_empty() {
+        if tick {
             handle(self, None);
         }
         for event in events {
@@ -2455,6 +2462,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        self.tick_due = true;
         if !wake_needs_frame(&cause) || self.wins.is_empty() {
             return;
         }
@@ -2748,9 +2756,10 @@ mod tests {
         assert_eq!(first_size((1920, 1080), 1.0, Some((1600, 1000))), (921, 1000));
         // A small monitor: never below PANEL_MIN × scale, never above the
         // monitor.
-        let min_w = (crate::brand::PANEL_MIN_W * 1.5).ceil() as u32;
-        let min_h = (crate::brand::PANEL_MIN_H * 1.5).ceil() as u32;
-        assert_eq!(first_size((1280, 1024), 1.5, None), (min_w.max(896), min_h.min(1024)));
+        // At 1.5 the smallest is 780 x 1020 (520 x 680 points); 70 % of
+        // 1280 is 896.
+        assert_eq!(first_size((1280, 1024), 1.5, None), (896, 1020));
+        assert_eq!(first_size((1000, 1024), 1.5, None), (780, 1020));
         assert_eq!(first_size((640, 480), 1.0, None), (520, 480));
         // A kept size larger than the monitor it opens on now is cut to it.
         assert_eq!(first_size((800, 768), 1.0, Some((1600, 1000))), (800, 768));
