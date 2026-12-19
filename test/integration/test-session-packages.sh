@@ -213,10 +213,13 @@ TMPS+=("$DPKG_TMP")
 if unsquashfs -no-xattrs -d "$DPKG_TMP/x" "$SQSH" var/lib/dpkg/status >/dev/null 2>&1; then
     labwc_version=$(awk '/^Package: labwc$/{f=1} f&&/^Version:/{print $2; exit}' \
         "$DPKG_TMP/x/var/lib/dpkg/status")
-    if [[ "$labwc_version" == *"+thinfloe1" ]]; then
+    # The release the Dockerfile's labwc-build stage pins (ARG LABWC_VERSION).
+    labwc_pin=$(sed -n 's/^ARG LABWC_VERSION=//p' \
+        "$(dirname "$0")/../../containers/ubuntu/Dockerfile")
+    if [[ -n "$labwc_pin" && "$labwc_version" == "$labwc_pin-1+thinfloe1" ]]; then
         echo "ok   - labwc is the local rebuild ($labwc_version)"
     else
-        echo "FAIL - labwc is '$labwc_version', expected a +thinfloe1 rebuild"
+        echo "FAIL - labwc is '$labwc_version', expected the rebuild $labwc_pin-1+thinfloe1"
         fail=1
     fi
     # vim-tiny instead of vim (Part 3): vim brought vim-runtime and

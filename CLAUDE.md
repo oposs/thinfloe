@@ -97,6 +97,7 @@ Not standing constraints, but each has broken something or is guarded by a test.
 - `SLIM_FILES` (`containers/ubuntu/slim/`, without `*~` and `__pycache__`) is a prerequisite too, and `scripts/export-rootfs.sh` and `scripts/lib/common.sh` are prerequisites of the rootfs artifacts. Guard: `test-container-inputs.sh`.
 - The `RUN` that calls `containers/ubuntu/slim/slim-rootfs.sh` stays the last in the Dockerfile; nothing after it may run `dpkg`, `apt-get` or dracut (a `dpkg` trigger reruns dracut on the slimmed tree). Guard: `test-slim-last-run.sh`.
 - `test-image-size.sh` holds the size budget of `ramroot.sqsh`, `initrd.img` and their sum; raising it needs a reason in the commit message.
+- Every Dockerfile `RUN` that lets apt download runs `apt-get update` itself (a cached layer's package lists go stale and the archive answers 404); the labwc build runs with `DEB_BUILD_OPTIONS=parallel=4`. Guard: `test-dockerfile-builds.sh`.
 - Netplan files are made mode 0600 by a `chmod` in the Dockerfile (git stores only 644/755).
 - No symlink in the rootfs may dangle: `slim-rootfs.sh` fails the build on one (targets under `/run`, `/proc`, `/sys`, `/dev`, `/tmp` excepted). `overlay/etc/tmpfiles.d/legacy.conf` and `debian.conf` are systemd's files without the `/var/log/README` and `/etc/vconsole.conf` lines; when systemd changes them, copy them again. Guard: `test-session-packages.sh`.
 - `isc-dhcp-client` is not installed and nothing may call `dhclient`; DHCP is `systemd-networkd`'s job, in the initramfs too.
@@ -268,11 +269,12 @@ Guards: `scripts/check-boot-smoke.sh` (any `Found ordering cycle`),
 
 ### labwc is a local rebuild, not the archive package
 
-The Dockerfile builds `labwc_0.9.3-1+thinfloe1` with
+The Dockerfile builds `labwc_0.9.8-1+thinfloe1` (upstream tag `LABWC_VERSION`, checked against `LABWC_COMMIT`, with the `debian/` directory of Ubuntu's 0.9.3 source package) with
 `containers/ubuntu/patches/` (fullscreen across outputs,
 `LABWC_FULLSCREEN_SPAN_OUTPUTS`; `zwp_xwayland_keyboard_grab_manager_v1`;
 no default keybindings, `0005`; `allowWhenInhibited` on a keybind,
-`0006`; a layer-surface inhibitor blocks every keybinding, `0007`).
+`0006`; a layer-surface inhibitor blocks every keybinding, `0007`; a
+window that goes fullscreen comes to the front, `0008`).
 The archive package silently loses all of them. Patches, overlay and brand
 directories are `Makefile` prerequisites. Guards: `make test`, `make
 test-runtime`, `test-container-inputs.sh`, `test-container-stamp.sh`.

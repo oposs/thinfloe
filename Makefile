@@ -685,6 +685,7 @@ test-integration: rootfs
 	@$(TEST_ENV) test/integration/test-squashfs-format.sh
 	@$(TEST_ENV) test/integration/test-image-slim.sh
 	@$(TEST_ENV) test/integration/test-slim-last-run.sh
+	@$(TEST_ENV) test/integration/test-dockerfile-builds.sh
 	@$(TEST_ENV) test/integration/test-initramfs-drivers.sh
 	@$(TEST_ENV) test/integration/test-image-size.sh
 	@$(TEST_ENV) test/integration/test-floedrop-image.sh

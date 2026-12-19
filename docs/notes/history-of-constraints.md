@@ -376,8 +376,10 @@ additionally asserts `un-dockerize.service` has no
 
 ## labwc is a local rebuild, not the archive package
 
-`containers/ubuntu/Dockerfile` builds `labwc_0.9.3-1+thinfloe1` from Ubuntu's
-source package with the patches in `containers/ubuntu/patches/`, applied as a
+`containers/ubuntu/Dockerfile` builds `labwc_0.9.8-1+thinfloe1` (until
+2026-12-18 `0.9.3-1+thinfloe1`, Ubuntu's version) from the upstream 0.9.8
+tag, packaged with the `debian/` directory of Ubuntu's source package, with
+the patches in `containers/ubuntu/patches/`, applied as a
 quilt series. Two behaviours depend on it:
 
 - fullscreen Xwayland windows span every output

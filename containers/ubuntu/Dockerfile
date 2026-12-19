@@ -1,6 +1,11 @@
 # Local labwc rebuild.
 #
-# Ubuntu's labwc 0.9.3 clamps fullscreen windows to a single output and does
+# The labwc release LABWC_VERSION (0.9.x, the bug-fix line that still builds
+# on Ubuntu's wlroots 0.19) is packaged with the debian/ directory of
+# Ubuntu's own labwc source package, which carries no patches of its own.
+# The source comes from the upstream tag and must match LABWC_COMMIT.
+#
+# Ubuntu's labwc clamps fullscreen windows to a single output and does
 # not implement zwp_xwayland_keyboard_grab_manager_v1. Both are patched here,
 # and so is the focus a new always-on-bottom window takes from a fullscreen
 # one (0003-fullscreen-keeps-focus.patch), and zwp_keyboard_shortcuts_inhibit_
@@ -11,7 +16,8 @@
 # allowWhenInhibited="yes" still runs under a keyboard grab or shortcuts
 # inhibitor (0006-keybind-allow-when-inhibited.patch), but no keybinding
 # runs while a layer surface with a shortcuts inhibitor, the Deskflow
-# capture strip, has the keyboard (0007-layer-inhibitor-blocks-all-keybinds.patch);
+# capture strip, has the keyboard (0007-layer-inhibitor-blocks-all-keybinds.patch),
+# and a window that goes fullscreen comes to the front (0008-fullscreen-raises.patch);
 # see docs/superpowers/specs/2026-07-27-labwc-multimonitor-fullscreen-design.md.
 #
 # Patches live in containers/ubuntu/patches/ and are appended to the source
@@ -26,15 +32,26 @@ RUN sed -i 's/^Types: deb$/Types: deb deb-src/' \
         /etc/apt/sources.list.d/ubuntu.sources && \
     apt-get update && \
     apt-get install -yq --no-install-recommends \
-        build-essential devscripts dpkg-dev quilt ca-certificates && \
+        build-essential devscripts dpkg-dev quilt ca-certificates git && \
     apt-get build-dep -yq labwc
 
+ARG LABWC_VERSION=0.9.8
+ARG LABWC_COMMIT=42bee04163149e4209517d645435156ca8aff6de
 WORKDIR /build
-RUN apt-get source labwc
+RUN set -eu; \
+    apt-get update; \
+    apt-get source labwc; \
+    mv labwc-*/debian /build/debian.ubuntu; \
+    rm -rf labwc-* labwc_*; \
+    git clone --quiet --depth 1 --branch "$LABWC_VERSION" \
+        https://github.com/labwc/labwc.git "labwc-$LABWC_VERSION"; \
+    test "$(git -C "labwc-$LABWC_VERSION" rev-parse HEAD)" = "$LABWC_COMMIT"; \
+    rm -rf "labwc-$LABWC_VERSION/.git"; \
+    mv /build/debian.ubuntu "labwc-$LABWC_VERSION/debian"
 
 COPY containers/ubuntu/patches/ /patches/
 RUN set -eu; \
-    cd /build/labwc-*/; \
+    cd "/build/labwc-$LABWC_VERSION"; \
     mkdir -p debian/patches; \
     touch debian/patches/series; \
     for p in /patches/*.patch; do \
@@ -42,8 +59,9 @@ RUN set -eu; \
         cp "$p" debian/patches/; \
         basename "$p" >> debian/patches/series; \
     done; \
-    dch --local +thinfloe --distribution unstable "thinfloe local patches"; \
-    dpkg-buildpackage -b -uc -us; \
+    dch --newversion "$LABWC_VERSION-1+thinfloe1" --distribution unstable \
+        "thinfloe: upstream $LABWC_VERSION with local patches"; \
+    DEB_BUILD_OPTIONS=parallel=4 dpkg-buildpackage -b -uc -us; \
     mkdir -p /out; \
     cp /build/labwc_*.deb /out/
 
@@ -280,7 +298,7 @@ RUN chmod u+s /usr/bin/ping
 # test/integration/test-addon-deps.sh installs both clients and runs ldd.
 # xkb-data (last) is not an add-on library: it is the layout list of the
 # menu's Keyboard tab (/usr/share/X11/xkb/rules/evdev.xml).
-RUN apt-get install -yq --no-install-recommends \
+RUN apt-get update && apt-get install -yq --no-install-recommends \
     libasound2t64 \
     libva-drm2 \
     libva2 \
@@ -295,10 +313,14 @@ RUN apt-get install -yq --no-install-recommends \
     xkb-data
 
 # labwc comes from the local rebuild above, not the archive. apt resolves its
-# dependencies from the .deb's own control fields. 0.9.3-1+thinfloe1 sorts above
-# 0.9.3-1, so a later apt-get upgrade will not replace it.
+# dependencies from the .deb's own control fields. 0.9.8-1+thinfloe1 sorts above
+# the archive's 0.9.3-1, so a later apt-get upgrade will not replace it.
 COPY --from=labwc-build /out/ /tmp/labwc-deb/
-RUN apt-get install -yq --no-install-recommends --no-install-suggests /tmp/labwc-deb/labwc_*.deb && \
+# Every RUN that lets apt download runs apt-get update itself: the package
+# lists of a cached layer above can be older than the archive, which then
+# answers 404 (guard: test-dockerfile-builds.sh).
+RUN apt-get update && \
+    apt-get install -yq --no-install-recommends --no-install-suggests /tmp/labwc-deb/labwc_*.deb && \
     rm -rf /tmp/labwc-deb
 
 # Smalti, the pixel font of the foot terminal (/etc/xdg/foot/foot.ini). It is
@@ -308,6 +330,7 @@ ARG SMALTI_SHA256=242ccd28a77974e779ea60d42018b9eb49a3ba9bb042c0321808b872b4dc02
 RUN curl -fsSL -o /tmp/fonts-smalti.deb \
         "https://github.com/oetiker/smalti/releases/download/v${SMALTI_VERSION}/fonts-smalti_${SMALTI_VERSION}-1_all.deb" && \
     echo "${SMALTI_SHA256}  /tmp/fonts-smalti.deb" | sha256sum -c - && \
+    apt-get update && \
     apt-get install -yq --no-install-recommends /tmp/fonts-smalti.deb && \
     rm -f /tmp/fonts-smalti.deb
 
@@ -319,6 +342,7 @@ ARG FAT32EXPANDER_SHA256=dd82898e247f7e1855fd81a2772505223b59ed570d0e51fe19c66cd
 RUN curl -fsSL -o /tmp/fat32expander.deb \
         "https://github.com/oetiker/fat32expander/releases/download/v${FAT32EXPANDER_VERSION}/fat32expander_${FAT32EXPANDER_VERSION}-1_amd64.deb" && \
     echo "${FAT32EXPANDER_SHA256}  /tmp/fat32expander.deb" | sha256sum -c - && \
+    apt-get update && \
     apt-get install -yq --no-install-recommends /tmp/fat32expander.deb && \
     rm -f /tmp/fat32expander.deb
 
