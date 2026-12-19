@@ -5,6 +5,28 @@ pull request adds its entry as a file in `CHANGES.d/new/`,
 `CHANGES.d/changed/` or `CHANGES.d/fixed/`. The release pull request moves
 the entries into this file.
 
+## 4.18.3 - 2026-12-19
+
+### Changed
+
+- The window manager labwc is now version 0.9.8 (was 0.9.3), with all ThinFloe changes kept. Among its upstream fixes: a fullscreen X11 program no longer minimises itself when it loses the focus for a moment.
+
+### Fixed
+
+- While *Keep this arrangement?* counted down in Settings, a click on any
+  tile of the menu did nothing. The Settings tile now brings the Settings
+  window with the question to the front; the other tiles still wait for the
+  answer.
+- A click on the Settings tile right after Settings was closed and opened
+  again could aim at the closing window and leave the new one where it was.
+- During a ThinLinc or OxuLnk session, Cancel on *A remote session is
+  running* after Add in the Add network dialog lost the network name and
+  password typed in. Cancel now goes back to the Add network dialog with
+  them.
+- In a narrow Settings window the Sound tab cut off the volume value
+  ("100 %") at the right edge. The Volume slider now gets shorter instead.
+- A window that goes back to fullscreen now covers every other window. Before, terminal windows opened while an OxuLnk session was a window stayed on top of it after it went fullscreen again.
+
 ## 4.18.2 - 2026-12-15
 
 ### Fixed
