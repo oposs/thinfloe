@@ -218,6 +218,7 @@ img, video, canvas { max-width: 100%; display: block; }
 }
 .parts div { background: var(--tile); padding: 1.1rem 1.3rem 1.3rem; }
 .parts dt { font-family: var(--geo); font-size: 1.3rem; color: #fff; }
+.parts dt small { font-family: var(--mono); font-size: 0.8rem; color: var(--muted); margin-left: 0.4rem; }
 .parts dd { margin: 0.35rem 0 0; font-size: 0.98rem; line-height: 1.5; color: #aab3bd; }
 
 /* Settings: the menu's tab bar. Radio buttons, so it works without script. */
