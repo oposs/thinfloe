@@ -120,7 +120,7 @@ if (/[?&]still\b/.test(location.search)) document.documentElement.classList.add(
       <figure class="panel p-network">
         <img src="img/settings-network.webp" width="1872" height="858" loading="lazy"
              alt="The Network tab: the wired connection with a fixed address and gateway, and two saved WiFi networks, one of them hidden.">
-        <figcaption><b>Network</b>Wired with DHCP or a fixed address, the WiFi networks this machine knows, the DNS servers, the time zone and FloeDrop.</figcaption>
+        <figcaption><b>Network</b>Wired with DHCP or a fixed address, the WiFi networks this machine knows, the DNS servers, a WireGuard tunnel, the time zone and FloeDrop.</figcaption>
       </figure>
       <figure class="panel p-screen">
         <img src="img/settings-screen.webp" width="1872" height="858" loading="lazy"
@@ -143,6 +143,24 @@ if (/[?&]still\b/.test(location.search)) document.documentElement.classList.add(
         <figcaption><b>Status</b>Choose what the status area shows, in which order and how large. The preview shows the result.</figcaption>
       </figure>
     </div>
+  </div>
+</section>
+
+<section class="band" id="new">
+  <div class="wrap">
+    <h2>New since the first release</h2>
+    <p class="lede">ThinFloe 4.2.0, the first release under this name, came out in November 2026. Twenty-three releases have followed. These are the larger additions; the <a href="https://github.com/oposs/thinfloe/blob/main/CHANGES.md">changelog</a> has every change.</p>
+    <dl class="parts">
+      <div><dt>FloeStore <small>4.15</small></dt><dd>One tile for new versions of ThinFloe and of the add-ons. "What's new" shows the release notes before you upgrade, and a stick is written while the release downloads.</dd></div>
+      <div><dt>Windows of their own <small>4.18</small></dt><dd>Settings and FloeStore open in windows you can move, resize and minimise. A remote session stays visible beside them.</dd></div>
+      <div><dt>Keyboard <small>4.4</small></dt><dd>Layout and variant from the full list, CapsLock as Ctrl, the Compose key and Num Lock at start, with a field to try them in.</dd></div>
+      <div><dt>Volume and brightness <small>4.6</small></dt><dd>The volume keys set the speakers, the brightness keys the monitors over DDC/CI, with a note on the screen. A Sound tab has a slider for keyboards without such keys.</dd></div>
+      <div><dt>Time zone and NTP <small>4.7</small></dt><dd>Pick the time zone in Settings or take the one DHCP sends, and name your own NTP servers. The band says whether the clock is synchronised.</dd></div>
+      <div><dt>Deskflow <small>4.8</small></dt><dd>ThinFloe's keyboard and mouse drive the computers beside it. Copied text goes along, and Ctrl+Alt+Shift+Escape always brings them back.</dd></div>
+      <div><dt>Sticks, cards and FloeDrop <small>4.12</small></dt><dd>USB sticks and SD cards open by themselves where ThinLinc and OxuLnk can share them; an Eject tile says when to pull them. FloeDrop sends files to iPhones and receives them over AirDrop.</dd></div>
+      <div><dt>WireGuard and latency <small>4.16</small></dt><dd>A WireGuard tunnel set up in Settings. The status area can chart the ping time to the router and the VPN, and show the round-trip time and data rate of the remote desktop.</dd></div>
+      <div><dt>More hardware <small>4.3</small></dt><dd>AMD processors with built-in Radeon graphics show a picture, from the HP t530 and t630 to Ryzen AI. The This machine tab lists the hardware, ready to paste into a support request.</dd></div>
+    </dl>
   </div>
 </section>
 
